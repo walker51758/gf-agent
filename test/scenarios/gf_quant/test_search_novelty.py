@@ -570,17 +570,35 @@ def test_the_judge_is_told_that_another_implementation_is_the_same_mechanism() -
     assert "同一个经济机制" in text
 
 
-def test_the_rule_holds_in_the_system_message_not_only_the_task_message() -> None:
+def _normalised(text: str) -> str:
+    """Whitespace-normalised text, so a re-wrap of the source does not matter."""
+
+    return " ".join(text.split())
+
+
+def test_the_system_message_carries_the_whole_clause_verbatim() -> None:
     """The system message is where the judge gets its standing instruction.
 
-    If the "implementation does not matter" clause lived only in the per-round
-    text, a future edit to the task prompt could drop it silently.
+    Asserting two keywords is not enough -- both survive deleting the clause
+    that says a different holding period or factor expression is still the same
+    mechanism, which is the whole content of the rule.  The full sentence is
+    asserted instead, whitespace-normalised so only a real edit fails.
     """
 
     from rdagent.scenarios.gf_quant.strategy.search.novelty import _JUDGE_SYSTEM
 
-    assert "implementation" in _JUDGE_SYSTEM
-    assert "same mechanism" in _JUDGE_SYSTEM
+    clause = (
+        "the same mechanism with a different holding period, a different "
+        "factor expression or a different sample is still the same mechanism."
+    )
+    assert _normalised(clause) in _normalised(_JUDGE_SYSTEM)
+    # The rubric sentence lives in the same message and is guarded separately,
+    # so removing it is a distinct failure.
+    rubric = (
+        "Two intuitions phrased differently but explaining the same "
+        "inefficiency are duplicates."
+    )
+    assert _normalised(rubric) in _normalised(_JUDGE_SYSTEM)
 
 
 # --- what retrieval may and may not see -------------------------------------
