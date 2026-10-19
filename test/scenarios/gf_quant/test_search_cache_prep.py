@@ -645,12 +645,15 @@ def test_every_prompted_price_field_is_on_disk_or_named_in_shortfall(built: Path
         assert on_disk or reported, f"prompted field {name} is neither on disk nor reported"
 
 
-def test_a_field_the_vendor_never_sends_is_reported_not_dropped(tmp_path: Path, monkeypatch) -> None:
-    """``num_trades`` absent from the vendor feed must appear as a shortfall.
+def test_a_field_the_vendor_never_sends_is_refused_before_the_replace(tmp_path: Path, monkeypatch) -> None:
+    """A contracted field with no rows anywhere aborts the run, target untouched.
 
-    Before this fix the field simply vanished from ``price_fields`` and the
-    shortfall stayed empty, so the manifest read as fully covered while
-    ``turnover.parquet`` did not exist.
+    ``turnover`` is a contracted price field.  Deleting it locally and having the
+    vendor omit it means no source can serve it, so the staged copy is missing a
+    ``turnover.parquet``.  That has to be refused before anything is moved into
+    the target: writing the rest of the panels would leave a cache whose own
+    contract says ``turnover`` belongs in it, and every later read of it would
+    fail on a field the manifest claims.
     """
 
     stub = _StubRqdatac(drop="num_trades")
@@ -659,21 +662,20 @@ def test_a_field_the_vendor_never_sends_is_reported_not_dropped(tmp_path: Path, 
     # No local turnover either: delete it so neither source can serve it.
     (source / "turnover.parquet").unlink()
 
-    prep.prepare(
+    target = tmp_path / "cache"
+    with pytest.raises(RuntimeError, match="turnover"):
+        prep.prepare(
         tmp_path / "cache",
         force=True,
         local_root=source,
         universe=tuple(LOCAL_SYMBOLS),
         fundamental_pull=_stub_financial_pull([]),
         industry_pull=_stub_industry_pull([]),
-    )
-    payload = _manifest(tmp_path / "cache")
+        )
 
-    assert "turnover" in payload["price_fields"], "an absent field must still be reported"
-    assert payload["price_fields"]["turnover"]["missing_rate"] == 1.0
-    assert payload["price_fields"]["turnover"]["origin"] == "not_fetched"
-    assert any("turnover" in line for line in payload["shortfall"]), payload["shortfall"]
-    assert not (tmp_path / "cache" / "turnover.parquet").exists()
+    assert not (target / prep.PREP_MANIFEST).exists(), "a refused run must not leave a manifest"
+    assert not (target / "turnover.parquet").exists()
+    assert not (target / "adjclose.parquet").exists(), "no field may be moved in before the check"
 
 
 def test_a_nan_price_is_dropped_for_close_and_reported_for_other_fields(built: Path, vendor) -> None:
@@ -986,9 +988,11 @@ def test_replace_target_drops_files_the_new_cache_does_not_carry(tmp_path: Path)
     (target / "a.parquet").write_bytes(b"old-a")
     (target / "stale.parquet").write_bytes(b"stale")
 
-    written = prep.replace_target(staged, target)
+    written, removed, preserved = prep.replace_target(staged, target)
 
     assert written == ["a.parquet"]
+    assert removed == ["stale.parquet"]
+    assert preserved == []
     assert (target / "a.parquet").read_bytes() == b"new-a"
     assert not (target / "stale.parquet").exists()
 
@@ -1052,3 +1056,495 @@ def test_the_industry_group_count_is_reported_as_found_not_as_30(built: Path) ->
     assert coverage["groups"] == groups
     assert coverage["groups"] == 4
     assert coverage["groups"] != 30
+
+
+# --- the staged copy is checked before the replace ---------------------------
+
+
+def _staged_dir(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "a.parquet").write_bytes(b"not really a parquet")
+    return root
+
+
+def test_verify_staged_rejects_a_panel_that_is_not_a_parquet(tmp_path: Path) -> None:
+    """A file that exists but cannot be read is the failure a file count misses."""
+
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "adjclose.parquet").write_bytes(b"garbage")
+    (staged / "calendar.parquet").write_bytes(b"garbage")
+
+    with pytest.raises(RuntimeError, match="not a readable parquet"):
+        prep.verify_staged(staged, expected_files=["adjclose.parquet", "calendar.parquet"], price_fields=[])
+
+
+def test_verify_staged_rejects_an_empty_panel(tmp_path: Path) -> None:
+    """Zero rows is the shape a silently failed pull leaves behind."""
+
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    empty = pd.DataFrame({"dt": pd.DatetimeIndex([]), "symbol": [], "value": []})
+    empty.to_parquet(staged / "adjclose.parquet", index=False)
+
+    with pytest.raises(RuntimeError, match="has no rows"):
+        prep.verify_staged(staged, expected_files=["adjclose.parquet"], price_fields=["adjclose"])
+
+
+def test_verify_staged_rejects_a_file_set_that_disagrees_with_the_manifest(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    frame = pd.DataFrame({"dt": [pd.Timestamp("2020-01-02")], "symbol": ["A"], "value": [1.0]})
+    frame.to_parquet(staged / "adjclose.parquet", index=False)
+    frame.to_parquet(staged / "extra.parquet", index=False)
+
+    with pytest.raises(RuntimeError, match="unexpected"):
+        prep.verify_staged(staged, expected_files=["adjclose.parquet"], price_fields=["adjclose"])
+
+    with pytest.raises(RuntimeError, match="missing"):
+        prep.verify_staged(staged, expected_files=["adjclose.parquet", "absent.parquet"], price_fields=["adjclose"])
+
+
+def test_verify_staged_requires_the_contracted_price_fields(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    pd.DataFrame({"dt": [pd.Timestamp("2020-01-02")], "symbol": ["A"], "value": [1.0]}).to_parquet(
+        staged / "adjclose.parquet", index=False
+    )
+
+    with pytest.raises(RuntimeError, match="lacks files for the contracted fields"):
+        prep.verify_staged(
+            staged,
+            expected_files=["adjclose.parquet"],
+            price_fields=["adjclose", "volume"],
+        )
+
+
+def test_a_failed_staged_check_leaves_the_target_untouched(tmp_path: Path, monkeypatch) -> None:
+    """The check runs before the backup and before any move into the target."""
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    target = tmp_path / "search_cache"
+    target.mkdir()
+    (target / "adjclose.parquet").write_bytes(b"original-close")
+
+    def reject(staged, *, expected_files, price_fields):
+        raise RuntimeError("staged copy failed verification")
+
+    monkeypatch.setattr(prep, "verify_staged", reject)
+
+    with pytest.raises(RuntimeError, match="staged copy failed verification"):
+        prep.prepare(
+            target,
+            force=True,
+            local_root=source,
+            universe=tuple(LOCAL_SYMBOLS),
+            fundamental_pull=_stub_financial_pull([]),
+            industry_pull=_stub_industry_pull([]),
+        )
+    assert (target / "adjclose.parquet").read_bytes() == b"original-close"
+    assert not (target / prep.PREP_MANIFEST).exists()
+    assert not [p for p in target.parent.iterdir() if p.name.startswith("search_cache_backup_")]
+
+
+def test_prepare_verifies_the_staged_copy_before_replacing(tmp_path: Path, monkeypatch) -> None:
+    """The check is actually called by prepare, with the staged file list."""
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    seen: dict[str, object] = {}
+    real = prep.verify_staged
+
+    def spy(staged, *, expected_files, price_fields):
+        seen["staged"] = Path(staged)
+        seen["files"] = list(expected_files)
+        seen["fields"] = list(price_fields)
+        return real(staged, expected_files=expected_files, price_fields=price_fields)
+
+    monkeypatch.setattr(prep, "verify_staged", spy)
+    target = tmp_path / "search_cache"
+    prep.prepare(
+        target,
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+
+    assert "adjclose.parquet" in seen["files"]
+    assert "adjclose" in seen["fields"]
+    # The check ran against the staging directory, not the target.
+    assert Path(seen["staged"]).name != target.name
+    assert "staged" in str(Path(seen["staged"]).name) or Path(seen["staged"]).name.startswith(".")
+
+
+# --- what the replace keeps and what it deletes -----------------------------
+
+
+def test_close_parquet_is_preserved_not_deleted(tmp_path: Path, monkeypatch) -> None:
+    """The production cache's unadjusted close is not this builder's to delete."""
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    target = tmp_path / "search_cache"
+    target.mkdir()
+    (target / "close.parquet").write_bytes(b"unadjusted close, owned by the production cache")
+    (target / "obsolete_field.parquet").write_bytes(b"no longer produced")
+
+    prep.prepare(
+        target,
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+    payload = _manifest(target)
+
+    assert (target / "close.parquet").exists(), "close.parquet was deleted"
+    assert payload["preserved_files"] == ["close.parquet"]
+    assert payload["removed_files"] == ["obsolete_field.parquet"]
+    assert not (target / "obsolete_field.parquet").exists()
+
+
+def test_the_manifest_lists_every_file_the_run_wrote(built: Path) -> None:
+    """``written_files`` must cover the two manifests written after the replace."""
+
+    payload = _manifest(built)
+
+    assert set(payload["replaced_files"]) == set(payload["written_files"]) - set(payload["post_replace_files"])
+    assert sorted(payload["post_replace_files"]) == ["coverage_report.json", "prep_manifest.json"]
+    assert "prep_manifest.json" in payload["written_files"]
+    assert "coverage_report.json" in payload["written_files"]
+    # And every claimed file is really there.
+    for name in payload["written_files"]:
+        assert (built / name).exists(), name
+
+
+def test_removed_and_preserved_are_disjoint_and_reported_even_when_empty(built: Path) -> None:
+    payload = _manifest(built)
+    assert set(payload["removed_files"]) & set(payload["preserved_files"]) == set()
+    assert payload["removed_files"] == []
+    assert payload["preserved_files"] == []
+
+
+# --- the two financial keys mean different things ---------------------------
+
+
+def test_the_financial_quarter_keys_say_what_they_are(tmp_path: Path, monkeypatch) -> None:
+    """``financial_quarters`` is the merged span, ``financial_pull_quarters`` the pull."""
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    calls: list[tuple[str, str]] = []
+    prep.prepare(
+        tmp_path / "search_cache",
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull(calls),
+        industry_pull=_stub_industry_pull([]),
+    )
+    payload = _manifest(tmp_path / "search_cache")
+
+    assert payload["financial_pull_quarters"] == ["2024q1", "2024q4"]
+    assert calls == [("2024q1", "2024q4")]
+    # The merged files run back to 2016q1 even though the pull started at 2024q1.
+    assert payload["financial_report_window"][0] == "2016-03-31"
+    assert payload["financial_quarters"] != payload["financial_pull_quarters"]
+
+
+def test_a_cache_that_needed_no_financial_pull_reports_none(tmp_path: Path, monkeypatch) -> None:
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    # Extend the local financials with all four 2024 report periods so the gap is
+    # empty.  One 2024-12-31 row is not enough: the gap is computed per quarter,
+    # so 2024q1..2024q3 would still be missing and would still be pulled.
+    quarters_2024 = [pd.Timestamp(f"2024-{month:02d}-{day:02d}") for month, day in ((3, 31), (6, 30), (9, 30), (12, 31))]
+    for table in FINANCIAL_TABLES:
+        frame = pd.read_parquet(source / f"{table}.parquet")
+        template = frame.loc[frame["report"] == pd.Timestamp("2023-12-31")]
+        extras = []
+        for quarter in quarters_2024:
+            extra = template.copy()
+            extra["report"] = quarter
+            extra["dt"] = quarter + pd.Timedelta(days=30)
+            extra["update_time"] = quarter + pd.Timedelta(days=30)
+            extras.append(extra)
+        pd.concat([frame, *extras], ignore_index=True).to_parquet(source / f"{table}.parquet", index=False)
+
+    calls: list[tuple[str, str]] = []
+    prep.prepare(
+        tmp_path / "search_cache",
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull(calls),
+        industry_pull=_stub_industry_pull([]),
+    )
+    payload = _manifest(tmp_path / "search_cache")
+    assert calls == [], calls
+    assert payload["financial_pull_quarters"] is None
+    assert payload["financial_report_window"][1] == "2024-12-31"
+
+
+def test_the_report_window_ignores_a_table_with_no_rows() -> None:
+    """A zero-row table used to reach ``NaT.strftime`` and raise a pandas error.
+
+    The builder now derives the window from the tables that carry rows.  This
+    exercises the derivation itself, because a zero-row table can no longer get
+    through ``prepare`` -- the staged check rejects it first, which is the
+    earlier and more precise failure.
+    """
+
+    table_with_rows = pd.DataFrame({"report": [pd.Timestamp("2016-03-31"), pd.Timestamp("2024-12-31")]})
+    table_without_rows = pd.DataFrame({"report": pd.to_datetime([])})
+
+    bounds: list[pd.Timestamp] = []
+    empty: list[str] = []
+    for name, part in (("income", table_with_rows), ("cashflow", table_without_rows)):
+        if part.empty:
+            empty.append(name)
+            continue
+        reports = pd.to_datetime(part["report"]).dropna()
+        if not reports.empty:
+            bounds.extend([reports.min(), reports.max()])
+
+    assert empty == ["cashflow"]
+    assert min(bounds).strftime("%Y-%m-%d") == "2016-03-31"
+    assert max(bounds).strftime("%Y-%m-%d") == "2024-12-31"
+
+
+def test_the_report_window_ignores_a_table_with_no_rows(tmp_path: Path, monkeypatch) -> None:
+    """An empty table must not poison the window with ``NaT``.
+
+    ``cashflow`` carries no rows at all while the other two tables do.  The
+    window has to be measured over the tables that exist, and the empty one has
+    to be named in the manifest rather than silently dropped.
+    """
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    (source / "cashflow.parquet").unlink()
+
+    def pull_without_cashflow(*, symbols, start_quarter, end_quarter):
+        frame, rows = _stub_financial_pull([])(
+            symbols=symbols, start_quarter=start_quarter, end_quarter=end_quarter
+        )
+        frame = frame.loc[frame["table"] != "cashflow"].reset_index(drop=True)
+        return frame, {table: rows[table] for table in rows if table != "cashflow"}
+
+    target = tmp_path / "search_cache"
+    with pytest.raises(RuntimeError, match="cashflow"):
+        prep.prepare(
+            target,
+            force=True,
+            local_root=source,
+            universe=tuple(LOCAL_SYMBOLS),
+            fundamental_pull=pull_without_cashflow,
+            industry_pull=_stub_industry_pull([]),
+        )
+    # The staged check is what stopped it, and it stopped it before any file
+    # reached the target.
+    assert not (target / prep.PREP_MANIFEST).exists()
+    assert not (target / "balance_sheet.parquet").exists()
+
+
+def test_a_zero_row_financial_table_is_refused_before_the_replace(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A zero-row table is named by the staged check, not by pandas.
+
+    The old code wrote the empty parquet and then raised
+    ``NaTType does not support strftime`` from inside the window arithmetic --
+    an internal message standing in for the fact that a file is empty.
+    """
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    (source / "cashflow.parquet").unlink()
+
+    def pull_without_cashflow(*, symbols, start_quarter, end_quarter):
+        frame, rows = _stub_financial_pull([])(
+            symbols=symbols, start_quarter=start_quarter, end_quarter=end_quarter
+        )
+        frame = frame.loc[frame["table"] != "cashflow"].reset_index(drop=True)
+        return frame, {table: rows[table] for table in rows if table != "cashflow"}
+
+    target = tmp_path / "search_cache"
+    with pytest.raises(RuntimeError, match="cashflow.parquet has no rows"):
+        prep.prepare(
+            target,
+            force=True,
+            local_root=source,
+            universe=tuple(LOCAL_SYMBOLS),
+            fundamental_pull=pull_without_cashflow,
+            industry_pull=_stub_industry_pull([]),
+        )
+    assert not (target / prep.PREP_MANIFEST).exists()
+
+
+def test_no_financial_rows_at_all_is_an_explicit_error(tmp_path: Path, monkeypatch) -> None:
+    """No usable report date anywhere must raise, never reach ``NaT.strftime``.
+
+    Every table carries rows, so the staged check has nothing to object to; what
+    is missing is the report *period*.  That is the window arithmetic's own
+    failure and it has to say so in its own words.
+    """
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    # No local financial table may survive: one that does carries its own report
+    # quarters and the merged panel would have a window without the vendor.
+    for table in FINANCIAL_TABLES:
+        path = source / f"{table}.parquet"
+        if path.exists():
+            path.unlink()
+
+    def pull_without_report_dates(*, symbols, start_quarter, end_quarter):
+        frame, rows = _stub_financial_pull([])(
+            symbols=symbols, start_quarter=start_quarter, end_quarter=end_quarter
+        )
+        frame["report"] = pd.NaT
+        return frame, rows
+
+    target = tmp_path / "search_cache"
+    with pytest.raises(ValueError, match="no financial rows"):
+        prep.prepare(
+            target,
+            force=True,
+            local_root=source,
+            universe=tuple(LOCAL_SYMBOLS),
+            fundamental_pull=pull_without_report_dates,
+            industry_pull=_stub_industry_pull([]),
+        )
+    assert not (target / prep.PREP_MANIFEST).exists()
+
+
+# --- CLI exit codes and the reuse path --------------------------------------
+
+
+def _run_cli(monkeypatch, argv: list[str]) -> tuple[int, str, list[dict]]:
+    """Run ``main`` in-process and capture its printed JSON objects."""
+
+    printed: list[dict] = []
+
+    def capture(text, *args, **kwargs):
+        printed.append(json.loads(text))
+
+    monkeypatch.setattr("builtins.print", capture)
+    code = prep.main(argv)
+    return code, "", printed
+
+
+def test_the_cli_exits_1_when_the_probe_is_refused(monkeypatch) -> None:
+    def refuse():
+        raise RuntimeError("QuotaExceeded: Quota exceeded")
+
+    monkeypatch.setattr(prep, "probe", refuse)
+    code, _, printed = _run_cli(monkeypatch, ["--probe"])
+
+    assert code == 1, "a refused probe must fail the process"
+    assert printed[-1]["ok"] is False
+    assert "QuotaExceeded" in printed[-1]["error"]
+
+
+def test_the_cli_exits_1_when_prepare_fails(monkeypatch, tmp_path: Path) -> None:
+    def boom(*args, **kwargs):
+        raise RuntimeError("vendor died")
+
+    monkeypatch.setattr(prep, "prepare", boom)
+    code, _, printed = _run_cli(monkeypatch, ["--out", str(tmp_path / "cache")])
+
+    assert code == 1, "a failed prepare must fail the process"
+    assert printed[-1]["ok"] is False
+    assert printed[-1]["stage"] == "prepare"
+
+
+def test_the_cli_exits_0_on_a_completed_run(monkeypatch, tmp_path: Path) -> None:
+    class _Fake:
+        def as_payload(self):
+            return {
+                "symbol_count": 60,
+                "price_window": ["2020-01-01", "2024-12-31"],
+                "industry_distribution": {"40": 2},
+                "shortfall": [],
+                "api_calls": 3,
+                "fetched_at": "2026-10-20T00:00:00+08:00",
+            }
+
+    monkeypatch.setattr(prep, "prepare", lambda *a, **k: _Fake())
+    code, _, printed = _run_cli(monkeypatch, ["--out", str(tmp_path / "cache")])
+
+    assert code == 0
+    assert printed[-1]["ok"] is True
+    assert printed[-1]["reused"] is False
+    assert printed[-1]["data_source"] == "this run"
+
+
+def test_the_cli_exits_0_and_says_so_when_it_reuses_an_existing_manifest(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The reuse path returns the old manifest; the output must not look like a pull."""
+
+    target = tmp_path / "search_cache"
+    target.mkdir()
+    (target / prep.PREP_MANIFEST).write_text(
+        json.dumps(
+            {
+                "symbols": ["A"],
+                "symbol_count": 1,
+                "price_window": ["2020-01-01", "2024-12-31"],
+                "industry_distribution": {},
+                "shortfall": [],
+                "api_calls": 2,
+                "fetched_at": "2026-01-01T00:00:00+08:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Fake:
+        def as_payload(self):
+            return json.loads((target / prep.PREP_MANIFEST).read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(prep, "prepare", lambda *a, **k: _Fake())
+    code, _, printed = _run_cli(monkeypatch, ["--out", str(target)])
+
+    assert code == 0
+    assert printed[-1]["reused"] is True
+    assert "existing manifest" in printed[-1]["data_source"]
+    assert printed[-1]["fetched_at"] == "2026-01-01T00:00:00+08:00"
+
+
+def test_a_force_run_on_an_existing_manifest_is_not_reported_as_reuse(monkeypatch, tmp_path: Path) -> None:
+    target = tmp_path / "search_cache"
+    target.mkdir()
+    (target / prep.PREP_MANIFEST).write_text(json.dumps({"symbols": []}), encoding="utf-8")
+
+    class _Fake:
+        def as_payload(self):
+            return {
+                "symbol_count": 60,
+                "price_window": ["2020-01-01", "2024-12-31"],
+                "industry_distribution": {},
+                "shortfall": [],
+                "api_calls": 5,
+                "fetched_at": "2026-10-20T00:00:00+08:00",
+            }
+
+    monkeypatch.setattr(prep, "prepare", lambda *a, **k: _Fake())
+    code, _, printed = _run_cli(monkeypatch, ["--out", str(target), "--force"])
+
+    assert code == 0
+    assert printed[-1]["reused"] is False

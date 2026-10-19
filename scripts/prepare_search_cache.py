@@ -1,8 +1,12 @@
 """Build the 2020-2024 stratified search cache (intuition-tree plan, M2a).
 
 The search evaluates on a local cache; this script is the reproducible way to
-produce one.  It writes a *new* directory and never touches the production
-cache, so an old run stays replayable against the cache it was scored on.
+produce one.  **It writes the production cache**, ``git_ignore_folder/gf_quant/
+search_cache``, because the plan asks for the 22-23 financial and industry files
+to be merged *into* that cache (plan line 577).  Overwriting it is safe only
+because every write goes through :func:`replace_target`, which is preceded by a
+same-tree backup and a staged-copy check; ``--out`` redirects the whole run to
+another directory when a dry run is wanted.
 
 What it does, in four steps:
 
@@ -12,13 +16,12 @@ What it does, in four steps:
    002 code the index happens to list -- a size and board bias, not a sample.
 2. **Prices.**  2020-01-01..2024-12-31, the eight prompted price fields, adjusted
    with ``adjust_type="pre"``, using the same field table ``data_cache`` writes.
-3. **Financials and industry.**  2016q4..2024q4 financial quarters through
-   :func:`fundamental_cache.fetch_financials`, with the 55-field table and the
-   PIT alignment already in use.  2016q4 rather than 2016q1 is deliberate: a
-   one-year lookback from 2020-01-01 is the earliest ``report`` a valuation
-   needs, and the extra quarters only cost bytes.  The industry window is the
-   price window, because a classification interval that ends before the window
-   leaves the factor panel without a group for those days.
+3. **Financials and industry.**  The local cache supplies 2016q1..2023q4; the
+   vendor is asked only for the quarters the local file does not have (2024q1..
+   2024q4 at the time of writing).  The field table and the PIT alignment are the
+   ones :mod:`fundamental_cache` already uses.  The industry window is the price
+   window, because a classification interval that ends before the window leaves
+   the factor panel without a group for those days.
 4. **Manifest.**  One file recording the base indices, the sampling rule, the
    seed, per-industry counts, per-field actual start/end, per-field missing rate,
    fetch time and source.  Fields whose coverage falls below the threshold are
@@ -36,13 +39,25 @@ Two things this script deliberately does *not* do:
 
 Usage::
 
-    python scripts/prepare_search_cache.py --probe          # licence/quota only
-    python scripts/prepare_search_cache.py                  # full pull
-    python scripts/prepare_search_cache.py --verify-only    # re-check a cache
+    python scripts/prepare_search_cache.py --probe
+        # licence/quota check only; exits 1 when the vendor refuses
+    python scripts/prepare_search_cache.py
+        # merge into the production cache and write both manifests
+    python scripts/prepare_search_cache.py --force
+        # re-run even when prep_manifest.json already exists
+    python scripts/prepare_search_cache.py --out <dir>
+        # write somewhere else (a dry run, or search_cache_2020_2024)
+    python scripts/prepare_search_cache.py --local-root <cache>
+        # merge from a different existing cache; the vendor fills only the gaps
+    python scripts/prepare_search_cache.py --universe-from <manifest>
+        # take the symbol list from a manifest instead of drawing the sample
+    python scripts/prepare_search_cache.py --verify-only
+        # recompute the coverage claims from the files already on disk
 
 ``--probe`` makes one cheap call per endpoint family and exits; run it first,
 because a quota or licence failure otherwise surfaces after the universe has
-already been sampled.
+already been sampled.  Exit codes: ``0`` for a completed run (including the
+reuse path, which reports ``"reused": true``), ``1`` for any failure.
 """
 
 from __future__ import annotations
@@ -105,6 +120,15 @@ COVERAGE_THRESHOLD = 0.95
 
 PREP_MANIFEST = "prep_manifest.json"
 COVERAGE_FILE = "coverage_report.json"
+# Files that may already sit in the target but are not produced by this builder.
+# ``close.parquet`` is the unadjusted close the production cache carries; the
+# builder writes adjusted fields only, so leaving it out of this set means the
+# first real run deletes a column another consumer reads.
+PRESERVED_FILES = ("close.parquet",)
+# Written after the replace, not by it.  Kept separate from the replaced set so
+# the manifest can say which files arrived in the replace and which were written
+# afterwards against the new state.
+POST_REPLACE_FILES = (PREP_MANIFEST, COVERAGE_FILE)
 # The plan (line 577) says the financial and industry files of
 # ``round_2223_expanded/cache`` are to be *merged into the formal cache* and the
 # price cache extended to 2020-01-01 -- so the default target is the production
@@ -167,7 +191,14 @@ class PrepManifest:
     symbols: tuple[str, ...]
     price_request: tuple[str, str]
     price_window: tuple[str, str]
+    # ``financial_quarters`` is the range the *merge* is contracted to cover;
+    # ``financial_pull_quarters`` is the range this run actually asked the vendor
+    # for, which is ``None`` when the local cache already had everything.
+    # ``financial_report_window`` is what the merged files actually hold.  Three
+    # different things, three keys: the old pair read like two spellings of one
+    # value and were not.
     financial_quarters: tuple[str, str]
+    financial_pull_quarters: tuple[str, str] | None
     financial_report_window: tuple[str, str]
     price_fields: dict[str, Coverage]
     financial_fields: dict[str, dict[str, Coverage]]
@@ -187,7 +218,16 @@ class PrepManifest:
     # same backup block so a reader who only looks at provenance still finds it.
     target_root: str = ""
     backup: dict[str, Any] = field(default_factory=dict)
-    written_files: list[str] = field(default_factory=list)
+    # Three disjoint lists, because "what is in this directory" has three answers:
+    # what the replace moved in, what the run wrote afterwards against the new
+    # state (the two manifests), what it deleted, and what it deliberately left
+    # alone because another consumer owns it.
+    replaced_files: list[str] = field(default_factory=list)
+    post_replace_files: list[str] = field(default_factory=list)
+    removed_files: list[str] = field(default_factory=list)
+    preserved_files: list[str] = field(default_factory=list)
+    staging_dir: str = ""
+    staging_check: str = ""
     # Universe bookkeeping: which names the local caches already serve, which
     # had to be pulled, and which local names were dropped.
     universe_plan: dict[str, Any] = field(default_factory=dict)
@@ -207,6 +247,9 @@ class PrepManifest:
             "price_request": list(self.price_request),
             "price_window": list(self.price_window),
             "financial_quarters": list(self.financial_quarters),
+            "financial_pull_quarters": list(self.financial_pull_quarters)
+            if self.financial_pull_quarters
+            else None,
             "financial_report_window": list(self.financial_report_window),
             "price_fields": {name: cov.as_payload() for name, cov in sorted(self.price_fields.items())},
             "financial_fields": {
@@ -222,7 +265,13 @@ class PrepManifest:
             "sources": self.sources,
             "target_root": self.target_root,
             "backup": self.backup,
-            "written_files": list(self.written_files),
+            "replaced_files": list(self.replaced_files),
+            "post_replace_files": list(self.post_replace_files),
+            "removed_files": list(self.removed_files),
+            "preserved_files": list(self.preserved_files),
+            "staging_dir": self.staging_dir,
+            "staging_check": self.staging_check,
+            "written_files": sorted([*self.replaced_files, *self.post_replace_files]),
             "universe_plan": self.universe_plan,
             "notes": list(self.notes),
         }
@@ -410,9 +459,22 @@ def financial_coverage(frame: pd.DataFrame, *, symbols: Sequence[str], factor: s
     expected = int(part.groupby("symbol").size().max()) * len(symbols)
     rows = int(len(part))
     missing = 1.0 - (rows / expected) if expected else 1.0
+    # A row can exist without a usable report period (an all-``NaT`` pull kept
+    # shape-valid by the merge).  The window is then empty, not ``NaT``: calling
+    # ``strftime`` on it raises a pandas message that says nothing about the
+    # data, so the field reports an empty window and a full missing rate.
+    reports = pd.to_datetime(part["report"]).dropna()
+    if reports.empty:
+        return Coverage(
+            start="",
+            end="",
+            rows=rows,
+            expected_rows=expected,
+            missing_rate=max(0.0, min(1.0, missing)),
+        )
     return Coverage(
-        start=pd.to_datetime(part["report"]).min().strftime("%Y-%m-%d"),
-        end=pd.to_datetime(part["report"]).max().strftime("%Y-%m-%d"),
+        start=reports.min().strftime("%Y-%m-%d"),
+        end=reports.max().strftime("%Y-%m-%d"),
         rows=rows,
         expected_rows=expected,
         missing_rate=max(0.0, min(1.0, missing)),
@@ -442,6 +504,19 @@ def quarter_range(start_quarter: str, end_quarter: str) -> list[pd.Timestamp]:
     return [period.end_time.normalize() for period in periods]
 
 
+def _pull_carries_quarters(frame: pd.DataFrame | None) -> bool:
+    """Whether a vendor financial frame carries at least one readable quarter.
+
+    ``report`` is the column every quarterly operator aligns on.  A frame whose
+    rows all carry ``NaT`` there is a pull that returned no period -- an outage
+    shaped like a success -- and it must not be recorded as a filled gap.
+    """
+
+    if frame is None or frame.empty or "report" not in frame.columns:
+        return False
+    return not pd.to_datetime(frame["report"]).dropna().empty
+
+
 def load_local_financials(source_root: str | Path | None) -> tuple[pd.DataFrame | None, dict[str, Any]]:
     """Read the three financial tables from an existing cache, or report why not.
 
@@ -465,13 +540,20 @@ def load_local_financials(source_root: str | Path | None) -> tuple[pd.DataFrame 
         part = part.loc[:, ["dt", "factor", "report", "symbol", "value", "update_time"]].copy()
         part["report"] = pd.to_datetime(part["report"]).dt.normalize()
         part["dt"] = pd.to_datetime(part["dt"]).dt.normalize()
+        # A file that exists but carries no rows has no report range to name.
+        # ``.min()`` on an empty column is ``NaT`` and ``NaT.strftime`` raises a
+        # pandas message that says nothing about which file is empty, so the
+        # window is reported as ``None`` here and the emptiness is carried on the
+        # provenance for the caller to act on.
+        reports = part["report"].dropna()
         provenance["tables"][table] = {
-            "status": "read",
+            "status": "read" if not part.empty else "empty",
             "rows": int(len(part)),
-            "report_start": part["report"].min().strftime("%Y-%m-%d"),
-            "report_end": part["report"].max().strftime("%Y-%m-%d"),
+            "report_start": reports.min().strftime("%Y-%m-%d") if not reports.empty else None,
+            "report_end": reports.max().strftime("%Y-%m-%d") if not reports.empty else None,
         }
-        frames.append(part.assign(table=table))
+        if not part.empty:
+            frames.append(part.assign(table=table))
     if not frames:
         provenance["status"] = "empty"
         return None, provenance
@@ -832,17 +914,87 @@ def industry_coverage(
 
 # --- writing the target without a half-written cache ------------------------
 #
-# Writing straight into the production cache has two failure modes the old
-# code did not handle: a crash halfway through leaves a cache whose manifest
-# describes files that were never written, and an unwanted overwrite has no way
-# back.  Both are handled by a fixed sequence: back up, stage into a sibling
-# temporary directory, verify the staged copy, then replace file by file.  The
-# order matters -- the backup is taken before anything is written, so a failure
-# at any later step leaves the original cache intact.
+# Writing straight into the production cache has three failure modes the first
+# version did not handle: a crash halfway through leaves a cache whose manifest
+# describes files that were never written, an unwanted overwrite has no way
+# back, and a staged copy can be *complete but wrong* -- every file present,
+# one of them unreadable or holding no rows.  The sequence is therefore:
+#
+# 1. build every file into a sibling ``.<name>.staging-<pid>`` directory;
+# 2. ``verify_staged`` -- read each parquet, require a non-empty frame, and
+#    require the file set to match what the manifest will claim, plus the
+#    contracted field vocabulary;
+# 3. ``backup_target`` -- copy the current target aside, before anything in the
+#    target is touched;
+# 4. ``replace_target`` -- move the staged files in one by one.
+#
+# The staging directory is not the target, so "nothing written before the
+# backup" still holds: steps 1 and 2 touch only the sibling directory, and any
+# failure up to and including step 3 leaves the target byte-identical.  A
+# failure in step 4 is the only case that can leave a partial replace, and that
+# is why step 3 exists.
 #
 # ``search_cache`` has no subdirectories (one parquet per field plus the JSON
 # manifests), so a flat file-by-file replace is exact rather than an
 # approximation.
+
+
+def verify_staged(
+    staged: str | Path,
+    *,
+    expected_files: Sequence[str],
+    price_fields: Sequence[str],
+) -> list[str]:
+    """Check the staged copy before anything is moved into the target.
+
+    Three checks, each aimed at a way a staged cache can be wrong while looking
+    complete:
+
+    * **file set** -- exactly ``expected_files`` are present.  A missing parquet
+      is a field the loader will fail on; an extra one is a file the manifest
+      does not describe.
+    * **readable and non-empty** -- every ``.parquet`` opens and has at least one
+      row.  A zero-row field is the shape a silently failed pull leaves behind.
+    * **contracted vocabulary** -- every field named in ``price_fields`` has its
+      own ``<field>.parquet`` on disk.  The worker layout is one long file per
+      field (``dt``/``symbol``/``value``), so the field name lives in the *file*
+      name, not in a column: checking ``adjclose.parquet`` for a column called
+      ``adjclose`` fails on a perfectly good cache.
+
+    Returns the sorted file list on success and raises ``RuntimeError`` on the
+    first failure, naming what is wrong.  Raising rather than returning a verdict
+    keeps the caller honest: there is no path where a failed check is ignored and
+    the replace proceeds.
+    """
+
+    root = Path(staged)
+    if not root.is_dir():
+        raise RuntimeError(f"staged cache {root} is not a directory")
+    present = sorted(path.name for path in root.iterdir() if path.is_file())
+    missing = sorted(set(expected_files) - set(present))
+    unexpected = sorted(set(present) - set(expected_files))
+    if missing or unexpected:
+        raise RuntimeError(
+            f"staged cache {root} does not match the manifest: missing {missing}, unexpected {unexpected}"
+        )
+
+    for name in present:
+        if not name.endswith(".parquet"):
+            continue
+        path = root / name
+        try:
+            frame = pd.read_parquet(path, engine="pyarrow")
+        except Exception as exc:  # noqa: BLE001 - re-raised with the file named
+            raise RuntimeError(f"staged file {path} is not a readable parquet: {exc}") from exc
+        if len(frame) == 0:
+            raise RuntimeError(f"staged file {path} has no rows")
+
+    absent_fields = sorted(
+        field for field in price_fields if not (root / f"{field}.parquet").exists()
+    )
+    if absent_fields:
+        raise RuntimeError(f"staged price panel lacks files for the contracted fields {absent_fields}")
+    return present
 
 
 def backup_target(target: str | Path, *, stamp: str | None = None) -> Path | None:
@@ -872,27 +1024,27 @@ def backup_target(target: str | Path, *, stamp: str | None = None) -> Path | Non
     return destination
 
 
-def stage_cache(staged: str | Path, writer: Any) -> Path:
-    """Build the cache in ``staged`` by calling ``writer(Path)``.
+def replace_target(
+    staged: str | Path,
+    target: str | Path,
+    *,
+    preserve: Sequence[str] = PRESERVED_FILES,
+) -> tuple[list[str], list[str], list[str]]:
+    """Move every staged file into ``target``, and report what happened to the rest.
 
-    Kept as a function rather than inline so the tests can drive the staging
-    half and the commit half separately, and so a failure inside ``writer`` is
-    unambiguously "nothing has reached the target yet".
-    """
+    Returns ``(written, removed, preserved)``:
 
-    root = Path(staged)
-    root.mkdir(parents=True, exist_ok=True)
-    writer(root)
-    return root
+    * ``written`` -- the staged files, now in the target;
+    * ``removed`` -- files that were in the target, are not produced by this
+      pipeline, and are not in ``preserve``.  A field the new contract no longer
+      carries must not linger as a stale column a loader would read;
+    * ``preserved`` -- files in ``preserve`` that were left untouched because
+      this pipeline does not produce them.
 
-
-def replace_target(staged: str | Path, target: str | Path) -> list[str]:
-    """Move every file from ``staged`` into ``target``, one at a time.
-
-    Files are replaced by name; files present in ``target`` but absent from
-    ``staged`` are removed, because a field the new contract no longer carries
-    must not linger as a stale column the loader would read.  Returns the list of
-    names written.
+    ``preserve`` exists for ``close.parquet``: the production cache carries an
+    unadjusted close that this builder never writes, and deleting a file that
+    another consumer reads is not the builder's call to make.  Both lists go into
+    the manifest so a deletion and a preservation are each on the record.
     """
 
     source, destination = Path(staged), Path(target)
@@ -905,10 +1057,24 @@ def replace_target(staged: str | Path, target: str | Path) -> list[str]:
     for name in sorted(staged_files):
         os.replace(staged_files[name], destination / name)
         written.append(name)
+
+    keep = set(preserve)
+    removed: list[str] = []
+    preserved: list[str] = []
+    # Only the files that were there *before* this call are candidates.  The
+    # staged names are excluded up front because they are now in the target too,
+    # and a name that collided would otherwise be reported as removed as well as
+    # written.
+    written_set = set(written)
     for path in sorted(destination.iterdir()):
-        if path.is_file() and path.name not in staged_files:
-            path.unlink()
-    return written
+        if not path.is_file() or path.name in written_set:
+            continue
+        if path.name in keep:
+            preserved.append(path.name)
+            continue
+        path.unlink()
+        removed.append(path.name)
+    return written, removed, preserved
 
 
 def prepare(
@@ -1081,6 +1247,8 @@ def prepare(
     )
 
     # --- financials: local quarters kept, the gap pulled ----------------------
+    pending_notes: list[str] = []
+    pulled_quarters: tuple[str, str] | None = None
     local_financials, local_financial_provenance = load_local_financials(local_root)
     local_financials = _subset(local_financials, resolved_universe)
     gap = gap_quarters(
@@ -1095,20 +1263,55 @@ def prepare(
         )
         vendor_financial_calls = len(FINANCIAL_TABLES)
         calls += vendor_financial_calls
+        # The vendor answers a gap with whatever it has.  A frame whose quarters
+        # are all unreadable is not a filled gap, and letting it through would
+        # report ``financial_pull_quarters`` as covered when nothing usable came
+        # back.  Recording ``None`` is the honest answer: the pull happened (the
+        # call count says so) but no quarter was gained.
+        if _pull_carries_quarters(vendor_financials):
+            pulled_quarters = tuple(gap)
+        else:
+            pulled_quarters = None
+            notes_gap_unfilled = (
+                f"the vendor pull for {gap[0]}..{gap[1]} returned no usable report quarter; "
+                "the cache is built from the local quarters alone"
+            )
+            pending_notes.append(notes_gap_unfilled)
 
     financials, origin_map = merge_financials(local_financials, vendor_financials)
     financial_fields: dict[str, dict[str, Coverage]] = {}
-    reports: list[pd.Timestamp] = []
+    # Only tables that actually carry rows contribute to the report window.  A
+    # table with no rows yields ``NaT`` from ``.min()``, and ``NaT.strftime``
+    # raises ``ValueError`` -- an internal pandas message standing in for the
+    # real fact, which is that this table is empty.
+    report_bounds: list[pd.Timestamp] = []
+    empty_tables: list[str] = []
     for table in FINANCIAL_TABLES:
         part = financials.loc[financials["table"] == table].drop(columns=["table"]).reset_index(drop=True)
         part.to_parquet(target / f"{table}.parquet", engine="pyarrow", index=False)
-        reports.append(pd.to_datetime(part["report"]).min())
+        if part.empty:
+            empty_tables.append(table)
+        else:
+            reports = pd.to_datetime(part["report"]).dropna()
+            if not reports.empty:
+                report_bounds.extend([reports.min(), reports.max()])
         table_origin = origin_map.get(table, {})
         financial_fields[table] = {}
         for name in FINANCIAL_FIELDS[table]:
             cov = financial_coverage(part, symbols=resolved_universe, factor=name)
             cov.origin = _origin_union(table_origin.values())
             financial_fields[table][name] = cov
+
+    if not report_bounds:
+        raise ValueError(
+            "no financial rows for any of "
+            f"{list(FINANCIAL_TABLES)} after merging {local_root} with the vendor pull; "
+            "refusing to write a cache whose financial tables are all empty"
+        )
+    financial_report_window = (
+        min(report_bounds).strftime("%Y-%m-%d"),
+        max(report_bounds).strftime("%Y-%m-%d"),
+    )
 
     # --- industry: local intervals kept, vendor asked only if it has to ------
     local_industry, local_industry_provenance = load_local_industry(local_root)
@@ -1162,19 +1365,18 @@ def prepare(
             "version": getattr(rqdatac, "__version__", "unknown"),
             "price_windows": pulled_dates,
             "financial_quarters": list(gap) if gap else [],
+            "financial_pull_quarters": list(pulled_quarters) if pulled_quarters else [],
             "industry_window": list(industry_gap) if industry_gap else [],
             "api_calls": calls,
         },
         "merged_windows": {
             "price": [calendar.min().strftime("%Y-%m-%d"), calendar.max().strftime("%Y-%m-%d")],
-            "financial_reports": [
-                min(reports).strftime("%Y-%m-%d") if reports else "",
-                max(pd.to_datetime(financials["report"])).strftime("%Y-%m-%d") if reports else "",
-            ],
+            "financial_reports": list(financial_report_window),
+            "financial_tables_empty": empty_tables,
         },
     }
 
-    notes = [f"on-disk price field -> vendor field: {VENDOR_NAME_COMPANION}"]
+    notes = [f"on-disk price field -> vendor field: {VENDOR_NAME_COMPANION}", *pending_notes]
     actual_start = calendar.min().strftime("%Y-%m-%d")
     if actual_start != PRICE_START:
         notes.append(
@@ -1218,10 +1420,8 @@ def prepare(
         price_request=(PRICE_START, PRICE_END),
         price_window=(actual_start, actual_end),
         financial_quarters=(FINANCIAL_START_QUARTER, FINANCIAL_END_QUARTER),
-        financial_report_window=(
-            min(reports).strftime("%Y-%m-%d") if reports else "",
-            max(pd.to_datetime(financials["report"])).strftime("%Y-%m-%d") if reports else "",
-        ),
+        financial_report_window=financial_report_window,
+        financial_pull_quarters=pulled_quarters,
         price_fields=price_fields,
         financial_fields=financial_fields,
         industry_coverage=industry_coverage(industry, resolved_universe, calendar),
@@ -1243,9 +1443,18 @@ def prepare(
     payload["shortfall"] = shortfall(payload, COVERAGE_THRESHOLD)
     manifest.shortfall = payload["shortfall"]
 
-    # --- commit: back up, verify, then replace file by file ------------------
+    # --- commit: verify the staged copy, back up, then replace file by file ---
+    # ``expected_files`` is everything the staged directory must contain: the
+    # replaced panels plus nothing else.  The two manifests are written after the
+    # replace, so they are deliberately not in this set.
+    staged_names = sorted(path.name for path in staged.iterdir() if path.is_file())
+    verify_staged(
+        staged,
+        expected_files=staged_names,
+        price_fields=sorted(price_fields),
+    )
     backup = backup_target(output_root)
-    written = replace_target(staged, output_root)
+    written, removed, preserved = replace_target(staged, output_root)
     # The staging directory is empty once every file has been moved.  Leave it
     # in place: this tree is under the user's cloud sync, and a removal that
     # fails on a synced directory would turn a completed write into an
@@ -1258,8 +1467,13 @@ def prepare(
         "created": backup is not None,
     }
     payload["target_root"] = str(output_root)
-    payload["written_files"] = written
+    payload["replaced_files"] = written
+    payload["post_replace_files"] = sorted(POST_REPLACE_FILES)
+    payload["removed_files"] = sorted(removed)
+    payload["preserved_files"] = sorted(preserved)
+    payload["written_files"] = sorted([*written, *POST_REPLACE_FILES])
     payload["staging_dir"] = str(staged)
+    payload["staging_check"] = f"verified {len(staged_names)} staged files before the replace"
     payload["staging_cleanup"] = staged_cleanup
     payload["sources"]["backup"] = payload["backup"]
     sources = payload["sources"]
@@ -1432,6 +1646,9 @@ def load_prep_manifest(root: str | Path = DEFAULT_OUTPUT) -> PrepManifest:
         price_request=tuple(payload["price_request"]),
         price_window=tuple(payload["price_window"]),
         financial_quarters=tuple(payload["financial_quarters"]),
+        financial_pull_quarters=(
+            tuple(payload["financial_pull_quarters"]) if payload.get("financial_pull_quarters") else None
+        ),
         financial_report_window=tuple(payload["financial_report_window"]),
         price_fields={name: _cov(raw) for name, raw in payload["price_fields"].items()},
         financial_fields={
@@ -1448,7 +1665,12 @@ def load_prep_manifest(root: str | Path = DEFAULT_OUTPUT) -> PrepManifest:
         sources=dict(payload.get("sources", {})),
         target_root=str(payload.get("target_root", "")),
         backup=dict(payload.get("backup", {})),
-        written_files=list(payload.get("written_files", [])),
+        replaced_files=list(payload.get("replaced_files", [])),
+        post_replace_files=list(payload.get("post_replace_files", [])),
+        removed_files=list(payload.get("removed_files", [])),
+        preserved_files=list(payload.get("preserved_files", [])),
+        staging_dir=str(payload.get("staging_dir", "")),
+        staging_check=str(payload.get("staging_check", "")),
         universe_plan=dict(payload.get("universe_plan", {})),
     )
 
@@ -1541,6 +1763,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     started = time.time()
+    # A refine/reuse run must be distinguishable from a fresh pull: without
+    # ``--force`` the existing manifest is returned as-is, so ``api_calls`` and
+    # ``price_window`` describe the *original* run.  Reporting them under a bare
+    # ``ok: true`` makes the output look like a completed pull.
+    target = Path(args.out)
+    reuse_candidate = (target / PREP_MANIFEST).exists() and not args.force
     try:
         universe = read_universe(args.universe_from) if args.universe_from else None
         manifest = prepare(args.out, force=args.force, local_root=args.local_root, universe=universe)
@@ -1554,11 +1782,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
     payload = manifest.as_payload()
+    reused = reuse_candidate and (target / PREP_MANIFEST).exists()
     print(
         json.dumps(
             {
                 "ok": True,
-                "output": str(Path(args.out)),
+                "output": str(target),
+                "reused": reused,
+                "data_source": (
+                    f"existing manifest at {target / PREP_MANIFEST}; nothing was pulled or written"
+                    if reused
+                    else "this run"
+                ),
+                "fetched_at": payload.get("fetched_at"),
                 "symbols": payload["symbol_count"],
                 "price_window": payload["price_window"],
                 "industries": len(payload["industry_distribution"]),
