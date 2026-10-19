@@ -29,11 +29,6 @@ from dataclasses import dataclass
 MIN_MECHANISM_TAGS = 2
 MAX_MECHANISM_TAGS = 4
 
-# How many taxonomy families the report counts as "covered".  Derived from the
-# table below rather than written twice, so adding a family cannot leave the
-# denominator stale.
-TAXONOMY_SIZE = 12
-
 
 @dataclass(frozen=True)
 class MechanismFamily:

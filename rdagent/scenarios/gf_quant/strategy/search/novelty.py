@@ -41,7 +41,6 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from rdagent.scenarios.gf_quant.strategy.search.intuition import (
-    DRAFTS_PER_ROUND,
     Intuition,
     IntuitionFormatError,
 )

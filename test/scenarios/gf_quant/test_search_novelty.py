@@ -17,6 +17,7 @@ No test touches the network: the judge is a scripted callable.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 
 import pytest
@@ -83,6 +84,30 @@ def _memory(tmp_path) -> IntuitionMemory:
     return IntuitionMemory(tmp_path / "intuitions.sqlite")
 
 
+def _draft_blocks(prompt: str) -> list[str]:
+    """Split a judge prompt into one block per draft.
+
+    Each block runs from its ``草稿 N（id=...）`` header to the next one, which
+    makes "what did *this* draft retrieve" a question with one answer instead of
+    a substring search over the whole prompt.
+    """
+
+    markers = list(re.finditer(r"草稿 \d+（id=[^）]+）", prompt))
+    assert markers, "the prompt has no draft blocks"
+    blocks: list[str] = []
+    for index, match in enumerate(markers):
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(prompt)
+        blocks.append(prompt[match.start() : end])
+    return blocks
+
+
+def _recalled_ids(block: str) -> list[str]:
+    """The ids listed under the block's ``库内最近邻`` heading."""
+
+    section = block.split("库内最近邻", 1)[1]
+    return re.findall(r"\[([^\]\s]+)\]", section)
+
+
 class _Judge:
     """Scripted judge: one response per call, prompts recorded."""
 
@@ -90,7 +115,7 @@ class _Judge:
         self.responses = list(responses)
         self.prompts: list[str] = []
 
-    def create(self, *, user_prompt: str, system_prompt: str) -> str:
+    def create(self, *, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
         self.prompts.append(user_prompt)
         if not self.responses:
             raise AssertionError("judge called more times than scripted")
@@ -480,7 +505,9 @@ def test_a_rewrite_still_sees_the_idea_it_replaced(tmp_path) -> None:
     # The second prompt -- the rewrite's -- must still name the idea it replaced.
     assert drafts[1].intuition_id in judge.prompts[1]
     # And a draft still cannot retrieve itself.
-    assert drafts[0].intuition_id not in judge.prompts[0].split("库内最近邻")[1].split("判定口径")[0].split("int_")[0]
+    self_id = drafts[0].intuition_id
+    own_block = _draft_blocks(judge.prompts[0])[0]
+    assert self_id not in _recalled_ids(own_block)
     assert len(seen) == 1
     memory.close()
 
@@ -521,4 +548,74 @@ def test_history_is_capped_at_the_prompt_width(tmp_path) -> None:
     for index in range(25):
         memory.record(_drafts(1)[0] if index == 0 else parse_intuitions(json.dumps([_payload(index)], ensure_ascii=False))[0], run_id="run")
     assert len(memory.recent_history()) == 20
+    memory.close()
+
+
+# --- the judge's two prompt-side rules --------------------------------------
+
+
+def _judge_prompts_for(drafts, neighbours=None, pairs=None):
+    from rdagent.scenarios.gf_quant.strategy.search.novelty import _JUDGE_SYSTEM
+
+    return _JUDGE_SYSTEM + "\n" + judge_prompt(drafts, neighbours or {}, pairs or {})
+
+
+def test_the_judge_is_told_that_another_implementation_is_the_same_mechanism() -> None:
+    """F1: the rule the whole dedup rests on has to be in the prompt."""
+
+    drafts = _drafts(1)
+    text = _judge_prompts_for(drafts)
+    for phrase in ("换实现", "换持有期", "换股票池", "换因子表达式"):
+        assert phrase in text, phrase
+    assert "同一个经济机制" in text
+
+
+def test_the_rule_holds_in_the_system_message_not_only_the_task_message() -> None:
+    """The system message is where the judge gets its standing instruction.
+
+    If the "implementation does not matter" clause lived only in the per-round
+    text, a future edit to the task prompt could drop it silently.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.novelty import _JUDGE_SYSTEM
+
+    assert "implementation" in _JUDGE_SYSTEM
+    assert "same mechanism" in _JUDGE_SYSTEM
+
+
+# --- what retrieval may and may not see -------------------------------------
+
+
+def test_a_rejected_draft_is_not_recalled(tmp_path) -> None:
+    """F2: a discarded idea must not veto later attempts at its mechanism."""
+
+    memory = _memory(tmp_path)
+    (rejected,) = _drafts(1)
+    memory.record(rejected, run_id="run1", status=STATUS_REJECTED, verdict=VERDICT_NOVEL)
+    assert memory.neighbour_pool() == ()
+    memory.close()
+
+    kept_memory = _memory(tmp_path / "kept")
+    (kept_draft,) = parse_intuitions(json.dumps([_payload(7)], ensure_ascii=False))
+    kept_memory.record(kept_draft, run_id="run1", status=STATUS_PROPOSED, verdict=VERDICT_NOVEL)
+    assert [row.intuition_id for row in kept_memory.neighbour_pool()] == [kept_draft.intuition_id]
+    kept_memory.close()
+
+
+def test_a_draft_never_sees_itself_in_its_own_recall(tmp_path) -> None:
+    """F3: the draft sits in the table under its own id by judging time.
+
+    The row is written with the draft's own text, so it is its own closest
+    match -- the one configuration where dropping the self-id changes the
+    answer rather than merely mentioning it.
+    """
+
+    memory = _memory(tmp_path)
+    (draft,) = _drafts(1)
+    memory.record(draft, run_id="run1", status=STATUS_PROPOSED, verdict=VERDICT_NOVEL)
+    assert [row.intuition_id for row in memory.neighbour_pool()] == [draft.intuition_id]
+
+    agent = _agent(memory, _Judge([_judge_json([(draft.intuition_id, "novel")])]))
+    recall = agent._recall((draft,))[draft.intuition_id]
+    assert draft.intuition_id not in [row.intuition_id for row in recall]
     memory.close()

@@ -19,6 +19,7 @@ python-Levenshtein
 pytz
 PyYAML
 regex
+requests
 rich
 scipy
 tables

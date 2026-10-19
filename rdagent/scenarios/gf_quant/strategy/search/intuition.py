@@ -592,15 +592,17 @@ class _ClientAdapter:
         self.backend = backend
         self.json_mode = json_mode
 
-    def create(self, *, user_prompt: str, system_prompt: str) -> str:
+    def create(self, *, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
         backend = self.backend
+        extra = {} if temperature is None else {"temperature": temperature}
         if hasattr(backend, "build_messages_and_create_chat_completion"):
             return backend.build_messages_and_create_chat_completion(
                 user_prompt=user_prompt,
                 system_prompt=system_prompt,
                 json_mode=self.json_mode,
+                **extra,
             )
-        return backend(user_prompt=user_prompt, system_prompt=system_prompt)
+        return backend(user_prompt=user_prompt, system_prompt=system_prompt, **extra)
 
 
 class IntuitionAgent:
@@ -640,7 +642,11 @@ class IntuitionAgent:
         last_error = ""
         for attempt in range(1 + self.retries):
             try:
-                response = self.client.create(user_prompt=prompt, system_prompt=_SYSTEM)
+                response = self.client.create(
+                    user_prompt=prompt,
+                    system_prompt=_SYSTEM,
+                    temperature=INTUITION_TEMPERATURE,
+                )
                 drafts = parse_intuitions(response, salt=f"attempt{attempt}")
             except IntuitionFormatError as exc:
                 last_error = str(exc)
@@ -680,7 +686,11 @@ class IntuitionAgent:
             taken=taken,
         )
         try:
-            response = self.client.create(user_prompt=prompt, system_prompt=_SYSTEM)
+            response = self.client.create(
+                user_prompt=prompt,
+                system_prompt=_SYSTEM,
+                temperature=INTUITION_TEMPERATURE,
+            )
             drafts = parse_intuitions(response, salt="rewrite")
         except (IntuitionFormatError, Exception):  # noqa: BLE001 - a failed rewrite drops the slot
             return ()
@@ -695,10 +705,13 @@ def judge_backend(backend: Any, *, temperature: float = 0.2) -> Callable[..., st
     """
 
     adapter = _ClientAdapter(backend)
-    _ = temperature  # applied by the caller's tag-scoping, documented here only
 
     def create(*, user_prompt: str, system_prompt: str) -> str:
-        return adapter.create(user_prompt=user_prompt, system_prompt=system_prompt)
+        return adapter.create(
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            temperature=temperature,
+        )
 
     return create
 

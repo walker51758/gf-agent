@@ -55,7 +55,7 @@ class _Backend:
         self.fail_review = fail_review
         self.prompts: list[str] = []
 
-    def __call__(self, *, user_prompt: str, system_prompt: str) -> str:
+    def __call__(self, *, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
         self.prompts.append(user_prompt)
         if "评分口径" in user_prompt:
             if self.fail_review:
@@ -65,15 +65,27 @@ class _Backend:
 
 
 def test_the_two_arms_differ_only_in_the_taxonomy_block() -> None:
+    """The A/B compares one variable, so the prompts must differ in one place.
+
+    Checking that a few fragments appear in both prompts says nothing about the
+    rest of them: an edit could change a sentence in one arm only and this test
+    would still pass.  Removing the list block from the arm that has it must
+    leave a string identical to the arm that never had it.
+    """
+
     from rdagent.scenarios.gf_quant.strategy.search.intuition import intuition_prompt
+    from rdagent.scenarios.gf_quant.strategy.search.intuition_taxonomy import taxonomy_prompt_block
 
     prompt_list = intuition_prompt(families=ab.MECHANISM_FAMILIES, count=5)
     prompt_bare = intuition_prompt(families=(), count=5)
-    assert "参考清单" in prompt_list
-    assert "参考清单" not in prompt_bare
-    # Everything the round depends on survives in both.
-    for fragment in ("恰好 5 条", "mechanism_tags", "signal_horizon_days", "failure_mode"):
-        assert fragment in prompt_list and fragment in prompt_bare
+    block = taxonomy_prompt_block()
+    assert block, "the taxonomy block is empty"
+    assert block in prompt_list
+    assert block not in prompt_bare
+    # The block owns its surrounding blank line, so removing it leaves a blank
+    # line behind; compare line structure, not the raw string.
+    stripped = [line for line in prompt_list.replace(block, "").split("\n") if line.strip()]
+    assert stripped == [line for line in prompt_bare.split("\n") if line.strip()]
 
 
 def test_an_arm_runs_three_groups_of_five_and_reviews_each() -> None:
@@ -117,7 +129,7 @@ def test_summary_reports_keep_unless_something_falls() -> None:
             self.insight = insight
             self.families = families
 
-        def __call__(self, *, user_prompt: str, system_prompt: str) -> str:
+        def __call__(self, *, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
             if "评分口径" in user_prompt:
                 return json.dumps(
                     {
@@ -239,7 +251,7 @@ def test_the_tag_count_is_reported_but_does_not_decide() -> None:
             self.tags_factory = tags_factory
             self.families = families
 
-        def __call__(self, *, user_prompt: str, system_prompt: str) -> str:
+        def __call__(self, *, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
             if "评分口径" in user_prompt:
                 return json.dumps(
                     {

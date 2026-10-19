@@ -97,8 +97,8 @@ class ChatClient:
         self.json_mode = json_mode
         self.calls = 0
 
-    def __call__(self, *, user_prompt: str, system_prompt: str) -> str:
-        return self.create(user_prompt=user_prompt, system_prompt=system_prompt)
+    def __call__(self, *, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
+        return self.create(user_prompt=user_prompt, system_prompt=system_prompt, temperature=temperature)
 
     def create(
         self,

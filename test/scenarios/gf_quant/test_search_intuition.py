@@ -60,7 +60,7 @@ class _Scripted:
         self.prompts: list[tuple[str, str]] = []
         self.calls = 0
 
-    def __call__(self, *, user_prompt: str, system_prompt: str) -> str:
+    def __call__(self, *, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
         self.prompts.append((user_prompt, system_prompt))
         self.calls += 1
         if not self.responses:

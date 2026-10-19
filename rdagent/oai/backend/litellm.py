@@ -149,6 +149,13 @@ class LiteLLMAPIBackend(APIBackend):
             logger.info(self._build_log_messages(messages), tag="llm_messages")
 
         complete_kwargs = self.get_complete_kwargs()
+        # ``CompleteKwargs`` always carries ``temperature``, so a caller that
+        # passes its own would collide with ``**complete_kwargs`` below.  Fold
+        # the caller's value into the dict first: explicit stays explicit, and
+        # a caller that says nothing keeps ``LITELLM_SETTINGS.chat_temperature``
+        # (or the ``chat_model_map`` entry) unchanged.
+        if "temperature" in kwargs:
+            complete_kwargs["temperature"] = kwargs.pop("temperature")
         model = complete_kwargs["model"]
 
         response = completion(
