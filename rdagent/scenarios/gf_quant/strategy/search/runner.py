@@ -183,8 +183,9 @@ def build_action_generator(
     This is the only place the new run path and ``actions.ActionGenerator``
     meet, and it exists because a pre-M1 caller constructs it directly.  The new
     loop does not take an action generator: it takes a ``ProposalSource``.  A
-    caller that wants the old space can still build one here and adapt it with
-    :class:`ActionSpaceProposalSource`.
+    caller that wants the old space can still build one here; the new loop takes
+    a :class:`ProposalSource` instead, and :class:`DeclaredProposalSource` is the
+    adapter this module actually uses.
     """
 
     from rdagent.scenarios.gf_quant.strategy.search.actions import ActionGenerator
@@ -530,7 +531,7 @@ def run_search(
 
     ``evaluation_start``/``evaluation_end`` are run-level and reach both halves:
     the factor evaluation window and the backtest window are the same period
-    (default ``DEFAULT_EVALUATION_WINDOW``, 2022-01-01 .. 2023-12-31).  A period
+    (default ``DEFAULT_EVALUATION_WINDOW``, 2020-01-01 .. 2024-12-31).  A period
     the cache does not cover is an error rather than a silent substitution --
     judging a candidate outside the period its verdict describes is the mismatch
     the parameter exists to remove.

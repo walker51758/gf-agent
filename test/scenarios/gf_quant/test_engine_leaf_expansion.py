@@ -31,6 +31,13 @@ from rdagent.scenarios.gf_quant.strategy.search.engine import (
     SyntheticProposalSource,
 )
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import SearchEvaluation
+from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    EVENT_EXPAND,
+    EVENT_SKIP,
+    EventJournal,
+    journal_path,
+    read_events,
+)
 from rdagent.scenarios.gf_quant.strategy.search.tree import root_node
 
 
@@ -246,6 +253,58 @@ def test_a_proposal_source_that_raises_does_not_end_the_run() -> None:
     # Both leaves were tried twice and retired rather than retried forever.
     leaves = [node for node in result.nodes if node.parent == "root"]
     assert all(node.terminal for node in leaves)
+
+
+# ---- a proposal with no factor is refused ---------------------------------------
+
+
+def test_a_proposal_without_factors_is_refused_before_it_costs_a_visit(tmp_path) -> None:
+    """A factorless candidate never becomes a node, a visit, or a credit.
+
+    The refusal lives in ``_usable`` and has to happen *before* materialisation:
+    a node that cannot be scored still costs a visit and would corrupt its
+    parent's ratio, and if it were also evaluated it would spend a credit on a
+    guaranteed rejection.  The tree cannot show this -- a refused proposal leaves
+    no trace in it -- so the assertion reads the journal, which is the only place
+    the refusal is visible.
+    """
+
+    source = SyntheticProposalSource(
+        root_proposals=[_proposal("seed:a", ("a",), kind="seed")],
+        proposals_for=lambda node, k: [_proposal("empty", ())],
+    )
+    journal = EventJournal(journal_path(tmp_path), run_id="leaf_expansion")
+    evaluator = _Fixed()
+    engine = SearchEngine(evaluate=evaluator, proposals=source, total_credits=10, journal=journal)
+    root = root_node()
+    engine.seed_root(root, seed_branches=True)
+    leaf = engine.nodes[root.children["seed:a"]]
+    nodes_before = set(engine.nodes)
+    spent_before = engine.ledger.spent
+
+    assert engine.expand(leaf) == []
+
+    # Nothing was built, nothing was charged, nothing was measured.
+    assert set(engine.nodes) == nodes_before
+    assert leaf.children == {}
+    assert engine.ledger.spent == spent_before
+    assert evaluator.calls == []
+
+    events = read_events(journal.path)
+    refused = [
+        event
+        for event in events
+        if event["event"] == EVENT_SKIP and event.get("reason") == "proposal_without_factors"
+    ]
+    assert refused, [event["event"] for event in events]
+    assert refused[0]["node_id"] == leaf.node_id
+    assert refused[0]["label"] == "empty"
+    # And no child was announced for it.
+    assert not [
+        event
+        for event in events
+        if event["event"] == EVENT_EXPAND and event.get("parent_id") == leaf.node_id
+    ]
 
 
 # ---- a negative Q does not stop anything ---------------------------------------
