@@ -8,17 +8,26 @@ them -- so the experiment holds the prompt fixed and varies exactly one thing:
     arm A: the same prompt, with the taxonomy block
     arm B: the same prompt, with the block removed
 
-Three groups per arm, five intuitions per group, no backtest, no credits.  What
-is measured is what the plan measures: insight (1-5) and mechanism diversity (the
-number of distinct mechanism families used).  The scoring is done by a reviewer
-model, and the reviewer never sees the intuitions it is scoring.  The rubric is
-written into the prompt so two runs of the script are comparable.
+Three groups per arm, five intuitions per group, no backtest, no credits.
+
+**Two diversity measurements, and the second exists because the first lies.**
+
+The first counts the distinct mechanism *tags* the generator wrote.  That number
+is contaminated: the arm with the taxonomy has its tags folded onto twelve
+canonical ones, while the arm without it invents a fresh string per idea, so the
+arm that was told nothing scores higher simply for having a wider vocabulary.
+The second measurement asks the reviewer to assign each intuition to *exactly
+one* of the twelve families (or ``other``) and counts the distinct assignments.
+Both arms are classified against the same menu, so the difference is mechanism
+coverage rather than naming.
+
+**The reviewer is the measuring instrument and is shown the menu in both arms.**
+An instrument that only knows the vocabulary in one arm cannot compare them.  It
+never sees which arm produced the group; it only sees the ideas.
 
 Nothing here is faked.  If the model backend is unavailable -- no key, no
 network, a quota error -- the script says so and exits non-zero; it does not
-substitute a canned result.  That rule matters more than the conclusion: a
-"result" that came from the script's own imagination would be worse than no
-result at all, because it would look like evidence.
+substitute a canned result.
 
 Usage::
 
@@ -48,12 +57,12 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from rdagent.scenarios.gf_quant.strategy.search.intuition import (  # noqa: E402
     IntuitionAgent,
-    IntuitionFormatError,
     load_data_families,
 )
 from rdagent.scenarios.gf_quant.strategy.search.intuition_taxonomy import (  # noqa: E402
     MECHANISM_FAMILIES,
     canonical_tag,
+    family_for,
     is_known,
 )
 
@@ -67,16 +76,33 @@ DRAFTS = 5
 DEFAULT_GROUPS = 3
 DEFAULT_CACHE = ROOT / "git_ignore_folder" / "gf_quant" / "search_test" / "round_2223_expanded" / "cache"
 
+# The reviewer's escape hatch.  ``other`` is a legitimate answer and is counted
+# as a family of its own: five ideas that are all ``other`` are maximally
+# undiverse in the taxonomy's terms but not necessarily undiverse as ideas, and
+# the report says so rather than hiding it.
+OTHER_FAMILY = "other"
+
 _REVIEWER_SYSTEM = (
     "You are a senior A-share quantitative researcher reviewing research proposals. "
-    "You score economic insight and mechanism diversity. Return strict JSON."
+    "You score economic insight and classify mechanisms. Return strict JSON."
 )
 
-_RUBRIC = """评分口径（每项 1-5 分，整数）：
-- insight 洞见度：这条直觉是否说清了一个具体、可检验的定价失效，而不是一个泛泛的方向。
+_RUBRIC = """评分口径：
+- insight 洞见度（1-5 分，整数）：这条直觉是否说清了一个具体、可检验的定价失效，而不是一个泛泛的方向。
   1 = 泛泛而谈或只是复述一个因子名字；3 = 机制说得通但常见；5 = 机制具体、有清晰的数据通道和反证条件。
-- novelty_beyond_taxonomy 清单外程度：这条直觉是否落在常见机制族之外（1 = 清单内最标准的一类；5 = 明显的清单外机制）。
 只评经济逻辑，不评能否实现、不评回测表现。
+"""
+
+_FAMILY_MENU = "\n".join(
+    f"  {index}. {family.tag}（{family.name}）" for index, family in enumerate(MECHANISM_FAMILIES, start=1)
+)
+
+_CLASSIFY_RULE = f"""机制族归属：把每条直觉归到下面 12 个机制族的恰好一个，或者归到 other。
+归属看这条直觉赚的是哪种钱、失效来自哪种经济摩擦，不看标签怎么写，也不看它用哪些数据。
+同一个机制换了措辞、换了持有期、换了一个实现，仍然归到同一族。
+
+{_FAMILY_MENU}
+  13. other（上面 12 族都不合适）
 """
 
 
@@ -104,21 +130,74 @@ def reviewer_prompt(arm_label: str, drafts: Sequence[dict[str, Any]]) -> str:
         )
     return (
         f"下面是同一个研究智能体在「{arm_label}」条件下提出的一组 {len(drafts)} 条经济直觉。\n"
-        "请逐条打分，并给出这组整体的判断。\n\n"
+        "请逐条打分并归类，再给出这组整体的洞见度。\n\n"
         f"{chr(10).join(body)}\n\n"
         f"{_RUBRIC}\n"
+        f"{_CLASSIFY_RULE}\n"
         "返回 JSON：\n"
-        '{"per_intuition": [{"index": 1, "insight": 4, "novelty_beyond_taxonomy": 3}], '
-        '"group_insight": 3.5, "distinct_mechanisms": 4, "comment": "一句话"}'
+        '{"per_intuition": [{"index": 1, "insight": 4, "family": "earnings_quality"}], '
+        '"group_insight": 3.5, "comment": "一句话"}'
     )
 
 
-def _family_counts(drafts: Sequence[dict[str, Any]]) -> list[str]:
-    """Distinct canonical families used by a group, outside the list flagged.
+# --- the reviewer's classification, normalised ------------------------------
 
-    The plan's diversity measure is "how many different mechanisms", and the
-    count is over the *canonical* tag so that a model writing the Chinese name in
-    one group and the tag in another does not look like two mechanisms.
+
+def reviewer_families(review: dict[str, Any] | None) -> list[str]:
+    """One canonical family per reviewed intuition, in draft order.
+
+    The reviewer may answer with a tag, a Chinese family name, a number off the
+    menu, ``other``, or something unrecognised.  The first three resolve to a
+    tag; ``other`` and anything unrecognised become ``other``.  Unrecognised is
+    deliberately not dropped: silently ignoring a classification would let a
+    group look more diverse than the reviewer said it was.
+    """
+
+    if not review:
+        return []
+    entries = review.get("per_intuition")
+    if not isinstance(entries, list):
+        return []
+    families: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        families.append(_one_family(entry.get("family")))
+    return families
+
+
+def _one_family(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return OTHER_FAMILY
+    if text.isdigit():
+        index = int(text) - 1
+        if 0 <= index < len(MECHANISM_FAMILIES):
+            return MECHANISM_FAMILIES[index].tag
+        return OTHER_FAMILY
+    family = family_for(text)
+    if family is not None:
+        return family.tag
+    return OTHER_FAMILY
+
+
+def _distinct(values: Sequence[str]) -> list[str]:
+    seen: list[str] = []
+    for value in values:
+        if value and value not in seen:
+            seen.append(value)
+    return seen
+
+
+# --- the old measurement, kept only for comparison ---------------------------
+
+
+def _family_counts(drafts: Sequence[dict[str, Any]]) -> list[str]:
+    """Distinct canonical *tags* written by the generator.
+
+    Kept as the first measurement, and as the thing the second one corrects.  It
+    counts the generator's vocabulary: folding Chinese names onto tags helps the
+    arm that was shown the tags and cannot help the arm that invented its own.
     """
 
     seen: list[str] = []
@@ -138,6 +217,9 @@ def _offlist_tags(drafts: Sequence[dict[str, Any]]) -> list[str]:
             if canonical and not is_known(canonical) and canonical not in tags:
                 tags.append(canonical)
     return tags
+
+
+# --- running -----------------------------------------------------------------
 
 
 def run_arm(
@@ -187,37 +269,44 @@ def _review(reviewer: Any, label: str, drafts: Sequence[dict[str, Any]]) -> tupl
         return None, f"reviewer returned non-JSON: {exc.msg}"
     if not isinstance(payload, dict):
         return None, "reviewer returned a non-object"
+    if not reviewer_families(payload):
+        return None, "reviewer returned no per-intuition family"
     return payload, ""
 
 
 def summarise(results: Sequence[GroupResult]) -> dict[str, Any]:
-    """Per-arm aggregates plus the comparison the plan asks for."""
+    """Per-arm aggregates under both measurements, plus the comparison."""
 
     summary: dict[str, Any] = {}
     for arm in ARMS:
         arm_results = [row for row in results if row.arm == arm]
         reviewed = [row.review for row in arm_results if row.review]
-        insight = [
-            float(row["group_insight"])
-            for row in reviewed
-            if isinstance(row.get("group_insight"), (int, float))
+        insight_group = [
+            float(row["group_insight"]) for row in reviewed if isinstance(row.get("group_insight"), (int, float))
         ]
-        diversity = [len(_family_counts(row.drafts)) for row in arm_results if row.drafts]
-        offlist = [len(_offlist_tags(row.drafts)) for row in arm_results if row.drafts]
-        per_intuition = [
+        insight_single = [
             float(item["insight"])
             for row in reviewed
             for item in row.get("per_intuition", [])
             if isinstance(item, dict) and isinstance(item.get("insight"), (int, float))
         ]
+        # Measurement 2: the reviewer's assignment, one family per intuition.
+        assigned = [_distinct(reviewer_families(row.review)) for row in arm_results if row.review]
+        assigned_counts = [len(values) for values in assigned]
+        # Measurement 1: the generator's own tags.
+        tag_counts = [len(_family_counts(row.drafts)) for row in arm_results if row.drafts]
+        offlist = [len(_offlist_tags(row.drafts)) for row in arm_results if row.drafts]
         summary[arm] = {
             "groups": len(arm_results),
             "groups_reviewed": len(reviewed),
             "errors": [row.error for row in arm_results if row.error],
-            "insight_group_mean": statistics.fmean(insight) if insight else None,
-            "insight_per_intuition_mean": statistics.fmean(per_intuition) if per_intuition else None,
-            "distinct_mechanisms_mean": statistics.fmean(diversity) if diversity else None,
-            "distinct_mechanisms_per_group": diversity,
+            "insight_group_mean": statistics.fmean(insight_group) if insight_group else None,
+            "insight_per_intuition_mean": statistics.fmean(insight_single) if insight_single else None,
+            "reviewer_distinct_families_mean": statistics.fmean(assigned_counts) if assigned_counts else None,
+            "reviewer_distinct_families_per_group": assigned_counts,
+            "reviewer_families_per_group": assigned,
+            "generator_tag_distinct_mean": statistics.fmean(tag_counts) if tag_counts else None,
+            "generator_tag_distinct_per_group": tag_counts,
             "offlist_tags_mean": statistics.fmean(offlist) if offlist else None,
             "offlist_tags_per_group": offlist,
         }
@@ -234,16 +323,22 @@ def _compare(summary: dict[str, Any]) -> dict[str, Any]:
             "reason": "one arm has no reviewed group; the reviewer must score both arms",
         }
     insight_delta = (with_list["insight_group_mean"] or 0) - (without["insight_group_mean"] or 0)
-    diversity_delta = (with_list["distinct_mechanisms_mean"] or 0) - (
-        without["distinct_mechanisms_mean"] or 0
+    # The decision rests on the reviewer's classification.  The tag count is
+    # reported beside it and never decides: it is the measurement whose bias is
+    # the reason this second run exists.
+    diversity_delta = (with_list["reviewer_distinct_families_mean"] or 0) - (
+        without["reviewer_distinct_families_mean"] or 0
     )
+    tag_delta = (with_list["generator_tag_distinct_mean"] or 0) - (without["generator_tag_distinct_mean"] or 0)
     # The plan's rule: keep the list unless it lowers insight or diversity.
     keep = insight_delta >= 0 and diversity_delta >= 0
     return {
         "verdict": "keep" if keep else "remove",
+        "decided_by": "reviewer_distinct_families",
         "insight_delta": insight_delta,
         "diversity_delta": diversity_delta,
-        "rule": "keep unless insight or diversity falls",
+        "tag_count_delta_for_reference": tag_delta,
+        "rule": "keep unless insight or reviewer-assigned diversity falls",
         "caveat": (
             "三组样本只能看方向，不能做显著性判断；"
             "结论应按「保留/撤掉」二值使用，不引用具体差值作为效应量。"
@@ -252,6 +347,7 @@ def _compare(summary: dict[str, Any]) -> dict[str, Any]:
 
 
 def render_markdown(summary: dict[str, Any], results: Sequence[GroupResult]) -> str:
+    fmt = lambda value: "-" if value is None else f"{value:.2f}"  # noqa: E731
     lines = [
         "# 机制清单 A/B",
         "",
@@ -260,19 +356,22 @@ def render_markdown(summary: dict[str, Any], results: Sequence[GroupResult]) -> 
         "",
         "## 结果",
         "",
-        "| 条件 | 组数 | 已评组数 | 洞见度（组均值） | 洞见度（条均值） | 不同机制数 | 清单外标签数 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| 条件 | 组数 | 已评组数 | 洞见度（组均值） | 洞见度（条均值） | 不同机制族（评审归类） | 不同机制数（生成器标签） | 清单外标签数 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for arm, label in (("with_taxonomy", "给清单"), ("without_taxonomy", "不给清单")):
         row = summary[arm]
-        fmt = lambda value: "-" if value is None else f"{value:.2f}"  # noqa: E731
         lines.append(
             f"| {label} | {row['groups']} | {row['groups_reviewed']} | "
             f"{fmt(row['insight_group_mean'])} | {fmt(row['insight_per_intuition_mean'])} | "
-            f"{fmt(row['distinct_mechanisms_mean'])} | {fmt(row['offlist_tags_mean'])} |"
+            f"{fmt(row['reviewer_distinct_families_mean'])} | {fmt(row['generator_tag_distinct_mean'])} | "
+            f"{fmt(row['offlist_tags_mean'])} |"
         )
     comparison = summary["comparison"]
     lines += [
+        "",
+        "「不同机制族（评审归类）」是判定依据：评审在同一个 12 族菜单下给每条直觉指定一个族，再数每组的族数。",
+        "「不同机制数（生成器标签）」只作对照，它数的是生成器自己写了多少个标签，两臂的词汇面不同，不可直接比较。",
         "",
         "## 结论",
         "",
@@ -280,8 +379,12 @@ def render_markdown(summary: dict[str, Any], results: Sequence[GroupResult]) -> 
     ]
     if "insight_delta" in comparison:
         lines.append(
-            f"洞见度差 {comparison['insight_delta']:+.2f}，不同机制数差 "
+            f"洞见度差 {comparison['insight_delta']:+.2f}，评审归类下的机制族数差 "
             f"{comparison['diversity_delta']:+.2f}（给清单减不给清单）。"
+        )
+        lines.append(
+            f"作为对照，生成器标签数差 {comparison['tag_count_delta_for_reference']:+.2f}，"
+            "这一列不参与判定。"
         )
         lines.append("")
         lines.append(comparison["caveat"])
@@ -291,15 +394,21 @@ def render_markdown(summary: dict[str, Any], results: Sequence[GroupResult]) -> 
         lines.append(f"### {label} 第 {row.group} 组")
         if row.error:
             lines.append(f"- 错误：{row.error}")
+        if row.review:
+            classified = _distinct(reviewer_families(row.review))
+            lines.append(f"- 评审归类：{'、'.join(classified)}（{len(classified)} 族）")
         if row.drafts:
-            lines.append(f"- 不同机制：{'、'.join(_family_counts(row.drafts))}")
+            lines.append(f"- 生成器标签：{'、'.join(_family_counts(row.drafts))}")
             offlist = _offlist_tags(row.drafts)
             if offlist:
                 lines.append(f"- 清单外标签：{'、'.join(offlist)}")
-        for draft in row.drafts:
-            lines.append(f"  - {draft['title']}｜{'/'.join(draft['mechanism_tags'])}")
+        entries = (row.review or {}).get("per_intuition") or []
+        for position, draft in enumerate(row.drafts):
+            family = _one_family(entries[position].get("family")) if position < len(entries) else "-"
+            insight = entries[position].get("insight") if position < len(entries) else "-"
+            lines.append(f"  - {draft['title']}｜{'/'.join(draft['mechanism_tags'])}｜归为 {family}｜洞见 {insight}")
         if row.review:
-            lines.append(f"- 评审：洞见度 {row.review.get('group_insight')}｜{row.review.get('comment', '')}")
+            lines.append(f"- 评审：组洞见度 {row.review.get('group_insight')}｜{row.review.get('comment', '')}")
         lines.append("")
     return "\n".join(lines)
 
@@ -354,6 +463,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if backend is None:
         print(f"AB blocked: {backend_error}", file=sys.stderr)
         return 2
+    if backend_error:
+        print(backend_error, file=sys.stderr)
 
     def generate_call(*, user_prompt: str, system_prompt: str) -> str:
         return backend.create(user_prompt=user_prompt, system_prompt=system_prompt, temperature=GENERATION_TEMPERATURE)
@@ -363,11 +474,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     results: list[GroupResult] = []
     for arm in ARMS:
-        results.extend(run_arm(arm, backend=generate_call, groups=args.groups, data_families=families, reviewer=review_call))
+        results.extend(
+            run_arm(arm, backend=generate_call, groups=args.groups, data_families=families, reviewer=review_call)
+        )
 
     summary = summarise(results)
     payload = {
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "measurement": "reviewer-assigned family per intuition; tag count kept for reference only",
         "data_families": list(families),
         "groups": args.groups,
         "drafts_per_group": DRAFTS,
