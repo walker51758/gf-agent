@@ -18,6 +18,14 @@ The layout deliberately mirrors what the two readers already expect:
 Every panel is written with the adjusted close field, because the backtest
 labels returns from it: a raw close would silently mix in dividend and split
 jumps and make every candidate's Q incomparable to a future data-machine run.
+
+One caveat about re-pulling, measured rather than assumed: the vendor anchors
+its pre-adjustment at the *pull date*, not at the requested ``end``, so pulling
+the same span a week apart returns levels scaled by a per-symbol constant (60 of
+60 symbols had a constant ratio between two such pulls, the widest within-symbol
+spread being 6.7e-16).  Daily returns are therefore reproducible while the
+levels are not, and comparing two vintages level by level reports a difference
+that no return-based number sees.
 """
 
 from __future__ import annotations
@@ -43,25 +51,47 @@ DEFAULT_FIELD = "adjclose"
 
 # rqdatac's stock price API returns one row per symbol/date with the fields
 # below.  The cache stores them so the factor DSL has the vocabulary it is
-# prompted with: ``adjclose`` for returns, ``volume`` for liquidity, and the two
-# that the proposer actually emits -- ``amount`` (traded value) and ``turnover``
-# (share turnover).  rqdatac names those two ``total_turnover`` and
-# ``num_trades`` respectively, so the pull asks for its names and the dump
-# renames them to the DSL's.  Without this mapping a proposed expression such as
-# ``ts_mean(amount, 20)`` would fail on a missing file rather than on its merit.
+# prompted with: the four adjusted prices for bar-shape expressions, ``volume``
+# for liquidity, and the two that the proposer actually emits -- ``amount``
+# (traded value) and ``turnover`` (share turnover).  rqdatac names those two
+# ``total_turnover`` and ``num_trades`` respectively, so the pull asks for its
+# names and the dump renames them to the DSL's.  Without this mapping a proposed
+# expression such as ``ts_mean(amount, 20)`` would fail on a missing file rather
+# than on its merit.
+#
+# ``open``/``high``/``low`` are pulled under ``adjust_type="pre"`` exactly like
+# ``close``, so the dump's ``adjopen``/``adjhigh``/``adjlow`` are the adjusted
+# bars the DSL's ``adj*`` names promise.  Leaving them out is what made every
+# expression that named them die on a missing file.
 _PRICE_FIELDS = (
     "close",
+    "open",
+    "high",
+    "low",
     "volume",
     "total_turnover",
     "num_trades",
 )
 
+# Market value and the three valuation ratios come from a different endpoint
+# (``get_factor``): they are derived valuation series rather than price bars.
+# They are pulled anyway because the DSL is prompted with ``mv``/``pb``/``pe``/
+# ``ps`` and every fundamental candidate normalises by one of them.
+_VALUATION_FIELDS = ("market_cap", "pb_ratio", "pe_ratio", "ps_ratio")
+
 # rqdatac field -> the name the factor DSL and the worker loaders use.
 _FIELD_ALIASES = {
     "close": "adjclose",
+    "open": "adjopen",
+    "high": "adjhigh",
+    "low": "adjlow",
     "volume": "volume",
     "total_turnover": "amount",
     "num_trades": "turnover",
+    "market_cap": "mv",
+    "pb_ratio": "pb",
+    "pe_ratio": "pe",
+    "ps_ratio": "ps",
 }
 
 # The dump additionally exposes two worker-compatible names so the same cache
@@ -151,14 +181,20 @@ def fetch_panels(
     years: int = DEFAULT_YEARS,
     end: str | None = None,
     field: str = DEFAULT_FIELD,
+    symbols: Sequence[str] | None = None,
 ) -> tuple[pd.DataFrame, CacheManifest]:
-    """Pull one close/volume batch and return a long frame plus its manifest.
+    """Pull one price batch plus market value and return a long frame with its manifest.
 
-    Exactly two rqdatac calls are made regardless of the requested width: one
-    index-components lookup to pick a stable universe and one
-    ``get_price`` batch for every symbol at once.  Pulling per symbol would
-    multiply the API count by the universe size for no extra information, and
-    the quota is the binding constraint here.
+    Three rqdatac calls at most regardless of the requested width: one
+    index-components lookup to pick a stable universe (skipped when ``symbols``
+    is given), one ``get_price`` batch and one ``get_factor`` batch for every
+    symbol at once.  Pulling per symbol would multiply the API count by the
+    universe size for no extra information, and the quota is the binding
+    constraint here.
+
+    ``symbols`` exists so an existing cache can be extended in place: re-deriving
+    the universe from the index at a later date would pick a different member set
+    and silently break comparability with the panels already on disk.
     """
 
     rqdatac = _require_rqdatac()
@@ -167,15 +203,20 @@ def fetch_panels(
     end_ts = pd.Timestamp(end) if end is not None else pd.Timestamp.today().normalize()
     start_ts = end_ts - pd.DateOffset(years=years)
 
-    components = rqdatac.index_components(index_code, date=end_ts.strftime("%Y-%m-%d"))
-    if not components:
-        raise ValueError(f"index {index_code!r} has no components at {end_ts.date()}")
-    symbols = tuple(sorted(components)[:symbol_count])
-    if len(symbols) < 2:
+    calls = 0
+    if symbols is None:
+        components = rqdatac.index_components(index_code, date=end_ts.strftime("%Y-%m-%d"))
+        calls += 1
+        if not components:
+            raise ValueError(f"index {index_code!r} has no components at {end_ts.date()}")
+        universe = tuple(sorted(components)[:symbol_count])
+    else:
+        universe = tuple(str(symbol) for symbol in symbols)
+    if len(universe) < 2:
         raise ValueError("at least two symbols are required to build a cross-section")
 
     frame = rqdatac.get_price(
-        list(symbols),
+        list(universe),
         start_date=start_ts.strftime("%Y-%m-%d"),
         end_date=end_ts.strftime("%Y-%m-%d"),
         frequency="1d",
@@ -183,6 +224,7 @@ def fetch_panels(
         adjust_type="pre",
         expect_df=True,
     )
+    calls += 1
     if frame is None or frame.empty:
         raise ValueError("rqdatac returned an empty price frame")
     # get_price returns a two-level (order_book_id, date) index; both names are
@@ -199,17 +241,37 @@ def fetch_panels(
     # expression into a missing-file error at evaluation time.
     present = {name: _FIELD_ALIASES.get(name, name) for name in _PRICE_FIELDS if name in frame.columns}
     frame = frame.loc[:, ["dt", "symbol", *present]].rename(columns=present).reset_index(drop=True)
+
+    valuation = rqdatac.get_factor(
+        list(universe),
+        list(_VALUATION_FIELDS),
+        start_date=start_ts.strftime("%Y-%m-%d"),
+        end_date=end_ts.strftime("%Y-%m-%d"),
+    )
+    calls += 1
+    if valuation is None or valuation.empty:
+        raise ValueError("rqdatac returned an empty market-value frame")
+    valuation = valuation.reset_index()
+    valuation = valuation.rename(columns={"order_book_id": "symbol", "date": "dt"})
+    valuation["dt"] = pd.to_datetime(valuation["dt"]).dt.normalize()
+    valuation = valuation.rename(columns={name: _FIELD_ALIASES[name] for name in _VALUATION_FIELDS})
+    frame = frame.merge(
+        valuation.loc[:, ["dt", "symbol", *[_FIELD_ALIASES[name] for name in _VALUATION_FIELDS]]],
+        on=["dt", "symbol"],
+        how="left",
+    )
+
     if field not in frame.columns:
         raise ValueError(f"rqdatac did not return the requested field {field!r}; got {sorted(frame.columns)}")
     frame = frame.replace([float("inf"), float("-inf")], pd.NA)
     frame = frame.dropna(subset=[field])
     manifest = CacheManifest(
         index_code=index_code,
-        symbols=symbols,
+        symbols=universe,
         start=frame["dt"].min().strftime("%Y-%m-%d"),
         end=frame["dt"].max().strftime("%Y-%m-%d"),
         field=field,
-        api_calls=2,
+        api_calls=calls,
         rows=int(len(frame)),
     )
     return frame, manifest
@@ -240,6 +302,7 @@ def update_cache(
     end: str | None = None,
     field: str = DEFAULT_FIELD,
     force: bool = False,
+    symbols: Sequence[str] | None = None,
 ) -> CacheManifest:
     """Pull once and write the cache; no-op when a manifest already exists.
 
@@ -253,7 +316,12 @@ def update_cache(
         return _with_dump(target, load_manifest(target))
 
     frame, manifest = fetch_panels(
-        index_code=index_code, symbol_count=symbol_count, years=years, end=end, field=field
+        index_code=index_code,
+        symbol_count=symbol_count,
+        years=years,
+        end=end,
+        field=field,
+        symbols=symbols,
     )
     target.mkdir(parents=True, exist_ok=True)
     # The search's own copy keeps just the requested field; the worker layout
@@ -433,16 +501,29 @@ def synthetic_cache(
     volume = pd.DataFrame(base_volume, index=dates, columns=list(symbols))
     amount = volume * prices
     turnover = volume / volume.rolling(20, min_periods=1).mean()
-
-    index = pd.DataFrame({
+    # The open/high/low bars are derived from the same path so the synthetic
+    # cache carries the bar vocabulary the price/volume proposer is prompted
+    # with, not just the fields the first version of the loop happened to need:
+    # a synthetic cache missing ``adjhigh`` would let an expression naming it
+    # pass the offline tests and fail only against the real one.  The valuation
+    # ratios ``pb``/``pe``/``ps`` are deliberately not synthesised; ``mv`` is,
+    # because it is the denominator the fundamental prompt builds ratios from.
+    adjopen = prices.shift(1).fillna(prices.iloc[0])
+    adjhigh = pd.DataFrame(np.maximum(prices.to_numpy(), adjopen.to_numpy()), index=dates, columns=list(symbols))
+    adjlow = pd.DataFrame(np.minimum(prices.to_numpy(), adjopen.to_numpy()), index=dates, columns=list(symbols))
+    index_frame = pd.DataFrame({
         "dt": prices.index.repeat(n_symbols),
         "symbol": list(symbols) * n_dates,
     })
-    frame = index.assign(
+    frame = index_frame.assign(
         adjclose=prices.to_numpy().reshape(-1),
+        adjopen=adjopen.to_numpy().reshape(-1),
+        adjhigh=adjhigh.to_numpy().reshape(-1),
+        adjlow=adjlow.to_numpy().reshape(-1),
         volume=volume.to_numpy().reshape(-1),
         amount=amount.to_numpy().reshape(-1),
         turnover=turnover.to_numpy().reshape(-1),
+        mv=(prices * 1.0e8).to_numpy().reshape(-1),
     ).sort_values(["dt", "symbol"], kind="mergesort").reset_index(drop=True)
 
     _write_dump(target, DEFAULT_FIELD, frame.loc[:, ["dt", "symbol", DEFAULT_FIELD]])

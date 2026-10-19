@@ -6,7 +6,6 @@ import argparse
 import json
 from pathlib import Path
 
-from rdagent.scenarios.gf_quant.dedup import FactorSignature
 from rdagent.scenarios.gf_quant.registry import FactorRegistry, factor_id_for
 from rdagent.scenarios.gf_quant.service import (
     EvaluationResult,
@@ -30,11 +29,12 @@ def register_result(path: Path, registry: FactorRegistry) -> str:
     )
     service = FactorAcceptanceService(registry, lambda _: evaluation)
     current_id = factor_id_for(candidate.name, candidate.expression)
-    existing = [
-        FactorSignature(record.factor_id, record.expression)
-        for record in registry.list(status="accepted")
-        if record.factor_id != current_id
-    ]
+    # The references come from the service rather than from a hand-built list:
+    # they carry the values read back from each accepted factor's artifact, which
+    # is what the series-based de-duplication criteria compare.  An
+    # expression-only reference list silently reduces every criterion to the
+    # expression check.
+    existing = service.stored_signatures(exclude=current_id)
     processed = service.process(candidate, existing_signatures=existing)
     return f"{processed.record.factor_id} {processed.record.family} {processed.record.status} {processed.record.name}"
 

@@ -421,8 +421,8 @@ def _validate_request(request: Mapping[str, Any]) -> None:
     if not isinstance(candidate, Mapping):
         raise ValueError("candidate must be an object")
     factor_names = candidate.get("factor_names")
-    if not isinstance(factor_names, list) or not 2 <= len(factor_names) <= 8:
-        raise ValueError("strategy must reference 2-8 factors")
+    if not isinstance(factor_names, list) or not 1 <= len(factor_names) <= 8:
+        raise ValueError("strategy must reference 1-8 factors")
     if len(factor_names) != len(set(factor_names)):
         raise ValueError("strategy factor names must be distinct")
     composition = candidate.get("composition")
@@ -572,14 +572,25 @@ def _validate_request(request: Mapping[str, Any]) -> None:
             if not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:
                 raise ValueError("hierarchical_group_weights values must be finite positive numbers")
     # Roadmap 7.6 RiskParityWeight / 7.7 FactorRiskBudgetWeight (batch C2).
-    if weighting != "risk_parity" and (
-        composition.get("risk_parity_budgets") is not None
-        or composition.get("risk_parity_window", 60) != 60
-        or composition.get("risk_parity_shrinkage_kind", "diagonal") != "diagonal"
-        or composition.get("risk_parity_shrinkage", 0.1) != 0.1
-        or composition.get("risk_parity_tolerance", 1e-8) != 1e-8
-    ):
-        raise ValueError("risk_parity parameters require the risk_parity weighting")
+    if weighting != "risk_parity":
+        # Mirrors CompositionSpec.__post_init__: the message names the offending
+        # parameters, because the same rule fires for five fields.
+        offenders = sorted(
+            name
+            for name, value, default in (
+                ("risk_parity_budgets", composition.get("risk_parity_budgets"), None),
+                ("risk_parity_window", composition.get("risk_parity_window", 60), 60),
+                ("risk_parity_shrinkage_kind", composition.get("risk_parity_shrinkage_kind", "diagonal"), "diagonal"),
+                ("risk_parity_shrinkage", composition.get("risk_parity_shrinkage", 0.1), 0.1),
+                ("risk_parity_tolerance", composition.get("risk_parity_tolerance", 1e-8), 1e-8),
+            )
+            if value != default
+        )
+        if offenders:
+            raise ValueError(
+                "risk_parity parameters require the risk_parity weighting; "
+                f"set weighting to risk_parity or leave {', '.join(offenders)} at their defaults"
+            )
     if composition.get("risk_parity_window") is not None:
         risk_window = composition["risk_parity_window"]
         if isinstance(risk_window, bool) or not isinstance(risk_window, (int, float)):
@@ -4052,7 +4063,15 @@ def _validate_gating(gating: Mapping[str, Any], factor_names: Sequence[str]) -> 
             raise ValueError("gating layer quantile must be a number") from exc
         if not math.isfinite(quantile) or not 0 < quantile < 1:
             raise ValueError("gating layer quantile must be strictly between 0 and 1")
-        if int(layer.get("min_pass", 1)) < 1:
+        min_pass = 1 if layer.get("min_pass") is None else layer.get("min_pass")
+        if (
+            isinstance(min_pass, bool)
+            or not isinstance(min_pass, (int, float))
+            or not math.isfinite(float(min_pass))
+            or float(min_pass) != int(min_pass)
+        ):
+            raise ValueError("gate layer min_pass must be a whole number at least 1")
+        if int(min_pass) < 1:
             raise ValueError("gating layer min_pass must be at least 1")
 
 

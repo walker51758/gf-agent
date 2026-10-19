@@ -37,6 +37,22 @@ WEIGHTING_SCHEMES: tuple[str, ...] = (
     "factor_risk_budget",
 )
 
+# The book sizes the framework holds.  Stated once here because two arms of the
+# same search have to agree on them: the search's structural ladder walks these
+# rungs in both directions, and an LLM proposal may name exactly one of them.
+# The two arms were previously disjoint -- the ladder held (5, 8, 12) while the
+# proposal engine demanded 20-100 -- so every proposal landed off the ladder,
+# and the ladder's next move from an off-ladder value is not a move (see
+# ``actions._replace``).  One vocabulary is what keeps a proposed node a node the
+# search can still reconsider.
+#
+# These are rungs rather than a range on purpose: the ladder steps to the *next
+# rung*, so a value between two rungs is a book size nothing can leave in an
+# orderly way.  The narrowest rung is still above the acceptance policy's
+# ``min_avg_holdings`` floor in the sense that matters (``avg_holdings <=
+# top_n``), which is the same reason ``ROOT_TOP_N`` starts at the 8 rung.
+BOOK_SIZE_RUNGS: tuple[int, ...] = (5, 8, 12)
+
 # Roadmap 7.6 RiskParityWeight: the covariance shrinkage targets the diagonal
 # of the sample covariance (variances kept, correlations shrunk away), a
 # deterministic closed-form target that needs no external dependency.
@@ -98,6 +114,23 @@ GATE_LAYER_PAYLOAD_KEYS: frozenset[str] = frozenset({"factor", "direction", "qua
 # cross-sectional dispersion (or a non-finite one) must fail closed instead of
 # producing infinite z-scores.
 DEFAULT_STANDARDIZE_MIN_STD = 1e-12
+
+
+def _payload_whole_number(payload: Mapping[str, Any], key: str, default: int, message: str) -> int:
+    """A whole-number payload field whose missing *or null* key takes the default.
+
+    ``payload.get(key, default)`` is a different rule: a JSON ``null`` is a key
+    that is present, so it wins over the default, and the field arrives as
+    ``None``.  Wrapping that in ``int()`` raised a bare ``TypeError`` naming
+    neither the field nor the rule.  Absent and null are the same instruction
+    here -- the caller did not set the field -- and a value that is present is
+    checked as a whole number instead of being truncated.
+    """
+
+    value = payload.get(key)
+    if value is None:
+        return int(default)
+    return _whole_universe_number(value, message)
 
 
 @dataclass(frozen=True)
@@ -511,7 +544,9 @@ class SignalSpec:
             transform_shift=float(payload.get("transform_shift", 0.0)),
             winsorize_lower=None if payload.get("winsorize_lower") is None else float(payload["winsorize_lower"]),
             winsorize_upper=None if payload.get("winsorize_upper") is None else float(payload["winsorize_upper"]),
-            winsorize_min_samples=int(payload.get("winsorize_min_samples", 1)),
+            winsorize_min_samples=_payload_whole_number(
+                payload, "winsorize_min_samples", 1, "winsorize_min_samples must be a whole number"
+            ),
             standardize=None if payload.get("standardize") is None else str(payload["standardize"]),
             standardize_min_std=float(payload.get("standardize_min_std", DEFAULT_STANDARDIZE_MIN_STD)),
             missing_value=None if payload.get("missing_value") is None else str(payload["missing_value"]),
@@ -603,6 +638,15 @@ class GateLayer:
             or not 0 < self.quantile < 1
         ):
             raise ValueError("gate layer quantile must be a finite number strictly between 0 and 1")
+        if (
+            isinstance(self.min_pass, bool)
+            or not isinstance(self.min_pass, (int, float))
+            or not math.isfinite(float(self.min_pass))
+            or float(self.min_pass) != int(self.min_pass)
+        ):
+            # A null or non-numeric ``min_pass`` used to reach ``int()`` and come
+            # back as a bare TypeError; the field name belongs in the message.
+            raise ValueError("gate layer min_pass must be a whole number at least 1")
         if int(self.min_pass) < 1:
             raise ValueError("gate layer min_pass must be at least 1")
 
@@ -628,7 +672,7 @@ class GateLayer:
             factor=str(payload["factor"]),
             direction=str(payload["direction"]),
             quantile=float(payload["quantile"]),
-            min_pass=int(payload.get("min_pass", 1)),
+            min_pass=_payload_whole_number(payload, "min_pass", 1, "gate layer min_pass must be a whole number at least 1"),
         )
 
 
@@ -934,14 +978,29 @@ class CompositionSpec:
                     raise ValueError("hierarchical_group_weights values must be finite positive numbers")
             object.__setattr__(self, "hierarchical_group_weights", dict(self.hierarchical_group_weights))
         # Roadmap 7.6 RiskParityWeight.
-        if self.weighting != "risk_parity" and (
-            self.risk_parity_budgets is not None
-            or self.risk_parity_window != 60
-            or self.risk_parity_shrinkage_kind != "diagonal"
-            or self.risk_parity_shrinkage != 0.1
-            or self.risk_parity_tolerance != 1e-8
-        ):
-            raise ValueError("risk_parity parameters require the risk_parity weighting")
+        if self.weighting != "risk_parity":
+            # Which parameter is at fault is named in the message: the same rule
+            # fires for five fields, and "risk_parity parameters" alone left a
+            # reader unable to tell whether the weighting or the field was wrong
+            # -- a proposal that merely echoed the prompt's key list with nulls
+            # read as if it had asked for risk parity.  A parameter carrying its
+            # documented default is not "set".
+            offenders = sorted(
+                name
+                for name, value, default in (
+                    ("risk_parity_budgets", self.risk_parity_budgets, None),
+                    ("risk_parity_window", self.risk_parity_window, 60),
+                    ("risk_parity_shrinkage_kind", self.risk_parity_shrinkage_kind, "diagonal"),
+                    ("risk_parity_shrinkage", self.risk_parity_shrinkage, 0.1),
+                    ("risk_parity_tolerance", self.risk_parity_tolerance, 1e-8),
+                )
+                if value != default
+            )
+            if offenders:
+                raise ValueError(
+                    "risk_parity parameters require the risk_parity weighting; "
+                    f"set weighting to risk_parity or leave {', '.join(offenders)} at their defaults"
+                )
         risk_window = _whole_universe_number(self.risk_parity_window, "risk_parity_window must be a whole number")
         if risk_window < 2:
             raise ValueError("risk_parity_window must be at least 2")
@@ -1328,8 +1387,13 @@ class CompositionSpec:
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "CompositionSpec":
+        if payload.get("top_n") is None:
+            # ``top_n`` is the one composition field with no default: a payload
+            # that omits it (or carries a JSON null) describes no book size at
+            # all, and ``int(None)`` used to report that as a TypeError.
+            raise ValueError("composition payload must carry a whole-number top_n")
         return cls(
-            top_n=int(payload["top_n"]),
+            top_n=_whole_universe_number(payload["top_n"], "top_n must be a whole number"),
             weighting=str(payload.get("weighting", "equal")),
             weight_cap=None if payload.get("weight_cap") is None else float(payload["weight_cap"]),
             weight_floor=None if payload.get("weight_floor") is None else float(payload["weight_floor"]),
@@ -1345,7 +1409,9 @@ class CompositionSpec:
             holding_buffer_retain=(
                 None if payload.get("holding_buffer_retain") is None else float(payload["holding_buffer_retain"])
             ),
-            holding_buffer_max_extra=int(payload.get("holding_buffer_max_extra", 0)),
+            holding_buffer_max_extra=_payload_whole_number(
+                payload, "holding_buffer_max_extra", 0, "holding_buffer_max_extra must be a whole number"
+            ),
             diversity_max_correlation=(
                 None if payload.get("diversity_max_correlation") is None else float(payload["diversity_max_correlation"])
             ),
@@ -1865,8 +1931,10 @@ class BacktestSpec:
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "BacktestSpec":
         return cls(
-            signal_lag=int(payload.get("signal_lag", 1)),
-            trading_days_per_year=int(payload.get("trading_days_per_year", 252)),
+            signal_lag=_payload_whole_number(payload, "signal_lag", 1, "signal_lag must be a whole number"),
+            trading_days_per_year=_payload_whole_number(
+                payload, "trading_days_per_year", 252, "trading_days_per_year must be a whole number"
+            ),
             drift_band_name=None if payload.get("drift_band_name") is None else float(payload["drift_band_name"]),
             drift_band_portfolio=(
                 None if payload.get("drift_band_portfolio") is None else float(payload["drift_band_portfolio"])
@@ -2889,7 +2957,20 @@ class StrategyCandidate:
         return payload
 
     def canonical_payload(self) -> str:
-        return json.dumps(self.as_payload(), ensure_ascii=False, sort_keys=True)
+        """Identity text: one configuration, one string, whatever order the factor set is in.
+
+        ``sort_keys`` orders an object's keys and leaves array elements alone, so
+        ``factor_names=("a", "b")`` and ``("b", "a")`` hashed to two identities
+        for one configuration and the search paid for the same node twice.  The
+        factor set is unordered *as an identity*: the runtime keeps its own order
+        in ``factor_names``, and every consumer of the payload resolves factors
+        by name.  The identity therefore sorts a copy and leaves the candidate
+        untouched.
+        """
+
+        payload = self.as_payload()
+        payload["factor_names"] = sorted(payload["factor_names"])
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "StrategyCandidate":

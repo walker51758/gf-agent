@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCTS search viewer</title>
+<link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="runbar">
+    <div class="runbar-top">
+      <div class="brand">
+        <span class="brand-title">MCTS search viewer</span>
+        <label class="picker-wrap">
+          <span class="picker-label">run</span>
+          <select id="run-picker" class="picker"></select>
+        </label>
+      </div>
+      <div class="status-line">
+        <span id="status-badge" class="badge" data-state="idle">idle</span>
+        <span id="run-id" class="runid">&mdash;</span>
+        <div class="runctl" role="group" aria-label="Run control">
+          <button type="button" id="ctl-pause" class="btn btn-small" disabled
+                  title="Hold the search at its next iteration boundary">Pause</button>
+          <button type="button" id="ctl-resume" class="btn btn-small" disabled
+                  title="Let a held search continue">Resume</button>
+          <button type="button" id="ctl-stop" class="btn btn-small btn-danger" disabled
+                  title="End the run now and write the tree to disk">Stop</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat">
+        <span class="k">credits</span>
+        <span class="v" id="stat-credits">&mdash;</span>
+      </div>
+      <div class="stat stat-phi">
+        <span class="k">phi</span>
+        <span class="v" id="stat-phi">&mdash;</span>
+        <span class="gauge"><span class="gauge-fill" id="stat-phi-fill"></span></span>
+      </div>
+      <div class="stat">
+        <span class="k">nodes</span>
+        <span class="v" id="stat-nodes">&mdash;</span>
+      </div>
+      <div class="stat">
+        <span class="k">evaluations</span>
+        <span class="v" id="stat-evals">&mdash;</span>
+      </div>
+      <div class="stat">
+        <span class="k">cache hits</span>
+        <span class="v" id="stat-cache">&mdash;</span>
+      </div>
+      <div class="stat">
+        <span class="k">window</span>
+        <span class="v" id="stat-window">&mdash;</span>
+      </div>
+      <div class="stat">
+        <span class="k">universe</span>
+        <span class="v" id="stat-universe">&mdash;</span>
+      </div>
+      <div class="stat">
+        <span class="k">seed</span>
+        <span class="v" id="stat-seed">&mdash;</span>
+      </div>
+      <div class="stat">
+        <span class="k">last event</span>
+        <span class="v" id="stat-last-event">&mdash;</span>
+      </div>
+    </div>
+  </header>
+
+  <div id="error-strip" class="errstrip" hidden></div>
+
+  <section class="replaybar">
+    <div class="seg-group" role="group" aria-label="View mode">
+      <button type="button" id="mode-live" class="seg is-active">Live</button>
+      <button type="button" id="mode-replay" class="seg">Replay</button>
+    </div>
+    <div class="replay-controls">
+      <button type="button" id="play-btn" class="btn" disabled>Play</button>
+      <select id="speed-select" class="picker picker-small" disabled>
+        <option value="1">1&times;</option>
+        <option value="2">2&times;</option>
+        <option value="5" selected>5&times;</option>
+        <option value="10">10&times;</option>
+      </select>
+      <input id="scrubber" class="scrubber" type="range" min="0" max="0" value="0" step="1" disabled>
+      <span class="scrub-readout" id="scrub-readout">no journal</span>
+    </div>
+    <p class="replay-reason" id="replay-reason" hidden></p>
+  </section>
+
+  <main class="stage">
+    <section class="canvas-panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Tree</h2>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch verdict-passed" aria-hidden="true">&#10003;</span>gate passed</span>
+          <span class="legend-item"><span class="swatch verdict-failed" aria-hidden="true">&#10005;</span>gate failed</span>
+          <span class="legend-item"><span class="swatch verdict-pending" aria-hidden="true">?</span>not evaluated</span>
+        </div>
+        <div class="panel-tools">
+          <button type="button" id="fit-btn" class="btn">Fit</button>
+        </div>
+      </div>
+      <p class="hint">drag the background to pan, wheel to zoom, click a node for its detail</p>
+      <div class="canvas-wrap" id="canvas-wrap">
+        <svg id="tree-svg" class="tree-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div id="node-tip" class="tooltip" hidden></div>
+      </div>
+    </section>
+
+    <aside class="detail" id="detail-panel">
+      <p class="empty">Select a node to see its configuration, its offered actions and the scores it was chosen on.</p>
+    </aside>
+  </main>
+
+  <section class="lower">
+    <div class="card" id="factor-coverage-card">
+      <h2 class="panel-title">Factor coverage</h2>
+      <div class="card-body" id="factor-coverage"></div>
+    </div>
+    <div class="card" id="action-coverage-card">
+      <h2 class="panel-title">Action coverage</h2>
+      <div class="card-body" id="action-coverage"></div>
+    </div>
+    <div class="card" id="credit-flow-card">
+      <h2 class="panel-title">Credit flow</h2>
+      <div class="card-body" id="credit-flow"></div>
+    </div>
+  </section>
+
+</div>
+<script src="viewer.js"></script>
+</body>
+</html>

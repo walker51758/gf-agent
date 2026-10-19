@@ -407,12 +407,38 @@ def digest_payload(payload: Any) -> str:
     ).hexdigest()
 
 
+def _prompted_field_files(base: Path) -> dict[str, Path]:
+    """Map every field the proposer is prompted with to the file that must carry it.
+
+    ``table__field`` names live inside the table's own long file, so the check is
+    per file rather than per field for the financial family, and the industry
+    field is the one whose file name differs from the field name.
+    """
+
+    from rdagent.scenarios.gf_quant.mining import PROMPT_FIELDS
+    from rdagent.scenarios.gf_quant.strategy.search.fundamental_cache import INDUSTRY_FILE
+
+    files: dict[str, Path] = {}
+    for names in PROMPT_FIELDS.values():
+        for name in names:
+            if name == "industry":
+                files[name] = base / INDUSTRY_FILE
+                continue
+            table = name.split("__", 1)[0] if "__" in name else name
+            files[name] = base / f"{table}.parquet"
+    return files
+
+
 def verify_cache_layout(root: str | Path) -> dict[str, Any]:
     """Check a cache directory holds everything the worker loaders require.
 
     Called before a run rather than at the first evaluation: a missing calendar
     or close file otherwise surfaces as an obscure pyarrow error in the middle of
     a search that has already spent credits.
+
+    The prompted vocabulary is reported separately rather than enforced: a cache
+    without the financial tables still runs, it just fails every fundamental
+    proposal, and the caller is the one who should see that spelled out.
     """
 
     base = Path(root)
@@ -426,4 +452,13 @@ def verify_cache_layout(root: str | Path) -> dict[str, Any]:
         raise FileNotFoundError(
             f"search cache at {base} is missing {missing}; re-pull with --refresh-data"
         )
-    return {"root": str(base), "present": present}
+    prompted = _prompted_field_files(base)
+    missing_prompted = sorted(
+        {name for name, path in prompted.items() if not path.exists()}
+    )
+    return {
+        "root": str(base),
+        "present": present,
+        "prompted_fields": len(prompted),
+        "missing_prompted": missing_prompted,
+    }

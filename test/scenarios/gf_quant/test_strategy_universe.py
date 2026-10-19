@@ -629,8 +629,8 @@ def _proposal_payload(**extra) -> dict:
     return {
         "name": "Value + Quality",
         "factor_names": ["value", "quality"],
-        "rule": "equal rank blend then top 50",
-        "top_n": 50,
+        "rule": "equal rank blend then top 8",
+        "top_n": 8,
         "weighting": "equal",
         "signal_lag": 1,
         **extra,

@@ -31,8 +31,9 @@ from typing import Any, Mapping
 
 import pandas as pd
 
+from rdagent.scenarios.gf_quant.operator_usage import registry_operator_usage
 from rdagent.scenarios.gf_quant.strategy.candidate import BacktestSpec
-from rdagent.scenarios.gf_quant.strategy.search.actions import ActionGenerator
+from rdagent.scenarios.gf_quant.strategy.search.actions import DEFAULT_RUN_SEED, ActionGenerator
 from rdagent.scenarios.gf_quant.strategy.search.budget import DEFAULT_TOTAL_CREDITS
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import SearchDataCache
 from rdagent.scenarios.gf_quant.strategy.search.engine import (
@@ -41,16 +42,25 @@ from rdagent.scenarios.gf_quant.strategy.search.engine import (
     SearchEngine,
     SearchRunResult,
 )
+from rdagent.scenarios.gf_quant.strategy.search.control import ControlChannel, control_path
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import (
     LOCAL_BACKEND,
     LocalBacktestEvaluator,
     build_evaluator,
+)
+from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    EVENT_RUN_END,
+    EVENT_RUN_START,
+    EventJournal,
+    NullJournal,
+    journal_path,
 )
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
     load_state,
     sidecar_path,
     write_state,
 )
+from rdagent.scenarios.gf_quant.strategy.search.panel_source import FactorPanelSource
 from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode, root_node
 from rdagent.scenarios.gf_quant.strategy.service import (
     StrategyAcceptancePolicy,
@@ -122,6 +132,16 @@ class SearchRun:
     factor_candidates_evaluated: int = 0
     factors_accepted: tuple[str, ...] = ()
     proposal_notes: tuple[str, ...] = ()
+    # Per-factor DSL operator sets read off the factor registry this run wrote
+    # to.  Empty when the action space ran without a registry (the declared
+    # panel stub carries names but no expressions to parse).
+    factor_operator_usage: Mapping[str, Any] = field(default_factory=dict)
+    # Where this run's decision record landed, and whether the loop left through
+    # the control gate rather than through the budget.  Both are reported rather
+    # than inferred: a caller printing "budget exhausted" for a stopped run would
+    # be describing something that did not happen.
+    journal_path: Path | None = None
+    stopped: bool = False
 
 
 def build_action_generator(
@@ -129,12 +149,18 @@ def build_action_generator(
     factor_names: tuple[str, ...],
     strategy_engine: Any | None = None,
     strategy_context_factory: Any | None = None,
+    seed: int = DEFAULT_RUN_SEED,
 ) -> ActionGenerator:
     """Action space over the declared factors plus whatever the registries hold.
 
     The declared panels are exposed as a registry-shaped stub so the action
     generator's "accepted factors" source has something to read without a
     database.  A real registry, when present, takes precedence.
+
+    ``seed`` is the same one the engine is given: the factor pool draw and the
+    expansion draw both read it, so a caller that wants a different route through
+    the tree has to move both, and taking one default in two places is what keeps
+    them from drifting apart.
     """
 
     return ActionGenerator(
@@ -143,6 +169,7 @@ def build_action_generator(
         proposer=None,
         strategy_engine=strategy_engine,
         strategy_context_factory=strategy_context_factory,
+        seed=seed,
     )
 
 
@@ -241,7 +268,9 @@ def build_local_proposal_chain(
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
     notes: list[str] = []
-    verify_cache_layout(cache.root)
+    layout = verify_cache_layout(cache.root)
+    if layout["missing_prompted"]:
+        notes.append("cache lacks prompted fields: " + ", ".join(layout["missing_prompted"]))
     settings = settings_for_cache(cache)
     notes.append(f"local RankIC window {settings.start}..{settings.end}")
     evaluator = LocalRankICFactorEvaluator(
@@ -386,6 +415,8 @@ def run_search(
     continue_existing: bool = True,
     auto_wire_proposals: bool = True,
     work_dir: str | Path | None = None,
+    seed: int = DEFAULT_RUN_SEED,
+    journal_enabled: bool = True,
 ) -> SearchRun:
     """Assemble and run one search, persisting the tree to the sidecar.
 
@@ -393,12 +424,26 @@ def run_search(
     statistics accumulate while the credit budget restarts, which is the design's
     separation between what the search has learned and how much it may spend
     this time.
+
+    ``seed`` is one seed for the whole run: the action generator's factor pool
+    and the engine's expansion draw both read it.  Continuing a sidecar with the
+    seed it was built under takes the same route, which is what makes a resumed
+    run reproducible rather than merely similar.
+
+    Every run writes an event journal beside the sidecar unless
+    ``journal_enabled`` is false.  The journal records what the search decided
+    rather than what the tree ended up holding -- the actions each expansion
+    walked over, the score every sibling earned -- which is the only copy of
+    those numbers that survives the loop.  It is written append-only and
+    flushed per event, so a page can watch a run as it goes; ``search_test``
+    asserts that switching it off leaves the sidecar byte-identical.
     """
 
     search_cache = cache if cache is not None else SearchDataCache(cache_root)
     close = search_cache.close_wide()
     start = evaluation_start or close.index.min().strftime("%Y-%m-%d")
     end = evaluation_end or close.index.max().strftime("%Y-%m-%d")
+    work = Path(work_dir) if work_dir is not None else Path(sidecar_dir).parent
 
     local = LocalBacktestEvaluator(
         cache=search_cache,
@@ -437,10 +482,26 @@ def run_search(
         if auto_wire_proposals:
             proposer, factor_service, factor_registry, chain_notes = build_local_proposal_chain(
                 cache=search_cache,
-                work_dir=work_dir or Path(sidecar_dir).parent,
+                work_dir=work,
                 factor_registry=factor_registry,
             )
             notes.extend(chain_notes)
+    # The bridge from the factor half to the strategy half: a node carries the
+    # names of factors the factor stage accepted, and their panels are the
+    # artifacts that stage wrote.  Left unwired, every such node is rejected with
+    # "factors have no registered panel", every Q in the tree stays zero and no
+    # run reports a best node -- for a reason unrelated to any configuration.
+    #
+    # It is attached here, after the proposal chain has resolved the registry,
+    # because until then there is nothing to look a name up in.  The decision
+    # calendar is read off the evaluator rather than recomputed, so the panel a
+    # factor is loaded on and the calendar the backtest ranks it on cannot be two
+    # different objects.
+    local.panel_source = FactorPanelSource(
+        artifact_dir=work / "factor_artifacts",
+        registry=factor_registry,
+        rebalance_index=local.rebalance_dates,
+    )
     if strategy_engine is None and auto_wire_proposals:
         strategy_engine = build_strategy_engine()
         if strategy_engine is None:
@@ -449,6 +510,7 @@ def run_search(
         factor_registry=factor_registry,
         factor_service=factor_service,
         proposer=proposer,
+        seed=seed,
     )
     if strategy_engine is not None:
         actions.strategy_engine = strategy_engine
@@ -470,6 +532,7 @@ def run_search(
     target = sidecar_path(sidecar_dir)
     state = load_state(target) if continue_existing else None
     root = root_node()
+    run_id = f"search_{uuid.uuid4().hex[:12]}"
 
     engine = SearchEngine(
         evaluate=evaluate,
@@ -477,6 +540,34 @@ def run_search(
         total_credits=total_credits,
         policy=policy,
         branch_labels=(BRANCH_FACTOR, BRANCH_STRATEGY),
+        seed=seed,
+    )
+    # The journal and the control file sit beside the sidecar, so the isolation
+    # rules that already govern the tree govern the record of how it was built.
+    # Neither is optional at the point of use: the journal is a sink the engine
+    # writes through and the control channel is a sink it reads, so a run with
+    # journalling switched off still executes the same statements.
+    journal = (
+        EventJournal(journal_path(sidecar_dir), run_id=run_id)
+        if journal_enabled
+        else NullJournal()
+    )
+    control = ControlChannel(control_path(sidecar_dir))
+    engine.journal = journal
+    engine.control = control
+    journal.emit(
+        EVENT_RUN_START,
+        total_credits=total_credits,
+        seed=seed,
+        universe=engine.universe,
+        evaluation_start=start,
+        evaluation_end=end,
+        root_id=root.node_id,
+        continued=state is not None,
+        nodes_loaded=0 if state is None else len(state.nodes),
+        prev_credits_total=0 if state is None else state.credits_spent_total,
+        rebalance_frequency=rebalance_frequency,
+        backend=backend,
     )
     if state is not None:
         # Every node comes back, not just the root: the root's children map names
@@ -488,11 +579,38 @@ def run_search(
         engine.seed_root(root, seed_branches=False)
         notes.append(f"continued sidecar with {len(state.nodes)} nodes")
 
-    run_id = f"search_{uuid.uuid4().hex[:12]}"
-    result = engine.run(root, max_nodes=max_nodes)
+    try:
+        result = engine.run(root, max_nodes=max_nodes)
+        # Emitted before the sidecar is written, so a page watching the tail
+        # learns the run is over at the moment it is, rather than after a
+        # rewrite of the whole tree.
+        journal.emit(
+            EVENT_RUN_END,
+            nodes=len(result.nodes),
+            evaluations=result.evaluations,
+            cache_hits=result.cache_hits,
+            best_node=None if result.best is None else result.best.node_id,
+            credits=result.ledger.as_payload(),
+            stopped=result.stopped,
+        )
+    finally:
+        # Closed on the way out of a failed run too.  A journal left open would
+        # lose whatever the run recorded before it raised, which is exactly the
+        # part worth having when a run fails.
+        journal.close()
     accepted_factor_names = (
         actions.accepted_factor_names() if actions.factor_registry is not None else []
     )
+    # The per-factor operator table is read from whatever the registry holds
+    # after the run, not accumulated during it: a factor proposed here and a
+    # factor accepted in an earlier round of the same registry both count, and a
+    # record written before this accounting existed is still tabulated from its
+    # own expression.
+    factor_operator_usage: Mapping[str, Any] = {}
+    if factor_registry is not None:
+        records = [record for record in factor_registry.list() if hasattr(record, "expression")]
+        if records:
+            factor_operator_usage = registry_operator_usage(records)
 
     previous_runs = 0 if state is None else state.runs_completed
     previous_credits = 0 if state is None else state.credits_spent_total
@@ -513,9 +631,12 @@ def run_search(
         warnings=notes,
         llm_proposal_rounds=actions.proposal_rounds,
         strategy_proposal_rounds=actions.strategy_proposal_rounds,
-        factor_candidates_evaluated=int(getattr(factor_service, "attempts", 0)),
+        factor_candidates_evaluated=0 if factor_service is None else int(factor_service.attempts),
         factors_accepted=tuple(accepted_factor_names),
         proposal_notes=tuple(actions.notes),
+        factor_operator_usage=factor_operator_usage,
+        journal_path=journal_path(sidecar_dir) if journal_enabled else None,
+        stopped=result.stopped,
     )
 
 

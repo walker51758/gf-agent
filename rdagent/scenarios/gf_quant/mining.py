@@ -18,6 +18,37 @@ class CandidateProposer(Protocol):
     def propose(self, family: str, feedback: str | None = None) -> list[FactorCandidate]: ...
 
 
+# The field vocabulary of each proposal arm.  Kept as data rather than as prose
+# inside the prompt because the cache is checked against it before a run: a name
+# offered here that the cache cannot load turns a legal proposal into a
+# missing-file error after credits have been spent.
+PRICE_VOLUME_FIELDS = (
+    "adjclose",
+    "adjopen",
+    "adjhigh",
+    "adjlow",
+    "volume",
+    "amount",
+    "turnover",
+    "mv",
+)
+FUNDAMENTAL_FIELDS = (
+    "mv",
+    "pb",
+    "pe",
+    "ps",
+    "balance__parent_equity",
+    "balance__total_assets",
+    "income__net_profit",
+    "cashflow__net_oper_cash_flow",
+    "industry",
+)
+PROMPT_FIELDS: dict[str, tuple[str, ...]] = {
+    "price_volume": PRICE_VOLUME_FIELDS,
+    "fundamental": FUNDAMENTAL_FIELDS,
+}
+
+
 class RDAGentDSLProposer:
     """Use RD-Agent's configured API backend to propose safe remote DSL factors."""
 
@@ -29,14 +60,9 @@ class RDAGentDSLProposer:
         self.api_backend = api_backend
 
     def propose(self, family: str, feedback: str | None = None) -> list[FactorCandidate]:
-        if family not in {"price_volume", "fundamental"}:
+        if family not in PROMPT_FIELDS:
             raise ValueError(f"Unsupported family: {family}")
-        fields = (
-            "adjclose, adjopen, adjhigh, adjlow, volume, amount, turnover, mv"
-            if family == "price_volume"
-            else "mv, pb, pe, ps, balance__parent_equity, balance__total_assets, "
-            "income__net_profit, cashflow__net_oper_cash_flow, industry"
-        )
+        fields = ", ".join(PROMPT_FIELDS[family])
         user_prompt = f"""
 Propose 1-3 causal China A-share {family} factor candidates.
 Available fields: {fields}.

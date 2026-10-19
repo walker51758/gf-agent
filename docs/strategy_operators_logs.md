@@ -4,7 +4,7 @@
 
 1. 信号链路两端各有一份实现：本地前端 `strategy/signal.py`（transform→winsorize→standardize→方向→rank→blend，批次 A1 起）、worker 端 `run_request`（worker:483-486 及 `_apply_transform`/`_apply_winsorize`/`_apply_standardize`）；调仓日历推导仍只有 worker 有（worker:179-191），本地仅 `remote.py:126/132` 下发 directions/rebalance_frequency。新增信号侧算子必须同时落 `signal.py` 与 worker 镜像函数，并进 `SignalSpec`/`_validate_request` 白名单。注意：端到端 parity 的数值 case 对单调信号变换无鉴别力（效果被 percentile rank 吸收），信号管线由 parity 内的「同面板直连比对」case 守护，新阶段必须同步加直连比对参数组。
 2. worker 的 `_target_weights`（worker:212-239）不支持 eligible 面板，只按 NaN dropna；本地 `build_target_weights`（composition.py:94-107）支持 eligible 但请求 payload 无该字段。门控类算子按「不达标置 NaN」实现，两端天然一致。
-3. 给 CompositionSpec/BacktestSpec/SignalSpec 加字段会改 canonical_payload → strategy_id 身份哈希（candidate.py:210-224，strategy_id_for 在 registry.py:169），registry 既有记录随之失配；worker 拒绝 backtest 内任何 cost 键（worker:99-100），因子数硬白名单 2–8（worker:82-83）。
+3. 给 CompositionSpec/BacktestSpec/SignalSpec 加字段会改 canonical_payload → strategy_id 身份哈希（candidate.py:210-224，strategy_id_for 在 registry.py:169），registry 既有记录随之失配；worker 拒绝 backtest 内任何 cost 键（worker:99-100），因子数硬白名单 1–8（worker:82-83）。
 4. 新增 weighting 档必须同步四处：candidate.py:25、worker:92、proposal.py:126（payload→spec 在 :173-206）、以及 composition.py:15-31 与 worker:226-235 两个执行分支；漏一处即 parity 变红。
 5. worker `_score` 混合语义（worker:351-358）：任一因子当日缺失即该股整体缺失（`fill_value=0.0` 只影响中间值，valid 掩码拦输出）；扩展 FactorBlend 权重时重写这段并保持该语义。
 6. worker return_profile 的日收益舍入到 10 位（worker:531-534）；ReturnProfileDedup 的相关性输入是舍入后序列，阈值敏感时注意。

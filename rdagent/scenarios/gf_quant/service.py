@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,6 +26,7 @@ from rdagent.scenarios.gf_quant.benchmark import (
 from rdagent.scenarios.gf_quant.conf import GF_SCENARIO_SETTINGS
 from rdagent.scenarios.gf_quant.dedup import DedupResult, FactorDeduplicator, FactorSignature
 from rdagent.scenarios.gf_quant import gate_policy
+from rdagent.scenarios.gf_quant.operator_usage import factor_operators
 from rdagent.scenarios.gf_quant.registry import FactorFamily, FactorRecord, FactorRegistry, factor_id_for
 
 
@@ -45,6 +46,66 @@ class EvaluationResult:
     artifact_checksum: str | None = None
     values: pd.Series | None = None
     return_profile: pd.Series | None = None
+
+
+# De-duplication compares *series*, so a reference signature needs a factor's
+# values back from its artifact.  The reads are cached under a point budget
+# rather than an entry count: one search batch asks for the same accepted set
+# once per proposal, so a cache that holds the whole working set turns "read the
+# accepted set per proposal" into "read each artifact once per batch" (measured
+# on the local 484 x 58 panel: ~10 ms per artifact).  A panel wide enough to
+# exceed the budget is not cached at all and the loader pays a read per
+# comparison, which is the safe direction -- bounded memory, paid in I/O.
+_ARTIFACT_VALUES_CACHE: dict[str, pd.Series] = {}
+_ARTIFACT_VALUES_CACHE_POINTS = 0
+_ARTIFACT_VALUES_CACHE_MAX_POINTS = 4_000_000
+
+
+def _flatten_values(frame: pd.DataFrame) -> pd.Series | None:
+    """One factor panel as a single ``(dt, symbol)`` series, or ``None`` if empty."""
+
+    if frame.empty:
+        return None
+    stacked = frame.stack()
+    if stacked.empty:
+        return None
+    stacked.index = stacked.index.set_names(["dt", "symbol"])
+    return stacked.astype(float)
+
+
+def factor_values(artifact_path: str | None, *, checksum: str | None = None) -> pd.Series | None:
+    """The values stored in ``artifact_path``, flattened for correlation.
+
+    ``None`` rather than an exception when the panel is absent or unreadable: a
+    reference without values degrades that one comparison to the expression
+    check, while raising here would fail the acceptance of an unrelated
+    candidate because some earlier factor's artifact went missing.  The checksum
+    is the cache key when the record carries one, so a moved file still hits.
+    """
+
+    global _ARTIFACT_VALUES_CACHE_POINTS
+    if not artifact_path:
+        return None
+    key = checksum or str(Path(artifact_path))
+    cached = _ARTIFACT_VALUES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        frame = pd.read_parquet(artifact_path, engine="pyarrow")
+    except Exception:
+        return None
+    values = _flatten_values(frame)
+    if values is None or len(values) > _ARTIFACT_VALUES_CACHE_MAX_POINTS:
+        return values
+    while (
+        _ARTIFACT_VALUES_CACHE
+        and _ARTIFACT_VALUES_CACHE_POINTS + len(values) > _ARTIFACT_VALUES_CACHE_MAX_POINTS
+    ):
+        oldest = next(iter(_ARTIFACT_VALUES_CACHE))
+        _ARTIFACT_VALUES_CACHE_POINTS -= len(_ARTIFACT_VALUES_CACHE.pop(oldest))
+    _ARTIFACT_VALUES_CACHE[key] = values
+    _ARTIFACT_VALUES_CACHE_POINTS += len(values)
+    return values
 
 
 @dataclass(frozen=True)
@@ -193,6 +254,19 @@ class FactorAcceptanceService:
             if benchmark_signatures is not None
             else self._load_signatures(signature_dir)
         )
+        # How many references the artifact-backed comparison actually had values
+        # for.  A census rather than a verdict: the de-duplication criteria that
+        # compare series are silently inert when the values are unavailable, and
+        # this is the counter that says whether they ran.
+        self.reference_values_loaded = 0
+        self.reference_values_missing = 0
+        # How many candidates this service was asked to judge.  The search
+        # reports the factor side of a run from this counter, and it is kept here
+        # rather than counted at the call site because the call site has three
+        # exits -- a proposal whose evaluation raises, one the gate rejects and
+        # one it accepts -- and a counter on the success path alone reports zero
+        # for a run that proposed dozens of factors.
+        self.attempts = 0
 
     # ---- standards loading -------------------------------------------------
 
@@ -207,12 +281,22 @@ class FactorAcceptanceService:
         path = self._project_path(standards_path or self.settings.benchmark_standards_path)
         required = bool(getattr(self.settings, "benchmark_calibration_required", False))
         try:
-            return load_family_calibrations(path)
+            loaded = load_family_calibrations(path)
         except StandardsValidationError as exc:
             if required:
                 raise RuntimeError(f"Calibrated benchmark standards are required but unusable: {exc}") from exc
             print(f"[gf-quant] development fallback for acceptance standards: {exc}", file=sys.stderr)
             return {}
+        # The temporary window-scoped adjustments live here rather than in the
+        # standards document, because that document is the data machine's output
+        # and re-measuring it regenerates the file.  Applying them at the single
+        # point that installs calibrations for gating is what keeps "what the
+        # calibrated numbers are" and "what this regime actually enforces"
+        # separately inspectable; see rdagent/scenarios/gf_quant/gate_policy.py.
+        return {
+            family: dataclasses.replace(calibration, standards=gate_policy.standards_for(family, calibration.standards))
+            for family, calibration in loaded.items()
+        }
 
     @staticmethod
     def _index_signatures(
@@ -317,12 +401,37 @@ class FactorAcceptanceService:
             }
         return None
 
+    def stored_signatures(self, *, exclude: str | None = None) -> Iterator[FactorSignature]:
+        """Accepted registry rows as de-duplication references, one at a time.
+
+        Each reference carries the values read back from its own artifact,
+        because every correlation criterion compares *series*: an expression-only
+        reference can only ever match on the expression, whatever the panels
+        score.  Streamed rather than listed so one reference is resident at a
+        time and the memory cost is the same for a registry of one and a
+        registry of a thousand.
+        """
+
+        for record in self.registry.list(status="accepted"):
+            if exclude is not None and record.factor_id == exclude:
+                continue
+            values = factor_values(record.artifact_path, checksum=record.artifact_checksum)
+            if values is None:
+                self.reference_values_missing += 1
+            else:
+                self.reference_values_loaded += 1
+            yield FactorSignature(record.factor_id, record.expression, values=values)
+
     def process(
         self,
         candidate: FactorCandidate,
         *,
         existing_signatures: Iterable[FactorSignature] | None = None,
     ) -> ProcessingResult:
+        # Counted before anything can raise: an attempt is a call this service
+        # received, and a candidate whose evaluation blew up was still proposed
+        # and still cost a model call upstream.
+        self.attempts += 1
         if candidate.family not in ("price_volume", "fundamental"):
             raise ValueError(f"Unsupported family: {candidate.family}")
         evaluation = self.evaluator(candidate)
@@ -332,6 +441,11 @@ class FactorAcceptanceService:
             **candidate.metadata,
             "hypothesis": candidate.hypothesis,
             "gate_failures": failures,
+            # Usage accounting, not a verdict input: which DSL operators this
+            # factor's own expression calls, distinct and sorted.  Derived from
+            # the expression the record already stores, so a historical registry
+            # can be re-tabulated without re-running any evaluation.
+            "operators": list(factor_operators(candidate.expression)),
             **gate_metadata,
         }
         if not passed:
@@ -353,12 +467,16 @@ class FactorAcceptanceService:
         redundancy = self._benchmark_redundancy(candidate, evaluation)
 
         if existing_signatures is None:
-            existing_signatures = [
-                FactorSignature(record.factor_id, record.expression)
-                for record in self.registry.list(status="accepted")
-                if record.factor_id != factor_id
-            ]
-        signature = FactorSignature(factor_id, candidate.expression, evaluation.values, evaluation.return_profile)
+            existing_signatures = self.stored_signatures(exclude=factor_id)
+        # The evaluators in this repo write the panel to the artifact and hand
+        # back no series, so the candidate's own values come from the same place
+        # the references' do.  Without this the candidate side was as empty as
+        # the reference side, and both halves have to be present for a
+        # correlation criterion to fire at all.
+        candidate_values = evaluation.values
+        if candidate_values is None:
+            candidate_values = factor_values(evaluation.artifact_path, checksum=evaluation.artifact_checksum)
+        signature = FactorSignature(factor_id, candidate.expression, candidate_values, evaluation.return_profile)
         # Secondary safety check: the global registry dedup is deliberately
         # separate from the family-aware benchmark redundancy above.
         dedup = self.deduplicator.compare(signature, existing_signatures)
@@ -366,6 +484,11 @@ class FactorAcceptanceService:
         metadata = {
             **base_metadata,
             "dedup_reason": dedup.reason if dedup.is_duplicate else "no_duplicate_signal",
+            # Whether the series-based criteria had a series to compare.  A
+            # record whose candidate side was empty was screened on its
+            # expression alone, and that is a fact a reader has to be able to
+            # see rather than infer from a clean-looking verdict.
+            "dedup_candidate_values": candidate_values is not None,
             **(redundancy or {}),
         }
         record = self.registry.upsert(

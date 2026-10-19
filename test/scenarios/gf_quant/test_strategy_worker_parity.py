@@ -4684,9 +4684,18 @@ def test_factor_risk_budget_weighting_agrees_end_to_end(world) -> None:
 @pytest.mark.parametrize(
     ("payload_override", "message"),
     [
-        ({"weighting": "equal", "risk_parity_shrinkage": 0.5}, "risk_parity parameters require the risk_parity weighting"),
-        ({"weighting": "equal", "risk_parity_window": 30}, "risk_parity parameters require the risk_parity weighting"),
-        ({"weighting": "equal", "risk_parity_budgets": {"S0": 1.0}}, "risk_parity parameters require the risk_parity weighting"),
+        (
+            {"weighting": "equal", "risk_parity_shrinkage": 0.5},
+            "risk_parity parameters require the risk_parity weighting; set weighting to risk_parity or leave risk_parity_shrinkage at their defaults",
+        ),
+        (
+            {"weighting": "equal", "risk_parity_window": 30},
+            "risk_parity parameters require the risk_parity weighting; set weighting to risk_parity or leave risk_parity_window at their defaults",
+        ),
+        (
+            {"weighting": "equal", "risk_parity_budgets": {"S0": 1.0}},
+            "risk_parity parameters require the risk_parity weighting; set weighting to risk_parity or leave risk_parity_budgets at their defaults",
+        ),
         ({"weighting": "risk_parity", "risk_parity_window": 1}, "risk_parity_window must be at least 2"),
         ({"weighting": "risk_parity", "risk_parity_window": 2.5}, "risk_parity_window must be a whole number"),
         ({"weighting": "risk_parity", "risk_parity_budgets": 5}, "risk_parity_budgets must map non-empty symbols to finite positive numbers"),

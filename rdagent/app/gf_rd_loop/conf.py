@@ -2,6 +2,7 @@
 
 import os
 
+from dotenv import find_dotenv, load_dotenv
 from pydantic import Field
 from pydantic_settings import SettingsConfigDict
 
@@ -56,7 +57,21 @@ def configure_gf_llm_backend() -> None:
     Reads ``GFAGENT_DEEPSEEK_API_KEY`` from the environment once and exposes it
     to LiteLLM as ``DEEPSEEK_API_KEY``; sets the chat model and backend on the
     shared settings singletons. It is safe to call multiple times.
+
+    The repository's ``.env`` is loaded here rather than left to each entry
+    point: entry points that skipped ``load_dotenv()`` (the MCTS search among
+    them) would otherwise find ``GFAGENT_DEEPSEEK_API_KEY`` missing and let
+    LiteLLM fall through to an ambient ``DEEPSEEK_API_KEY`` belonging to
+    another account.  ``load_dotenv`` never overwrites an existing environment
+    variable, so an operator who exports the key explicitly still wins.
+
+    The repository's key is assigned rather than defaulted into place.  The two
+    names are not interchangeable: ``DEEPSEEK_API_KEY`` is a name other tools on
+    the machine also use, so an ambient value of it is a collision rather than an
+    override, and with ``setdefault`` the project's own ``.env`` would silently
+    lose to whatever happened to be exported in the shell that launched the run.
     """
+
     from rdagent.oai.backend.litellm import LITELLM_SETTINGS
     from rdagent.oai.llm_conf import LLM_SETTINGS
 
@@ -65,10 +80,19 @@ def configure_gf_llm_backend() -> None:
         GF_SCENARIO_SETTINGS,
     )
 
+    # Load the repository's .env before reading the key.  ``find_dotenv`` walks
+    # up from this file, so it lands on the repo root regardless of the cwd the
+    # entry point was launched from.
+    load_dotenv(find_dotenv(), override=False)
+
     api_key = os.environ.get(GF_SCENARIO_SETTINGS.deepseek_api_key_env, "")
-    if api_key:
-        # LiteLLM's deepseek provider reads DEEPSEEK_API_KEY from the environment
-        os.environ.setdefault("DEEPSEEK_API_KEY", api_key)
+    if not api_key:
+        raise RuntimeError(
+            f"{GF_SCENARIO_SETTINGS.deepseek_api_key_env} is empty after loading the "
+            "repository .env. Refusing to fall back to an ambient DEEPSEEK_API_KEY."
+        )
+    # LiteLLM's deepseek provider reads DEEPSEEK_API_KEY from the environment.
+    os.environ["DEEPSEEK_API_KEY"] = api_key
     os.environ.setdefault("DEEPSEEK_API_BASE", GF_SCENARIO_SETTINGS.llm_base_url)
 
     LLM_SETTINGS.backend = GF_SCENARIO_SETTINGS.llm_backend

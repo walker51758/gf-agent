@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from rdagent.scenarios.gf_quant.strategy.search.actions import DEFAULT_RUN_SEED
 from rdagent.scenarios.gf_quant.strategy.search.budget import DEFAULT_TOTAL_CREDITS
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import (
     DEFAULT_SYMBOL_COUNT,
@@ -70,6 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--evaluation-start", default=None)
     parser.add_argument("--evaluation-end", default=None)
     parser.add_argument("--rebalance-frequency", default="monthly", choices=("daily", "weekly", "monthly", "quarterly"))
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_RUN_SEED,
+        help="seed for the factor pool draw and the expansion draw",
+    )
     parser.add_argument("--refresh-data", action="store_true", help="pull fresh panels from rqdatac (2 API calls)")
     parser.add_argument("--offline", action="store_true", help="use a deterministic synthetic cache instead")
     parser.add_argument(
@@ -120,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         continue_existing=not (args.fresh_tree or args.no_continue),
         auto_wire_proposals=not args.no_proposals,
         work_dir=args.work_dir or sidecar_dir.parent,
+        seed=args.seed,
     )
 
     _print("budget", run.result.ledger.as_payload())
@@ -132,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         },
     )
     _print("node trace", list(run.result.trace))
+    _print("operator usage", {"strategy": dict(run.result.operator_usage), "factor": dict(run.factor_operator_usage)})
     _print("best configuration", best_configuration(run))
     _print(
         "sidecar",

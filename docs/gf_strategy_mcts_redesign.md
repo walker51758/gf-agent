@@ -21,6 +21,7 @@
 ### 保留与推翻的范围
 
 保留（个体能力层，不动）：
+
 - 策略侧 `rdagent/scenarios/gf_quant/strategy/` 下全部算子与 spec 模块：`signal`、`gating`、`universe`、`composition`、`backtest`、`execution`、`costs`、`audit`、`walk_forward`、`deployment`、`manifest`、`reproducibility`、`artifacts`。
 - `scripts/gf_quant_strategy_worker.py`，策略 registry 与验收服务。
 - 因子侧 `rdagent/scenarios/gf_quant/mining.py` 的 `RDAGentDSLProposer`（DSL 即领域特定语言，这里指因子表达式语法）。
@@ -28,6 +29,7 @@
 - 因子侧 registry、dedup、benchmark、remote（因子远程评价）。
 
 推翻（协作流程层，逐条说明理由）：
+
 - `snapshot.py` 的因子宇宙冻结与 working set 机制。理由：它是冻结式协作的基础，与增量续树、按需取用 registry 的新机制冲突；因子池改为直接读 registry 的 accepted 记录。
 - `orchestrator.py` 的双层顺序循环（外层 epoch + 内层固定 trial 数，见 `rdagent/app/gf_rd_loop/strategy.py:134` 外层、`orchestrator.py:460` 内层）。理由：固定外层 epoch 把搜索切成不相干的子任务，无法跨子任务积累节点统计，也无法让回测预算连续调度。
 - `derive_factor_demands` 聚合派生流程（`orchestrator.py:253-325`）。理由：它是把策略端的需求攒到 epoch 末尾再喂给因子端的串联式聚合，会让「因子 X 在策略结构 Y 下更有价值」这类条件信号丢失。
@@ -45,6 +47,7 @@
 节点身份 = canonical 配置哈希（canonical 即规范唯一化，对字典按 key 排序后再序列化），复用现有 `strategy_id` 机制。canonical payload 已经包含因子名列表与全部策略 spec 字段，新增字段时按「默认关闭则不进 payload」原则，不破坏现有 strategy_id 语义。
 
 边 = 单步动作，两类：
+
 - 因子类动作：加入一个因子、替换一个因子、移除一个因子。
 - 策略类动作：改一项 spec 字段的档位，例如 `weighting` 档、`gating` 层、`universe` 规则、`signal` 阶段参数。
 
@@ -69,18 +72,21 @@ graph TD
 评估口径（回测区间、成本假设、交易日数）与执行假设（调仓频率、最小持有期等 `BacktestSpec` 字段）全部提升为运行级全局配置。这些字段不进入树节点、不进入动作空间，动作空间只剩因子选择与策略组合结构，所有节点天然同口径可比。
 
 由此带来的两个事实：
+
 - 策略提案引擎（`strategy/proposal.py:613-656`）就地构造 `BacktestSpec` 的现有写法改为只产组合结构字段，`BacktestSpec` 由运行级配置注入。
 - 因子提案器读当前节点的策略结构与当前因子集的历史表现，两类动作生成时拿到的执行假设都是常量。
 
 ### 动作生成
 
 因子类动作的候选来源：
+
 - registry 中 accepted 的既有因子。
 - 新提案因子。新因子由 `RDAGentDSLProposer`（`rdagent/scenarios/gf_quant/mining.py:19-70`）按树上下文生成：上下文含当前节点的策略结构、当前因子集、已尝试过的失败动作（含 gate 失败信息）。新因子先过现有 RankIC 验收链（`rdagent/scenarios/gf_quant/service.py:288-353`；RankIC 门槛装配见 `benchmark.py:1146-1238`；需求驱动研究的驱动参数 `max_attempts=3`（每轮候选上限）与 `stop_on_acceptance=True`（提前停止开关）见 `factor_research.py:157-158` 的 `DemandDrivenFactorResearchEngine`；远程评价计入统一预算），过门槛才有资格作为树中的因子类动作。
 
 策略类动作由 `LLMStrategyProposalEngine`（`strategy/proposal.py:44-663`）按树上下文生成 spec 变更；其词表与 fail-closed 校验（fail-closed 即校验不通过直接拒绝、不静默修正）不变。
 
 两类提案引擎都被同一个选择—扩展—模拟—回传循环调用，被同一个 Q 评估。协同具体落在三处：
+
 - 因子提案读策略结构缺口（哪些信号阶段还没有有效因子、哪些门控层缺判别能力）。
 - 策略提案读当前因子池（因子池的信噪比决定该用哪种 weighting 档、是否需要 gating、是否需要 universe 规则过滤）。
 - 「因子 X 只在某策略结构下有价值」这种条件性由树的统计自然捕获，不需要在动作生成器里硬编码规则。
@@ -103,7 +109,7 @@ Q 沿路径回传到所有祖先节点；节点的访问数、子节点集合、
 
 三类远程调用（组合回测、因子远程评价、审计重跑）全部计入同一预算。预算数字是运行级可配置的初值：单次搜索运行总预算默认 12 个额度，组合回测 1 次 = 1 额度、因子远程评价 1 次 = 1 额度、审计重跑 1 次 = 1 额度，每次扩展的评估消耗 1 额度。这个量级继承现有一轮 epoch 的调用规模（`orchestrator.py:50-57`：10 次组合回测加两档因子研究轮）与旧方案的「10 次基础 + 2 次增量」，是设计初值，不是实测值；数据机恢复后按真实成本重新标定。
 
-预算充足率（φ = 1 − 已用额度 / 总预算）作为连续信号参与搜索，不只是停止条件。φ 一共有三个作用点。选择阶段用 BG-PUCT 公式：标准 PUCT 的选择分数是 Q(s,a) + c · P(s,a) · √(ln N(s) / (1 + N(s,a)))，前一项是历史平均价值（利用项），后一项是探索加成（访问少的分支得高分）。BG-PUCT 在探索项上直接乘 φ，变成 Q(s,a) + φ · c · P(s,a) · √(ln N(s) / (1 + N(s,a)))，φ 从 1 退到 0，探索项线性熄火；这等价于把探索系数做成随 φ 冷却的 c · φ。第二个作用点是深度修正项 φ(1 − φ) · d / d*，它加在节点的 Q 值上，选择分数的公式本身不动（φ 在中段最大、两端为零，预算走到一半时把选择偏向有产出能力的深节点；d 为节点深度，d* 为参考深度）。第三个作用点是扩展阶段的「虚拟生成子节点」机制：扩展动机 E_gen = μ(p) + φ · √σ²(p)（μ(p) 为父节点平均 Q、σ²(p) 为父节点 Q 的方差，预算多时偏大，预算少时迅速熄火），预算耗尽时扩展自动熄火。三处都没有显式阶段切换阈值，全部是 φ 的连续函数。
+预算充足率（φ = 1 − 已用额度 / 总预算）作为连续信号参与搜索，不只是停止条件。φ 一共有三个作用点。选择阶段用 BG-PUCT 公式：标准 PUCT 的选择分数是 Q(s,a) + c · P(s,a) · √(ln N(s) / (1 + N(s,a)))，前一项是历史平均价值（利用项），后一项是探索加成（访问少的分支得高分）。BG-PUCT 在探索项上直接乘 φ，变成 Q(s,a) + φ · c · P(s,a) · √(ln N(s) / (1 + N(s,a)))，φ 从 1 退到 0，探索项线性熄火；这等价于把探索系数做成随 φ 冷却的 c · φ。第二个作用点是深度修正项 φ(1 − φ) · d / d\*，它加在节点的 Q 值上，选择分数的公式本身不动（φ 在中段最大、两端为零，预算走到一半时把选择偏向有产出能力的深节点；d 为节点深度，d\* 为参考深度）。第三个作用点是扩展阶段的「虚拟生成子节点」机制：扩展动机 E_gen = μ(p) + φ · √σ²(p)（μ(p) 为父节点平均 Q、σ²(p) 为父节点 Q 的方差，预算多时偏大，预算少时迅速熄火），预算耗尽时扩展自动熄火。三处都没有显式阶段切换阈值，全部是 φ 的连续函数。
 
 φ 是单次搜索运行内的信号，预算按运行独立重置；跨运行的探索与利用延续由树的历史统计（访问数、Q）承担，不依赖 φ 在运行之间连续。这与 BG-MCTS 的实例级预算口径一致。
 
@@ -114,11 +120,13 @@ Q 沿路径回传到所有祖先节点；节点的访问数、子节点集合、
 ### 一次搜索运行的生命周期
 
 启动：
+
 1. 加载 sidecar（存在则续树、不存在则新建根节点）。
 2. 根节点配置 = 空因子集 + 默认策略结构（所有 spec 字段留默认）。
 3. 注入运行级全局配置（回测参数、执行假设），动作空间收缩到因子与组合结构。
 
 循环：
+
 1. 选择：从根节点沿 PUCT 选择到叶（叶 = 未完全展开的节点或终态节点）；探索项与深度修正项都吃 φ。
 2. 扩展/提案生成：在选中节点上调用提案引擎产一个或多个候选动作；候选先过本地校验（spec 合法、字段齐）。新建子节点并写 sidecar。
 3. 模拟：对新扩展节点直接远程回测得 Q（消耗 1 额度）。分层模拟是留底的可选机制，第一版不启用。
@@ -164,6 +172,7 @@ Q 沿路径回传到所有祖先节点；节点的访问数、子节点集合、
 ### 内部代码锚点
 
 双层循环：
+
 - `rdagent/app/gf_rd_loop/strategy.py:134` — 外层 for 循环。
 - `strategy.py:529-615` — main 装配。
 - `rdagent/scenarios/gf_quant/strategy/orchestrator.py:419-526` — 每轮实时序。
@@ -171,24 +180,29 @@ Q 沿路径回传到所有祖先节点；节点的访问数、子节点集合、
 - `orchestrator.py:50-57` — 预算与工作集默认值。
 
 快照冻结：
+
 - `orchestrator.py:440-446`。
 - `strategy/snapshot.py:131-157` — `FactorSnapshotItem` 字段。
 - `snapshot.py:423-465` — working set 构建。
 
 需求派生：
+
 - `orchestrator.py:253-325` — `derive_factor_demands`。
 
 提案引擎：
+
 - `strategy/proposal.py:44-663` — `LLMStrategyProposalEngine`。
 - `proposal.py:613-656` — `BacktestSpec` 就地构造。
 
 因子提案器与验收链：
+
 - `rdagent/scenarios/gf_quant/mining.py:19-70` — `RDAGentDSLProposer`。
 - `rdagent/scenarios/gf_quant/service.py:288-353` — `FactorAcceptanceService`。
 - `benchmark.py:1146-1238` — RankIC 门槛。
 - `factor_research.py:157-158` — `DemandDrivenFactorResearchEngine` 的 `max_attempts=3` 与 `stop_on_acceptance=True`。
 
 策略布尔门槛：
+
 - `strategy/service.py:132-193`。
 - 验收门 0.08 / 0.0 / 2 装配于 `strategy.py:487-491`。
 
@@ -197,8 +211,10 @@ Q 沿路径回传到所有祖先节点；节点的访问数、子节点集合、
 树痕迹：当前代码 0 处；上游 `rdagent/core/proposal.py:131-204` 的 `Trace.dag_parent` 为有定义无实现的死骨架。
 
 本地回测引擎：
+
 - `strategy/backtest.py:63-97` — `_performance`。
 - `backtest.py:100-111` — `_relative_performance` 产 `excess_annualized_return`。
 
 registry 无清理机制：
+
 - `strategy/service.py:638, 670` — 两条路径都 upsert。

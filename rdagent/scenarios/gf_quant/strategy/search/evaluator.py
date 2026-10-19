@@ -72,6 +72,7 @@ class LocalBacktestEvaluator:
         backtest_spec: BacktestSpec | None = None,
         rebalance_frequency: str = "monthly",
         policy: StrategyAcceptancePolicy | None = None,
+        panel_source: Any | None = None,
     ) -> None:
         self.cache = cache
         self.evaluation_start = str(evaluation_start)
@@ -92,6 +93,13 @@ class LocalBacktestEvaluator:
         self.rebalance_dates = self._rebalance_dates(self.returns.index)
         self.factor_panels: dict[str, pd.DataFrame] = {}
         self.factor_directions: dict[str, int] = {}
+        # Where a panel for a factor the search selected comes from.  ``None``
+        # keeps the first version's behaviour: only what the caller registered
+        # by hand is known, and anything else fails loudly at evaluation.
+        self.panel_source = panel_source
+        # Per-name load failures, kept so a failed evaluation can report why the
+        # panel is absent rather than only that it is.
+        self._panel_errors: dict[str, str] = {}
 
     def _window(self, close: pd.DataFrame) -> pd.DatetimeIndex:
         window = close.loc[pd.Timestamp(self.evaluation_start) : pd.Timestamp(self.evaluation_end)].index
@@ -137,6 +145,54 @@ class LocalBacktestEvaluator:
             )
         return usable
 
+    def ensure_registered(self, names: Sequence[str]) -> list[str]:
+        """Register panels for ``names`` that are not registered yet.
+
+        This is the join between the factor half and the strategy half.  A node
+        carries the factor names the search selected; those names came from the
+        factor stage's registry, whose rows point at the artifacts the factor
+        stage wrote.  Loading them here means the panel a candidate is ranked on
+        is the artifact that was gated, not a second evaluation of the same
+        expression.
+
+        Returns the names that are still unregistered, so the caller's failure
+        message can name the actual gap instead of listing every missing panel.
+        Panels are registered once and kept: a search evaluates many nodes over
+        the same window, and re-reading a parquet per evaluation would dominate
+        the wall clock.
+
+        Registration failures are not swallowed.  A panel that cannot be loaded
+        is either a proposal that never reached the factor stage or a wiring
+        fault, and both have to be legible in the tree's ``gate_failures``.
+        """
+
+        if self.panel_source is None:
+            return [name for name in names if name not in self.factor_panels]
+        unresolved: list[str] = []
+        for name in names:
+            if name in self.factor_panels:
+                continue
+            try:
+                loaded = self.panel_source.load(name)
+            except (LookupError, OSError, ValueError, KeyError) as error:
+                # Recorded per name rather than raised for the whole batch: one
+                # unresolvable factor in a two-factor node must not stop the
+                # other from being evaluated on the next node that uses it.  The
+                # caught set is the loader's real failure modes -- a miss, an
+                # unreadable or absent artifact, a malformed frame, a missing
+                # column -- and not ``Exception``, so a bug in the loader still
+                # surfaces as a crash rather than as an invalid Q.
+                self._panel_errors[name] = f"{type(error).__name__}: {error}"
+                unresolved.append(name)
+                continue
+            self.register_factor(loaded.name, loaded.panel, loaded.direction)
+        return unresolved
+
+    def panel_failure(self, name: str) -> str | None:
+        """The reason a name could not be resolved, if it was tried and failed."""
+
+        return self._panel_errors.get(name)
+
     def register_factor(self, name: str, panel: pd.DataFrame, direction: int) -> None:
         """Make one factor panel available to the engine.
 
@@ -152,9 +208,20 @@ class LocalBacktestEvaluator:
         self.factor_directions[name] = int(direction)
 
     def __call__(self, candidate: StrategyCandidate) -> StrategyEvaluation:
+        # Register whatever the candidate names that is not registered yet.  This
+        # runs before the missing-panel check rather than inside it: resolving the
+        # panel is the evaluator's job now, and a candidate whose factors were all
+        # resolved must not be rejected for having asked.
+        self.ensure_registered(candidate.factor_names)
         missing = [name for name in candidate.factor_names if name not in self.factor_panels]
         if missing:
-            raise ValueError(f"factors have no registered panel: {missing[:3]}")
+            raise ValueError(
+                "factors have no registered panel: "
+                + "; ".join(
+                    f"{name} ({self.panel_failure(name) or 'no panel source was configured for this run'})"
+                    for name in missing[:3]
+                )
+            )
         # The decision calendar is restricted to dates on which *every
         # registered* factor has a cross-section, not just the candidate's own:
         # a shared calendar is what makes two candidates' metrics comparable, and

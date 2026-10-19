@@ -62,8 +62,8 @@ def _valid_payload():
         "name": "Value + Quality",
         "hypothesis": "Cash-generative value with a quality filter should diversify valuation traps.",
         "factor_names": ["value", "quality"],
-        "rule": "equal rank blend then top 50",
-        "top_n": 50,
+        "rule": "equal rank blend then top 8",
+        "top_n": 8,
         "weighting": "equal",
         "weight_cap": 0.05,
         "signal_lag": 1,
@@ -77,7 +77,7 @@ def test_llm_strategy_proposal_uses_strict_frozen_contract(tmp_path) -> None:
     candidate = LLMStrategyProposalEngine(backend)(context)
 
     assert candidate.factor_names == ("value", "quality")
-    assert candidate.composition.top_n == 50
+    assert candidate.composition.top_n == 8
     assert "cost_bps" not in candidate.backtest.as_payload()
     assert candidate.name.endswith("_epoch001_t02")
     assert candidate.metadata["snapshot_id"] == context.snapshot_id
@@ -230,7 +230,7 @@ def test_llm_strategy_proposal_maps_the_floor_and_score_transform_vocabulary(tmp
     candidate = LLMStrategyProposalEngine(backend)(_context(tmp_path))
 
     assert candidate.composition == CompositionSpec(
-        top_n=50,
+        top_n=8,
         weighting="score_transform",
         weight_cap=0.05,
         weight_floor=0.01,
@@ -245,7 +245,7 @@ def test_llm_strategy_proposal_maps_the_floor_and_score_transform_vocabulary(tmp
 
     # Absent vocabulary keys fall back to the disabled defaults.
     plain = LLMStrategyProposalEngine(FakeBackend(_valid_payload()))(_context(tmp_path))
-    assert plain.composition == CompositionSpec(top_n=50, weighting="equal", weight_cap=0.05)
+    assert plain.composition == CompositionSpec(top_n=8, weighting="equal", weight_cap=0.05)
     assert "weight_floor" not in plain.as_payload()["composition"]
     assert "score_transform_kind" not in plain.as_payload()["composition"]
 

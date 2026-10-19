@@ -22,6 +22,7 @@ from rdagent.scenarios.gf_quant.strategy.candidate import (
     SignalSpec,
     StrategyCandidate,
 )
+from rdagent.scenarios.gf_quant.strategy.search.actions import ActionGenerator
 from rdagent.scenarios.gf_quant.strategy.search.budget import BACKTEST_CREDIT, CreditLedger
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import synthetic_cache
 from rdagent.scenarios.gf_quant.strategy.search.engine import (
@@ -253,8 +254,16 @@ def test_gate_failed_outcome_counts_visits_but_never_enters_a_mean() -> None:
     assert root.visits == 1
 
 
-def test_best_node_ignores_gate_failed_and_undersized_configurations() -> None:
-    """Convergence ranks by Q, then the hard screen still applies."""
+def test_best_node_ignores_gate_failed_and_oversized_configurations() -> None:
+    """Convergence ranks by Q, then the hard screen still applies.
+
+    The screen is the ceiling only.  A gate failure is still disqualified --
+    the design's "the hard screen still applies" -- and so is a configuration
+    above ``MAX_FACTORS``, which the action space cannot produce and the worker
+    would reject.  A one-factor configuration is *not* screened: the worker
+    accepts 1-8, so withholding a one-factor winner would make Q a tiebreaker
+    among whatever happened to clear a floor rather than the thing that decides.
+    """
 
     engine = _engine(_ScriptedEvaluator({}))
     root = root_node()
@@ -265,10 +274,29 @@ def test_best_node_ignores_gate_failed_and_undersized_configurations() -> None:
     failing.q_sum, failing.q_sq_sum, failing.q_valid, failing.gate_passed = 0.9, 0.81, 1, False
     single = _leaf("single", factor_names=("a",), depth=1)
     single.q_sum, single.q_sq_sum, single.q_valid, single.gate_passed = 0.8, 0.64, 1, True
-    engine.nodes.update({node.node_id: node for node in (good, failing, single)})
+    oversized = _leaf("oversized", factor_names=tuple("abcdefg"), depth=1)
+    oversized.q_sum, oversized.q_sq_sum, oversized.q_valid, oversized.gate_passed = 0.95, 0.9025, 1, True
+    engine.nodes.update({node.node_id: node for node in (good, failing, single, oversized)})
 
     best = engine.best_node()
-    assert best is not None and best.node_id == "good"
+    # The one-factor node carries the highest eligible Q, so it wins.  The
+    # failing node and the oversized one both outrank it on raw Q and are
+    # screened out -- that is what makes this an assertion about the screen
+    # rather than about the ranking.
+    assert best is not None and best.node_id == "single"
+
+    # A zero-factor node is never the answer, however high its Q: there is no
+    # signal to compute from an empty set, so it cannot be registered at all.
+    empty = _leaf("empty", factor_names=(), depth=1)
+    empty.q_sum, empty.q_sq_sum, empty.q_valid, empty.gate_passed = 0.99, 0.9801, 1, True
+    engine.nodes[empty.node_id] = empty
+    best = engine.best_node()
+    assert best is not None and best.node_id == "single"
+
+    # And nothing is returned when the only valid-Q nodes are empty ones.
+    engine.nodes.pop("single")
+    engine.nodes.pop("good")
+    assert engine.best_node() is None
 
 
 # ---- the evaluation cache ----------------------------------------------------
@@ -304,8 +332,8 @@ def test_a_configuration_reached_twice_is_evaluated_once(cache) -> None:
     assert second.q_value == pytest.approx(0.3)
 
 
-def test_configuration_hash_ignores_name_and_is_stable_across_field_order() -> None:
-    """Identity is the configuration, so a rename must not fork the cache."""
+def test_configuration_hash_ignores_name_and_factor_order() -> None:
+    """Identity is the configuration: a rename and a permutation are the same node."""
 
     composition = CompositionSpec(top_n=8)
     signal = SignalSpec()
@@ -315,8 +343,96 @@ def test_configuration_hash_ignores_name_and_is_stable_across_field_order() -> N
     third = configuration_hash(("b", "a"), signal=signal, gating=gating, composition=composition)
 
     assert first == second
-    assert first != third
+    # The factor set is a set for identity purposes.  Object keys were already
+    # ordered by ``sort_keys`` while array elements were not, so a permutation
+    # used to hash differently and the tree paid for one configuration twice.
+    assert first == third
     assert len(first) == 64
+
+
+def test_canonical_payload_sorts_factors_without_reordering_the_candidate() -> None:
+    """The identity sorts a copy; the candidate the run executes keeps its order."""
+
+    composition = CompositionSpec(top_n=8)
+    forward = StrategyCandidate(
+        name="s",
+        universe="csi_all",
+        composition=composition,
+        factor_names=("a", "b"),
+        rule="cross-sectional rank blend",
+    )
+    reversed_order = StrategyCandidate(
+        name="s",
+        universe="csi_all",
+        composition=composition,
+        factor_names=("b", "a"),
+        rule="cross-sectional rank blend",
+    )
+
+    assert forward.canonical_payload() == reversed_order.canonical_payload()
+    assert forward.as_payload()["factor_names"] == ["a", "b"]
+    assert reversed_order.as_payload()["factor_names"] == ["b", "a"]
+
+
+def test_a_cache_hit_records_its_verdict_on_the_node(cache) -> None:
+    """A hit is a completed evaluation, so the node can be ranked on it.
+
+    ``select_child`` and ``best_node`` both read ``has_valid_q``, which needs
+    ``gate_passed``: a node that only ever saw its configuration through the
+    cache used to accumulate a mean no ranking step could read.
+    """
+
+    evaluator = _ScriptedEvaluator({("a", "b"): 0.3})
+    engine = _engine(evaluator, actions=_StubActions([]))
+    root = root_node()
+    engine.seed_root(root)
+    first = _leaf("first", factor_names=("a", "b"))
+    first.parent = root.node_id
+    second = _leaf("second", factor_names=("a", "b"))
+    second.parent = root.node_id
+    engine.nodes.update({first.node_id: first, second.node_id: second})
+
+    engine.backpropagate(first, engine.simulate(first))
+    hit = engine.simulate(second)
+    engine.backpropagate(second, hit)
+
+    assert hit.cached is True
+    assert second.evaluated is True
+    assert second.gate_passed is True
+    assert second.gate_failures == ()
+    # The mark is what makes the cached Q readable: ``has_valid_q`` gates both
+    # the selection ranking and ``best_node``.
+    assert second.has_valid_q
+    assert second.q_value == pytest.approx(0.3)
+
+    root.children = {"first": first.node_id, "second": second.node_id}
+    selected = engine.select_child(root)
+    assert selected is not None and selected[0].node_id in {first.node_id, second.node_id}
+
+
+def test_a_cache_hit_carries_a_failing_verdict_too(cache) -> None:
+    """The mark is the cached verdict, not an assumption that a hit passed."""
+
+    evaluator = _ScriptedEvaluator({("a", "b"): 0.0}, gate_ok=False)
+    engine = _engine(evaluator, actions=_StubActions([]))
+    root = root_node()
+    engine.seed_root(root)
+    first = _leaf("first", factor_names=("a", "b"))
+    first.parent = root.node_id
+    second = _leaf("second", factor_names=("a", "b"))
+    second.parent = root.node_id
+    engine.nodes.update({first.node_id: first, second.node_id: second})
+
+    engine.backpropagate(first, engine.simulate(first))
+    hit = engine.simulate(second)
+    engine.backpropagate(second, hit)
+
+    assert hit.cached is True
+    assert second.evaluated is True
+    assert second.gate_passed is False
+    assert second.gate_failures == ("strategy_holdings",)
+    assert not second.has_valid_q
+    assert engine.best_node() is None or engine.best_node().node_id != second.node_id
 
 
 def test_configuration_hash_changes_when_the_structure_changes() -> None:
@@ -514,3 +630,96 @@ def test_a_factor_bearing_node_is_charged_one_credit() -> None:
     assert engine.ledger.spent == BACKTEST_CREDIT
     assert engine.ledger.by_kind == {"backtest": BACKTEST_CREDIT}
     assert evaluator.calls == [("mom_20",)]
+
+
+# ---- breadth at shallow depth ----------------------------------------------
+
+
+class _AcceptedRegistry:
+    """The accepted side of a factor registry, without a database."""
+
+    class _Record:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    def __init__(self, names: tuple[str, ...]) -> None:
+        self._records = [self._Record(name) for name in names]
+
+    def list(self, status: str | None = None):
+        return list(self._records)
+
+
+class _ConstantPositive:
+    def __call__(self, _candidate) -> SearchEvaluation:
+        return SearchEvaluation(0.05, True, (), {"observations": 10})
+
+
+def test_a_zero_factor_node_offers_one_action_and_a_one_factor_node_the_ladder() -> None:
+    """A factorless node offers one move once; a one-factor node offers the ladder.
+
+    The factorless node has nothing for a structural edit to act on, so its whole
+    offer is "think of a factor and add it" -- and that offer is permanent in the
+    sense that matters: once the node holds a child, the walk descends through it
+    rather than drawing a second one.  Counting children alone would not express
+    this.  A factorless node with several proposed names kept its old ladder could
+    still reach several children through additions, so the assertion is on the
+    offer itself, both before and after the first child exists.
+
+    The one-factor half is the guard against the older floor, which withheld
+    every non-addition move from a node holding fewer than two factors.  A child
+    of a one-factor node reached by something other than ``add_factor`` is the
+    observable that rule forbade, which is why it is asserted on the edges the
+    run produced rather than only on the generator's list.
+    """
+
+    generator = ActionGenerator(factor_registry=_AcceptedRegistry(("a", "b", "c", "d", "e")))
+    engine = _engine(_ConstantPositive(), total=16, actions=generator)
+
+    # The root is seeded with its branch roots, which are factorless children.
+    root = root_node()
+    engine.seed_root(root)
+    assert generator.actions_for(root) == [], "a seeded factorless node has nothing left to offer"
+
+    branch = engine.nodes[root.children["branch:factor_first"]]
+    first = generator.actions_for(branch)
+    assert len(first) == 1, [action.label for action in first]
+    assert first[0].kind == "add_factor"
+    assert first[0].factor_names
+
+    engine.expand(branch, first)
+    assert generator.actions_for(branch) == [], "the one option is spent by its child"
+
+    # A one-factor node gets the whole offer, and at least one rung of it is not
+    # a factor addition.
+    single = _leaf("single", factor_names=("a",), depth=2)
+    single.parent = branch.node_id
+    engine.nodes[single.node_id] = single
+    ladder = generator.actions_for(single)
+    assert len(ladder) > 1, [action.label for action in ladder]
+    assert any(not action.label.startswith("add_factor:") for action in ladder)
+
+    result = engine.run(root_node(), max_nodes=200)
+
+    for node in result.nodes:
+        if node.factor_names:
+            continue
+        # Branch edges are seeded, not offered by the generator: they are the
+        # root's two branch roots and the only factorless edges that are not a
+        # factor addition.
+        offered = [edge for edge in node.children if not edge.startswith("branch:")]
+        assert len(offered) <= 1, (
+            f"factorless node {node.node_id} took {len(offered)} offered action(s): {sorted(offered)}"
+        )
+
+    one_factor = [node for node in result.nodes if len(node.factor_names) == 1]
+    assert one_factor, "the tree holds no one-factor node to inspect"
+    non_adding = [
+        edge
+        for node in one_factor
+        for edge in node.children
+        if not edge.startswith("add_factor:")
+    ]
+    assert non_adding, (
+        "every child of a one-factor node was reached by adding a factor: "
+        f"{sorted(edge for node in one_factor for edge in node.children)}"
+    )

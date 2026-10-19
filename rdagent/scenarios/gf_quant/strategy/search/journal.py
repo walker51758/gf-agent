@@ -1,0 +1,368 @@
+"""Append-only event journal for one search tree.
+
+The sidecar answers "what does the tree look like"; it cannot answer "how did the
+search get here".  It is written once, after the loop returns, and it carries no
+trace of the decisions that produced the tree: the candidate actions a node was
+offered and rejected, the score each sibling earned at selection time, the path
+the walk took down to a leaf.  Those numbers only exist inside the loop at the
+instant they are computed -- an offer list depends on the live factor registry,
+and a selection score depends on the budget-sufficiency signal φ as of that
+moment -- so nothing recomputes them afterwards.
+
+This module is where the loop's decisions are copied out, one JSON object per
+line, flushed as they happen.  Two properties are load-bearing.
+
+**It is append-only.**  A search that is killed mid-run leaves a complete prefix
+plus at most one torn line, which :func:`read_events` skips.  There is no window
+in which a reader can see a half-written *event*, only a half-written *file
+tail*.
+
+**It must not perturb the search.**  The engine's expansion draw is seeded per
+node, so a recorder that consumed randomness anywhere in the selection or
+expansion path would silently break the reproducibility a fixed seed is supposed
+to buy.  Recording therefore reads values that were already computed and copies
+them; it never draws, never mutates a node, and never calls anything with a side
+effect.  ``test_search_journal.py`` pins this down by running the same seed twice
+and comparing the sidecar byte for byte.
+
+Volume is bounded by the budget rather than by the action space: one ``expand``
+per new node and one ``evaluate`` per credit spent.  A full-size run emits a few
+hundred events.  The long lists inside an event -- the offered actions, the
+scored candidates -- are capped, and a cap that bites is marked rather than
+silently applied.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+JOURNAL_FILENAME = "mcts_events.jsonl"
+
+# Event names.  They are constants rather than bare strings because the front end
+# switches on them and because a typo in an emit call would otherwise produce a
+# line the viewer silently ignores.
+EVENT_RUN_START = "run_start"
+EVENT_SELECT = "select"
+EVENT_EXPAND = "expand"
+EVENT_EVALUATE = "evaluate"
+EVENT_BACKPROP = "backprop"
+EVENT_SKIP = "skip"
+EVENT_STATE = "state"
+EVENT_RUN_END = "run_end"
+
+EVENT_NAMES = (
+    EVENT_RUN_START,
+    EVENT_SELECT,
+    EVENT_EXPAND,
+    EVENT_EVALUATE,
+    EVENT_BACKPROP,
+    EVENT_SKIP,
+    EVENT_STATE,
+    EVENT_RUN_END,
+)
+
+# How many offered actions / scored candidates one event may carry.  A node
+# offering a hundred actions is not a shape this search produces today (the
+# ladder plus the factor moves runs to the low tens), but the cap keeps a future
+# wider action space from turning one line into a megabyte.
+MAX_OFFERED = 64
+MAX_CANDIDATES = 64
+
+# Why an iteration produced no new node and spent no credit.
+SKIP_NO_FACTORS = "no_factors"
+SKIP_NO_EXPANSION = "no_expansion"
+SKIP_STALLED = "stalled"
+
+
+def journal_path(directory: str | Path) -> Path:
+    """Where the journal for a run directory lives."""
+
+    return Path(directory) / JOURNAL_FILENAME
+
+
+class EventJournal:
+    """One run's append-only event stream.
+
+    The file handle is opened once and flushed after every event, so a reader in
+    another process sees an event as soon as the loop has computed it.  ``seq``
+    continues from whatever the file already held, which keeps it monotonic
+    across a continuation run appending to the same directory.
+    """
+
+    def __init__(self, path: str | Path, *, run_id: str) -> None:
+        self.path = Path(path)
+        self.run_id = str(run_id)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Opening in append mode means a second search writing to the same
+        # directory would interleave rather than truncate.  That is a mistake the
+        # isolation rules are meant to prevent, not something to defend against
+        # here -- but truncating the previous run's history would be the worse
+        # failure, so append is the deliberate choice.
+        self._handle = self.path.open("a", encoding="utf-8", newline="\n")
+        self._seq = _count_lines(self.path)
+        self.closed = False
+
+    def emit(self, event: str, **payload: Any) -> int:
+        """Append one event and return its sequence number."""
+
+        if self.closed:
+            raise RuntimeError("event journal is closed")
+        if event not in EVENT_NAMES:
+            raise ValueError(f"unknown search event: {event!r}")
+        self._seq += 1
+        record: dict[str, Any] = {
+            "seq": self._seq,
+            "t": time.time(),
+            "run_id": self.run_id,
+            "event": event,
+        }
+        record.update(payload)
+        self._handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str) + "\n")
+        self._handle.flush()
+        return self._seq
+
+    def emit_select(
+        self,
+        *,
+        parent_id: str,
+        chosen_label: str,
+        candidates: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """One descent hop, with every sibling's score broken out.
+
+        ``candidates`` is what the engine scored, in the order it scored them.
+        Keeping the components rather than only the total is what lets a reader
+        see which term made one branch win -- an exploration bonus carrying an
+        otherwise mediocre branch is a different finding from a Q value doing it.
+        """
+
+        clipped = list(candidates)[:MAX_CANDIDATES]
+        return self.emit(
+            EVENT_SELECT,
+            parent_id=parent_id,
+            chosen_label=chosen_label,
+            candidates=clipped,
+            candidates_truncated=len(candidates) > len(clipped),
+        )
+
+    def emit_expand(
+        self,
+        *,
+        parent_id: str,
+        node_id: str,
+        depth: int,
+        taken: Mapping[str, Any],
+        offered: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """One materialised child, with the actions it was chosen over.
+
+        ``offered`` is the untaken set, and it is the reason this event exists:
+        an action offered repeatedly and never taken is invisible in the tree and
+        obvious here.
+        """
+
+        clipped = list(offered)[:MAX_OFFERED]
+        return self.emit(
+            EVENT_EXPAND,
+            parent_id=parent_id,
+            node_id=node_id,
+            depth=depth,
+            taken=dict(taken),
+            offered=clipped,
+            offered_truncated=len(offered) > len(clipped),
+        )
+
+    def close(self) -> None:
+        if not self.closed:
+            self._handle.close()
+            self.closed = True
+
+    def __enter__(self) -> "EventJournal":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+class NullJournal:
+    """The no-op sink the engine uses when a run is not journalled.
+
+    It is an object rather than ``None`` checks at every call site so the engine
+    has exactly one code path: the recorder code that runs during a normal search
+    is the same code that runs in a test with journalling switched off, which is
+    what makes "journalling does not change the search" a testable claim rather
+    than an assumption.
+    """
+
+    def emit(self, event: str, **payload: Any) -> int:
+        return -1
+
+    def emit_select(self, **_kwargs: Any) -> int:
+        return -1
+
+    def emit_expand(self, **_kwargs: Any) -> int:
+        return -1
+
+    def close(self) -> None:
+        return None
+
+
+def _count_lines(path: Path) -> int:
+    """How many events the file already holds, so ``seq`` keeps climbing."""
+
+    if not path.exists():
+        return 0
+    count = 0
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                count += 1
+    return count
+
+
+def read_events(path: str | Path, since: int = -1) -> list[dict[str, Any]]:
+    """Every well-formed event with ``seq > since``, in file order.
+
+    A line that does not parse is skipped rather than raised on.  The only way to
+    produce one is a process killed between the write and the flush of its last
+    line, and a viewer that dies because a search was interrupted has swapped a
+    cosmetic problem for a real one.
+    """
+
+    target = Path(path)
+    if not target.exists():
+        return []
+    events: list[dict[str, Any]] = []
+    with target.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(record, Mapping):
+                continue
+            try:
+                seq = int(record["seq"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if seq <= since:
+                continue
+            events.append(dict(record))
+    return events
+
+
+def latest_seq(path: str | Path) -> int:
+    """The highest sequence number in the file, or -1 when it is empty."""
+
+    events = read_events(path)
+    return max((int(event["seq"]) for event in events), default=-1)
+
+
+def synthesize_from_sidecar(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """A coarse chronology for a run that predates the journal.
+
+    Node ids are assigned in creation order, so sorting on the numeric suffix
+    recovers when each node appeared; the parent link and the ``children`` map
+    recover the edge it appeared on.  What is *not* recoverable is any of it that
+    the journal was invented to capture -- which actions were offered and
+    rejected, what the siblings scored -- so this produces expansion and
+    evaluation events only, every one marked ``reconstructed``.
+
+    The marker is not decoration.  A reader that cannot tell a reconstructed
+    chronology from a recorded one would read a guess as a fact, which is the
+    specific failure the journal exists to prevent.
+    """
+
+    nodes = list(payload.get("nodes", ()))
+    if not nodes:
+        return []
+    by_id = {str(node["node_id"]): node for node in nodes}
+    run_id = str(payload.get("run_id", ""))
+
+    def _order(node_id: str) -> tuple[int, str]:
+        digits = "".join(character for character in node_id if character.isdigit())
+        return (int(digits) if digits else 0, node_id)
+
+    events: list[dict[str, Any]] = []
+    now = time.time()
+    for index, node_id in enumerate(sorted(by_id, key=_order)):
+        node = by_id[node_id]
+        parent_id = node.get("parent")
+        label = ""
+        if parent_id is not None and str(parent_id) in by_id:
+            children = by_id[str(parent_id)].get("children") or {}
+            label = next((key for key, value in children.items() if str(value) == node_id), "")
+        if parent_id is None:
+            continue
+        base = {
+            "seq": index,
+            "t": now,
+            "run_id": run_id,
+            "reconstructed": True,
+        }
+        events.append(
+            {
+                **base,
+                "event": EVENT_EXPAND,
+                "parent_id": str(parent_id),
+                "node_id": node_id,
+                "depth": int(node.get("depth", 0)),
+                "taken": {"label": label, "kind": "", "detail": "", "prior": 0.0},
+                "offered": [],
+                "offered_truncated": False,
+            }
+        )
+        if not node.get("evaluated"):
+            continue
+        q_valid = int(node.get("q_valid", 0))
+        events.append(
+            {
+                **base,
+                "event": EVENT_EVALUATE,
+                "node_id": node_id,
+                "q": (float(node.get("q_sum", 0.0)) / q_valid) if q_valid else 0.0,
+                "valid_q": bool(node.get("gate_passed", False)) and q_valid > 0,
+                "gate_failures": list(node.get("gate_failures", ())),
+                "cached": False,
+                "credits_spent": -1,
+                "phi": -1.0,
+                "metrics": {},
+            }
+        )
+    return events
+
+
+def run_ids_in(events: Iterable[Mapping[str, Any]]) -> list[str]:
+    """Distinct run ids in the order the events first mention them."""
+
+    seen: list[str] = []
+    for event in events:
+        run_id = str(event.get("run_id", ""))
+        if run_id and run_id not in seen:
+            seen.append(run_id)
+    return seen
+
+
+def fsync_dir(path: str | Path) -> None:
+    """Flush a directory entry, where the platform supports it.
+
+    Used by the control writer rather than the journal: the journal is
+    append-only, so a lost tail only costs the last event, while a control write
+    that never reached the disk would leave a search paused with nothing on disk
+    to explain why.
+    """
+
+    if not hasattr(os, "O_DIRECTORY"):  # pragma: no cover - Windows
+        return
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)

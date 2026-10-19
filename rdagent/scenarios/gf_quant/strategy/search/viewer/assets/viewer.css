@@ -1,0 +1,907 @@
+/*
+MCTS search viewer styling.
+
+The three verdicts have to survive a projector and a colour-blind reader, so none
+of them is carried by hue alone: gate passed is a solid ring, gate failed a
+dashed one, not-evaluated a dotted one, and each carries its own glyph inside the
+circle.  Hue and lightness only reinforce a difference the glyph already makes.
+
+Nothing here reaches for the network -- no web fonts, no icon set, no imported
+stylesheet.  The font stack is the machine's own; the offline constraint is a hard
+one, and a viewer that silently loses its icons on a disconnected laptop is a
+worse tool than one with no icons.
+*/
+
+:root {
+  --bg: #0d1117;
+  --panel: #151b23;
+  --panel-2: #1b222c;
+  --border: #263140;
+  --text: #dde5ef;
+  --muted: #8c99ab;
+  --accent: #6ea8fe;
+  --pass-fill: #14532d;
+  --pass-ring: #47d18b;
+  --fail-fill: #5b1c1c;
+  --fail-ring: #ff7b72;
+  --pend-fill: #262c36;
+  --pend-ring: #7d8798;
+  --mono: ui-monospace, "Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace;
+  --sans: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+/* The page scrolls.  It used to be pinned to one screen with `overflow: hidden`
+   and a `100vh` grid, which is the right instinct on a projector and the wrong
+   one on a 13-inch laptop: everything shared the leftover height, and on a long
+   run the tree fit bottomed out against its clamp and arrived as a strip of
+   pixels nobody could read or click.  A tree the operator has to squint at is
+   worse than a page that needs a scroll wheel, so the document grows instead. */
+html, body {
+  min-height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Every row is content-sized now.  The stage carries its own height rather than
+   taking a share of the viewport, so what the tree gets does not depend on how
+   many header lines wrapped this time. */
+.app {
+  display: grid;
+  grid-template-rows: auto auto auto auto auto;
+  min-height: 100vh;
+  gap: 8px;
+  padding: 10px;
+}
+
+/* ---- run header -------------------------------------------------------- */
+
+.runbar {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+
+.runbar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.brand-title {
+  font-weight: 600;
+  letter-spacing: 0.2px;
+}
+
+.picker-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.picker-label,
+.hint,
+.k {
+  color: var(--muted);
+}
+
+.picker {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-family: var(--sans);
+  font-size: 12px;
+  max-width: 420px;
+}
+
+.picker-small {
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.badge {
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.8px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.badge[data-state="running"] { color: #7ee2b8; border-color: #1f6f4a; background: #10281e; }
+.badge[data-state="paused"]  { color: #f2cc60; border-color: #6b5620; background: #2b2411; }
+.badge[data-state="stopped"] { color: #ff9a92; border-color: #6b2b26; background: #2b1512; }
+.badge[data-state="finished"] { color: #9fb4cc; border-color: #33415a; background: #182030; }
+.badge[data-state="idle"]    { color: var(--muted); }
+.badge[data-state="offline"] { color: #ff9a92; border-color: #6b2b26; background: #2b1512; }
+
+.runid {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+  margin-top: 8px;
+}
+
+.stat {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.stat .k {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+}
+
+.stat .v {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.gauge {
+  display: inline-block;
+  width: 66px;
+  height: 6px;
+  border-radius: 3px;
+  background: #232b36;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.gauge-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #c96a4f, #e0b25a, #47d18b);
+}
+
+/* ---- error strip ------------------------------------------------------- */
+
+.errstrip {
+  background: #2b1512;
+  border: 1px solid #6b2b26;
+  color: #ffb4ad;
+  border-radius: 4px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+/* ---- replay bar -------------------------------------------------------- */
+
+.replaybar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 12px;
+}
+
+.seg-group {
+  display: flex;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.seg {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  padding: 4px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.seg.is-active {
+  background: #1d3a5c;
+  color: #cfe3ff;
+}
+
+.seg:disabled,
+.btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.btn {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.btn:hover:not(:disabled) { border-color: #3a4a60; }
+
+/* Run control sits next to the status badge rather than in the replay bar: it
+   acts on the search, while everything to its right acts on this page's view of
+   the record.  Keeping the two apart means a half-finished replay never looks
+   like a half-finished search. */
+.runctl {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+
+.btn-small {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.btn-danger {
+  color: #ffc9c9;
+  border-color: #5a2a2a;
+}
+
+.btn-danger:hover:not(:disabled) {
+  border-color: #a03c3c;
+  background: #2a1616;
+}
+
+.replay-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 420px;
+  min-width: 320px;
+}
+
+.scrubber {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.scrub-readout {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.replay-reason {
+  flex: 1 1 100%;
+  margin: 0;
+  color: #f2cc60;
+  font-size: 11.5px;
+}
+
+/* ---- stage ------------------------------------------------------------- */
+
+/* The stage is the page now, so it is given a height rather than a share of one.
+   A view height keeps the tree dominant on a small laptop -- roughly 850px at a
+   720px viewport, where the old one-screen layout left the canvas about 150px and
+   the fit hit its floor -- and the px cap stops a large display from inflating the
+   canvas past the point where the tree's own column spacing starts to waste it.
+   The detail column narrows to 300px for the same reason: on a run of any length
+   it is a reading panel for one node, not the second half of the screen, and the
+   100px comes off it goes to the tree. */
+.stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 8px;
+  height: min(860px, 118vh);
+  min-height: 0;
+}
+
+.canvas-panel,
+.detail,
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  min-height: 0;
+}
+
+.canvas-panel {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 7px 12px 4px;
+  flex-wrap: wrap;
+}
+
+.panel-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.9px;
+  color: var(--muted);
+  margin: 0;
+  font-weight: 600;
+}
+
+.legend {
+  display: flex;
+  gap: 14px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.hint {
+  margin: 0;
+  padding: 0 12px 6px;
+  font-size: 11px;
+}
+
+.canvas-wrap {
+  position: relative;
+  min-height: 0;
+  border-top: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.tree-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+  touch-action: none;
+}
+
+.tree-svg.is-panning { cursor: grabbing; }
+
+/* ---- tree marks -------------------------------------------------------- */
+
+.edge {
+  fill: none;
+  stroke: #37445a;
+  stroke-width: 1.4;
+}
+
+.edge.is-descent {
+  stroke: var(--accent);
+  stroke-width: 2.4;
+}
+
+.edge.is-selected {
+  stroke: #ffd479;
+  stroke-width: 2.4;
+}
+
+.edge-label {
+  font-family: var(--mono);
+  font-size: 9px;
+  fill: #6f7d90;
+  paint-order: stroke;
+  stroke: var(--panel);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+.edge-label.is-descent { fill: var(--accent); }
+
+/* The tree is made of nodes and the edges are scenery.  Left hit-testable, each
+   edge lays a dead band across the cell of the node it leaves -- it starts
+   inside that cell on its way to the child -- and each edge label lays another
+   across the cell behind it, so both have to step out of the way for the nodes
+   to be clickable at all. */
+.edge,
+.edge-label {
+  pointer-events: none;
+}
+
+.node { cursor: pointer; }
+
+/* Transparent, and painted rather than `fill: none`, which is what keeps the
+   element in the hit test: it covers the cell and draws nothing. */
+.node .node-hit {
+  fill: transparent;
+  stroke: none;
+}
+
+.node circle {
+  stroke-width: 2;
+}
+
+.node text {
+  font-family: var(--mono);
+  pointer-events: none;
+  user-select: none;
+}
+
+.node .glyph {
+  font-size: 11px;
+  font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+.node .node-id {
+  font-size: 9.5px;
+  fill: #b9c5d4;
+  text-anchor: middle;
+}
+
+.node .node-q {
+  font-size: 9px;
+  fill: #7f8ea3;
+  text-anchor: middle;
+}
+
+.node.is-root circle { stroke-dasharray: none; }
+
+/* Verdict = hue + lightness + glyph + dash pattern, so the three read apart
+   without colour. */
+.node.verdict-passed circle {
+  fill: var(--pass-fill);
+  stroke: var(--pass-ring);
+  stroke-dasharray: none;
+}
+.node.verdict-passed .glyph { fill: #c6f6dd; }
+
+.node.verdict-failed circle {
+  fill: var(--fail-fill);
+  stroke: var(--fail-ring);
+  stroke-dasharray: 5 3;
+}
+.node.verdict-failed .glyph { fill: #ffd0cb; }
+
+.node.verdict-pending circle {
+  fill: var(--pend-fill);
+  stroke: var(--pend-ring);
+  stroke-dasharray: 1.5 2.5;
+}
+.node.verdict-pending .glyph { fill: #b6c1d1; }
+
+.node.is-selected circle {
+  stroke: #ffd479;
+  stroke-width: 2.6;
+}
+
+.node.is-descent circle { stroke: var(--accent); stroke-width: 2.6; }
+
+.node.is-new circle { animation: node-pulse 1.1s ease-out 1; }
+
+@keyframes node-pulse {
+  0%   { stroke-width: 6; filter: brightness(2.1); }
+  100% { stroke-width: 2; filter: brightness(1); }
+}
+
+.tooltip {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  background: #0a0e14;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  max-width: 380px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* ---- detail panel ------------------------------------------------------ */
+
+/* The panel is a nested scroller, and the document is taller than the viewport, so
+   a wheel that reached past the panel's end would keep scrolling the page.  The
+   containment itself is in JS, which can see whether there is anywhere left to go;
+   this is the second half, so the chain is broken even for a browser or a gesture
+   path the listener misses.
+
+   `overflow-anchor: none` turns off the browser's scroll anchoring for this box.
+   Anchoring exists to hold a position while content above it changes size, and it
+   picks the node it is holding by itself.  The panel's contents are rebuilt on
+   every poll, so the node it picked last time is gone by the time the next
+   adjustment is due, and the correction it then applies is measured against
+   whatever it happens to select instead.  The position the reader is at is
+   maintained deliberately around each rebuild, which is a job that can be done
+   exactly; leaving the compositor to guess at it as well gives two mechanisms
+   writing the same offset. */
+.detail {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  padding: 10px 12px 24px;
+}
+
+.empty {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.detail-id {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+/* The five numbers a reader opens the panel for.  They are set larger than
+   anything below them because below them is a payload: a Sharpe at the same weight
+   as `annual_buy_turnover` is a Sharpe nobody scans for. */
+/* Two rows on the second line at this width, so a five-character label like
+   `drawdown` has room to sit under a full one like `max drawdown`. */
+.headline {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.headline-tile {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 7px;
+  min-width: 0;
+}
+
+.headline-k {
+  display: block;
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.headline-v {
+  display: block;
+  font-family: var(--mono);
+  font-size: 14px;
+  margin-top: 1px;
+  overflow-wrap: anywhere;
+}
+
+/* Q carries the node's value, so it is the one tile allowed to read as the
+   answer; the verdict tiles borrow the ring colours the tree already uses. */
+.headline-tile.is-primary {
+  background: #1d2637;
+  border-color: #35455e;
+}
+
+.headline-tile.is-primary .headline-v {
+  color: #ffe6a8;
+  font-weight: 600;
+}
+
+.headline-tile.is-passed .headline-v { color: #7ee2b8; }
+.headline-tile.is-failed .headline-v { color: #ff9a92; }
+.headline-tile.is-pending .headline-v { color: var(--muted); }
+
+.chip {
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.chip.verdict-passed { color: #7ee2b8; border-color: #1f6f4a; background: #10281e; }
+.chip.verdict-failed { color: #ff9a92; border-color: #6b2b26; background: #2b1512; }
+.chip.verdict-pending { color: #b6c1d1; border-color: #3b445a; }
+
+.section {
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+/* A payload section.  It keeps the same type and the same rules as the identity
+   block above it, held back only by a quieter heading, so the reader's eye finishes
+   the numbers first and treats `metrics_by_year` as what it is: the long tail. */
+.section.is-secondary > h3 {
+  color: #6c788a;
+  font-weight: 500;
+}
+
+.section > h3 {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.9px;
+  color: var(--muted);
+  margin: 0 0 6px;
+  font-weight: 600;
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: minmax(120px, 38%) 1fr;
+  gap: 1px 10px;
+}
+
+.kv-row {
+  display: contents;
+}
+
+.kv-k {
+  color: var(--muted);
+  font-size: 11.5px;
+  padding: 1px 0;
+}
+
+/* `break-word` alone breaks inside a number only as a last resort, but a long
+   unbroken run -- a config hash, a float at full precision -- still has to be
+   allowed to break somewhere.  `anywhere` gives it a break opportunity without
+   making the browser shrink the column to fit. */
+.kv-v {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  padding: 1px 0;
+}
+
+/* A key whose value is expanded underneath.  It is a signpost, so it is drawn as
+   one: dim, small, and never long enough to wrap into the next row. */
+.kv-v.is-summary {
+  color: #66748a;
+  font-style: italic;
+}
+
+/* The depth limit's fallback.  Indented and pre-wrapped so a payload breaks at a
+   brace or a comma, and `overflow-wrap` so even a single unbroken token stops at
+   the column edge instead of running off it. */
+.kv-json {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #9aa8bd;
+  margin: 2px 0 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.kv-sub {
+  grid-column: 1 / -1;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  margin-left: 2px;
+}
+
+.path {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #c6d3e2;
+  word-break: break-all;
+}
+
+.path-sep {
+  color: #5f6d80;
+  padding: 0 4px;
+}
+
+.factor-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.factor-chip {
+  font-family: var(--mono);
+  font-size: 11px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  border-radius: 3px;
+  padding: 1px 6px;
+}
+
+table.grid {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+table.grid th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 500;
+  border-bottom: 1px solid var(--border);
+  padding: 2px 6px 3px 0;
+  white-space: nowrap;
+}
+
+table.grid td {
+  padding: 2px 6px 2px 0;
+  border-bottom: 1px solid #1c2430;
+  vertical-align: top;
+}
+
+table.grid td.num { text-align: right; padding-right: 10px; }
+
+tr.is-winner td { color: #ffe6a8; background: #241f10; }
+
+tr.is-not-taken td:first-child { color: #9aa7b8; }
+
+.winner-mark {
+  color: #ffd479;
+  padding-left: 4px;
+}
+
+.note {
+  color: var(--muted);
+  font-size: 11.5px;
+  margin: 4px 0 0;
+}
+
+/* ---- coverage / credit flow ------------------------------------------- */
+
+/* The cards already sat after the stage, so with the page scrolling they land
+   below the fold at the full width of the window and get roughly a third more
+   room each than they had when they shared the viewport with the tree.  A card
+   scrolls inside itself rather than stretching, so the row keeps its height no
+   matter how many bars the run put in it. */
+.lower {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  height: 218px;
+}
+
+.card {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  padding: 8px 10px 10px;
+}
+
+.card .panel-title {
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* A card body is the same kind of nested scroller as the detail panel, and the
+   page below it scrolls too, so it takes the same treatment -- including the
+   anchoring opt-out, because its contents are rebuilt on the same poll. */
+.card-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  padding-top: 6px;
+}
+
+.bar-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 44%) 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 1.5px 0;
+}
+
+.bar-name {
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bar-track {
+  background: #1e2632;
+  border-radius: 2px;
+  height: 8px;
+  overflow: hidden;
+}
+
+.bar-fill {
+  display: block;
+  height: 100%;
+  background: #3f6ea8;
+}
+
+.bar-fill.factor { background: #3f6ea8; }
+.bar-fill.offered { background: #3f6ea8; }
+.bar-fill.taken { background: #2f8f63; }
+
+.bar-value {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.bar-row.is-defect .bar-name { color: #ffb4ad; }
+.bar-row.is-defect .bar-fill.offered { background: #8a3530; }
+
+.flag {
+  font-size: 10px;
+  border-radius: 3px;
+  border: 1px solid #6b2b26;
+  background: #2b1512;
+  color: #ffb4ad;
+  padding: 0 5px;
+  margin-left: 6px;
+}
+
+.sparkline {
+  width: 100%;
+  height: 118px;
+  display: block;
+}
+
+.spark-credits { fill: none; stroke: #6ea8fe; stroke-width: 1.6; }
+.spark-phi { fill: none; stroke: #e0b25a; stroke-width: 1.6; stroke-dasharray: 4 3; }
+.spark-axis { stroke: #2a3546; stroke-width: 1; }
+.spark-playhead { stroke: #ff9a92; stroke-width: 1.4; }
+
+.spark-legend {
+  display: flex;
+  gap: 14px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.swatch-line {
+  display: inline-block;
+  width: 15px;
+  height: 2px;
+  vertical-align: middle;
+  margin-right: 5px;
+}

@@ -31,9 +31,11 @@ from rdagent.scenarios.gf_quant.strategy.candidate import (
 )
 
 # Actions that add a factor are bounded so a search cannot walk past the
-# worker's own 2-8 factor whitelist; the bound is a property of the action
-# space, not of any one candidate.
-MIN_FACTORS = 2
+# worker's own 8-factor ceiling; the bound is a property of the action space,
+# not of any one candidate.  There is deliberately no floor: a node holding one
+# factor, or none at all, is still offered the whole ladder, because a tree that
+# can only fan out once it has grown past a floor is one straight line until it
+# gets there.
 MAX_FACTORS = 6
 
 # Strategy actions carried in the root configuration's summary so the demo can

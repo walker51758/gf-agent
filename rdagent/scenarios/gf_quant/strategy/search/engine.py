@@ -24,6 +24,7 @@ such nodes alive.
 from __future__ import annotations
 
 import math
+import random
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
@@ -34,16 +35,34 @@ from rdagent.scenarios.gf_quant.strategy.candidate import (
     SignalSpec,
     StrategyCandidate,
 )
-from rdagent.scenarios.gf_quant.strategy.search.actions import ActionGenerator
+from rdagent.scenarios.gf_quant.strategy.operator_usage import (
+    active_operators,
+    summarise_strategy_operator_usage,
+)
+from rdagent.scenarios.gf_quant.strategy.search.actions import (
+    DEFAULT_RUN_SEED,
+    STRATEGY_PROPOSAL_LABEL,
+    ActionGenerator,
+)
 from rdagent.scenarios.gf_quant.strategy.search.budget import (
     BACKTEST_CREDIT,
     DEFAULT_TOTAL_CREDITS,
     CreditLedger,
 )
+from rdagent.scenarios.gf_quant.strategy.search.control import NullControl
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import SearchEvaluation
+from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    EVENT_BACKPROP,
+    EVENT_EVALUATE,
+    EVENT_SKIP,
+    EVENT_STATE,
+    NullJournal,
+    SKIP_NO_EXPANSION,
+    SKIP_NO_FACTORS,
+    SKIP_STALLED,
+)
 from rdagent.scenarios.gf_quant.strategy.search.tree import (
     MAX_FACTORS,
-    MIN_FACTORS,
     Action,
     TreeNode,
     configuration_hash,
@@ -82,19 +101,34 @@ class SearchRunResult:
     # a metric set is a measurement of it; a caller that wants to re-run the hard
     # screen on the winning node needs the numbers, not a stored verdict.
     metrics_by_node: dict[str, Mapping[str, Any]] = field(default_factory=dict)
+    # Which strategy operators this run actually exercised, counted over the
+    # evaluated nodes.  One entry per node's enabled and pipeline operators, so
+    # an operator that every node carries is distinguishable from one a single
+    # branch switched on.
+    operator_usage: Mapping[str, Any] = field(default_factory=dict)
+    # True when the loop left through the control gate rather than through the
+    # budget or the node rail.  A stopped run's tree is complete and continuable;
+    # this only records which of the three exits produced it, so a report never
+    # implies a run went to budget when it did not.
+    stopped: bool = False
 
 
 def _eligible_score(node: TreeNode) -> bool:
     """Does this node carry a factor set the strategy gate could accept?
 
-    The floor is the same one the strategy worker enforces (2-8 factors,
-    ``_validate_request``): a one-factor configuration is not a strategy the
-    acceptance chain would ever register, so it must not be reported as the
-    search's best output even if its Q happens to be the highest.  The ceiling is
-    the action space's own bound.
+    The screen is the worker's own whitelist: at least one factor, at most
+    ``MAX_FACTORS``.  One factor is enough -- the worker registers 1-8, so a
+    one-factor configuration with the highest Q is the right answer and
+    withholding it would turn Q into a tiebreaker among whatever cleared a
+    higher floor.
+
+    Zero factors is not: there is no signal to compute from an empty set, so
+    such a configuration cannot be registered by anything downstream.  That
+    floor of one is not a rule about when the search may branch -- an empty
+    node branches freely -- it is a rule about what may be *returned*.
     """
 
-    return MIN_FACTORS <= len(node.factor_names) <= MAX_FACTORS
+    return 1 <= len(node.factor_names) <= MAX_FACTORS
 
 
 class SearchEngine:
@@ -115,6 +149,9 @@ class SearchEngine:
         universe: str = "csi_all",
         policy: Any | None = None,
         branch_labels: Sequence[str] = (BRANCH_FACTOR, BRANCH_STRATEGY),
+        seed: int = DEFAULT_RUN_SEED,
+        journal: Any | None = None,
+        control: Any | None = None,
     ) -> None:
         self.evaluate = evaluate
         self.actions = actions
@@ -122,6 +159,10 @@ class SearchEngine:
         self.universe = universe
         self.policy = policy
         self.branch_labels = tuple(branch_labels)
+        # One seed for the whole run, read by the expansion draw keyed by node id.
+        # The action generator carries the same seed for its factor pool, so two
+        # runs of one sidecar take the same route and a defect stays reproducible.
+        self.seed = int(seed)
         # Evaluation cache keyed by the *configuration* hash: the design keeps
         # node statistics per path while an evaluation result is a property of
         # the configuration alone, so two paths reaching one configuration share
@@ -134,6 +175,13 @@ class SearchEngine:
         # without touching the selection formula.
         self._priors: dict[tuple[str, str], float] = {}
         self.nodes: dict[str, TreeNode] = {}
+        # Two sinks that record rather than decide.  Both default to the null
+        # implementation rather than to ``None`` checks at every call site, so a
+        # run without a journal and a run with one execute the same statements --
+        # which is what lets "journalling does not change the search" be tested
+        # by comparing two runs instead of argued.
+        self.journal = journal if journal is not None else NullJournal()
+        self.control = control if control is not None else NullControl()
 
     # ---- tree plumbing -----------------------------------------------------
 
@@ -149,6 +197,11 @@ class SearchEngine:
             signal=node.signal,
             gating=node.gating,
         )
+
+    def _node_operators(self, node: TreeNode) -> tuple[str, ...]:
+        """The strategy operators this node's configuration enables."""
+
+        return active_operators(self._candidate(node, name=f"mcts_{node.node_id}"))
 
     def _child(self, parent: TreeNode, action: Action) -> TreeNode:
         path = tuple([*parent.path, action.label])
@@ -187,6 +240,19 @@ class SearchEngine:
         self.nodes[root.node_id] = root
         if not seed_branches:
             return
+        # The root's entire offer at seed time is the branch set, and every one of
+        # them is opened -- there is no move here that was weighed and declined.
+        # Recording it as such keeps the event shape identical to a loop expansion,
+        # so a reader replaying the journal does not have to special-case the seed.
+        offered = [
+            {
+                "label": label,
+                "kind": "branch",
+                "detail": "branch root, opened at run start",
+                "prior": 1.0,
+            }
+            for label in self.branch_labels
+        ]
         for label in self.branch_labels:
             branch = TreeNode(
                 node_id=f"n{len(self.nodes):04d}",
@@ -206,6 +272,23 @@ class SearchEngine:
             self.nodes[branch.node_id] = branch
             root.children[label] = branch.node_id
             root.child_labels[label] = label
+            # Recorded even though no iteration produced it.  These two edges
+            # exist before the loop starts, and a journal that began at the
+            # first expansion would describe a tree whose root had no children
+            # at all -- so a reader rebuilding the tree from events alone would
+            # draw an isolated root and wonder why the search did nothing.
+            self.journal.emit_expand(
+                parent_id=root.node_id,
+                node_id=branch.node_id,
+                depth=branch.depth,
+                taken={
+                    "label": label,
+                    "kind": "branch",
+                    "detail": "branch root, opened at run start",
+                    "prior": 1.0,
+                },
+                offered=offered,
+            )
 
     # ---- the budget-aware quantities --------------------------------------
 
@@ -250,6 +333,79 @@ class SearchEngine:
 
     # ---- selection ---------------------------------------------------------
 
+    def _score_children(self, parent: TreeNode) -> list[dict[str, Any]]:
+        """Every child of ``parent`` with the terms of its score spelled out.
+
+        Split out of :meth:`select_child` so the recorder can read the same
+        numbers the choice was made from.  The components are returned and not
+        only the total because "an exploration bonus carried an otherwise
+        unremarkable branch" and "its Q did" are different findings, and a single
+        score cannot tell them apart.
+
+        Strictly read-only: it mutates no node and draws no randomness, so
+        calling it to record a decision cannot change the decision.
+        """
+
+        scored: list[dict[str, Any]] = []
+        for label, child_id in parent.children.items():
+            child = self.nodes[child_id]
+            q = child.q_value if child.has_valid_q else 0.0
+            bonus = self.exploration_bonus(parent, child, self._prior_for(parent, label))
+            depth_term = self.depth_correction(child)
+            scored.append(
+                {
+                    "child_id": child_id,
+                    "label": label,
+                    "q": q,
+                    "bonus": bonus,
+                    "depth_correction": depth_term,
+                    # Kept in the record at 0.0 rather than dropped: the journal
+                    # schema and the viewer's column read this key, and a reader
+                    # comparing an old run with a new one needs to see that the
+                    # term that used to move the ranking is now inert.
+                    "floor_discount": 0.0,
+                    "score": q + depth_term + bonus,
+                }
+            )
+        return scored
+
+    @staticmethod
+    def _pick(scored: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+        """The highest-scoring entry, the earliest one winning a tie.
+
+        Strict ``>`` over the list in order, which is what the inline comparison
+        this replaced did.  Tie-breaking on insertion order is not an
+        implementation detail: it is what keeps a fixed seed walking a fixed
+        route, so the rule is preserved rather than tidied.
+        """
+
+        best: Mapping[str, Any] | None = None
+        best_score = -math.inf
+        for entry in scored:
+            if float(entry["score"]) > best_score:
+                best_score = float(entry["score"])
+                best = entry
+        return best
+
+    def _select(
+        self, parent: TreeNode, hops: list[Mapping[str, Any]] | None
+    ) -> tuple[TreeNode, str] | None:
+        """Select a child, optionally recording the hop that got there."""
+
+        scored = self._score_children(parent)
+        if not scored:
+            return None
+        best = self._pick(scored)
+        assert best is not None
+        if hops is not None:
+            self.journal.emit_select(
+                parent_id=parent.node_id,
+                chosen_label=str(best["label"]),
+                candidates=scored,
+            )
+            hops.append({"parent_id": parent.node_id, "chosen_label": str(best["label"])})
+        return self.nodes[str(best["child_id"])], str(best["label"])
+
     def select_child(self, parent: TreeNode) -> tuple[TreeNode, str] | None:
         """Pick the child the parent's own statistics point at.
 
@@ -260,42 +416,115 @@ class SearchEngine:
         intended behaviour, not an accident.
         """
 
-        if not parent.children:
-            return None
-        best_id: str | None = None
-        best_label = ""
-        best_score = -math.inf
-        for label, child_id in parent.children.items():
-            child = self.nodes[child_id]
-            q = child.q_value if child.has_valid_q else 0.0
-            bonus = self.exploration_bonus(parent, child, self._prior_for(parent, label))
-            score = q + self.depth_correction(child) + bonus
-            if score > best_score:
-                best_score = score
-                best_id = child_id
-                best_label = label
-        assert best_id is not None
-        return self.nodes[best_id], best_label
+        return self._select(parent, None)
 
     def _prior_for(self, parent: TreeNode, label: str) -> float:
         return float(self._priors.get((parent.node_id, label), 1.0))
 
     # ---- expansion ---------------------------------------------------------
 
-    def expand(self, node: TreeNode, actions: Sequence[Action]) -> TreeNode | None:
-        """Materialise the first action the node has not taken yet.
+    def expand(
+        self,
+        node: TreeNode,
+        actions: Sequence[Action],
+        *,
+        record: list[Mapping[str, Any]] | None = None,
+    ) -> TreeNode | None:
+        """Materialise one of the node's untaken actions.
 
-        Returning ``None`` means the node is fully expanded, which the caller
-        reads as "descend further" rather than "give up".
+        Two rules, in this order:
+
+        * the strategy proposal placeholder, when it is among the untaken
+          actions, is taken first and materialised on the spot.  It is the one
+          action whose payload the search cannot know before asking the model, so
+          it is the one action whose position in the list must not be decided by
+          the list's order -- a node offering a dozen factor moves would otherwise
+          never reach it.
+        * every other action is drawn by prior weight from the untaken set, with
+          the run's seed keyed by the node id.  Drawing rather than walking in
+          list order keeps the alphabetical head of the factor registry from
+          deciding every node's factor set, and keeps the choice reproducible.
+
+        ``record`` collects the actions this expansion walked over.  It is
+        keyword-only and optional so that a direct caller -- the action-mechanism
+        tests call this directly -- is unaffected, and so the recorder sits on the
+        one path that already knows what was offered.
+
+        Returning ``None`` means this node has nothing expandable right now,
+        which the caller reads as "descend further" rather than "give up".
         """
 
-        for action in actions:
-            if action.label in node.children:
-                continue
-            child = self._child(node, action)
-            self._priors[(node.node_id, action.label)] = float(action.prior)
-            return child
-        return None
+        untaken = [action for action in actions if action.label not in node.children]
+        if not untaken:
+            return None
+        if any(action.label == STRATEGY_PROPOSAL_LABEL for action in untaken):
+            materialise = getattr(self.actions, "materialize_strategy_proposal", None)
+            if materialise is None:
+                return None
+            proposal = materialise(node)
+            if proposal is None:
+                # No answer this time.  Returning ``None`` leaves the node's
+                # other actions reachable on the next descent; the generator has
+                # already counted the failure and withdraws the placeholder after
+                # enough of them, so this cannot repeat forever.
+                return None
+            return self._expanded(node, proposal, untaken, record)
+        chosen = self._draw(node, untaken)
+        return self._expanded(node, chosen, untaken, record)
+
+    def _expanded(
+        self,
+        node: TreeNode,
+        action: Action,
+        offered: Sequence[Action],
+        record: list[Mapping[str, Any]] | None,
+    ) -> TreeNode:
+        """Create the child, then record what it was chosen over.
+
+        The offer list is the only surviving evidence of the moves this expansion
+        declined.  The tree keeps the one taken, so a placeholder offered twenty
+        times and never reached leaves no trace at all -- which is exactly the
+        defect a reader of this journal is looking for.
+        """
+
+        child = self._materialise(node, action)
+        described = [
+            {
+                "label": item.label,
+                "kind": item.kind,
+                "detail": item.detail,
+                "prior": float(item.prior),
+            }
+            for item in offered
+        ]
+        self.journal.emit_expand(
+            parent_id=node.node_id,
+            node_id=child.node_id,
+            depth=child.depth,
+            taken={
+                "label": action.label,
+                "kind": action.kind,
+                "detail": action.detail,
+                "prior": float(action.prior),
+            },
+            offered=described,
+        )
+        if record is not None:
+            record.append({"node_id": child.node_id, "offered": described})
+        return child
+
+    def _materialise(self, node: TreeNode, action: Action) -> TreeNode:
+        child = self._child(node, action)
+        self._priors[(node.node_id, action.label)] = float(action.prior)
+        return child
+
+    def _draw(self, node: TreeNode, untaken: Sequence[Action]) -> Action:
+        """One action from the untaken set, by prior weight and the run's seed."""
+
+        if len(untaken) == 1:
+            return untaken[0]
+        rng = random.Random(f"{self.seed}:{node.node_id}")
+        return rng.choices(list(untaken), weights=[max(float(a.prior), 0.0) for a in untaken], k=1)[0]
 
     # ---- simulation --------------------------------------------------------
 
@@ -310,6 +539,13 @@ class SearchEngine:
 
         cached = self._cache.get(node.config_hash)
         if cached is not None:
+            # A hit is still a completed evaluation of this configuration, so the
+            # node carries the same verdict a fresh evaluation would leave.  Not
+            # writing it left the node's Q visible to ``backpropagate`` and
+            # invisible to ``select_child`` and ``best_node``, both of which read
+            # ``has_valid_q``: a configuration re-reached through a second path
+            # accumulated a mean it could never be ranked on.
+            self._record_outcome(node, cached)
             # The outcome keeps its original ``cached=False``; the hit is
             # reported on the returned copy so a caller can count hits without
             # the cached evaluation object mutating under other readers.
@@ -336,10 +572,21 @@ class SearchEngine:
             outcome = self.evaluate(candidate)
             self.ledger.spend("backtest", BACKTEST_CREDIT)
         self._cache[node.config_hash] = outcome
+        self._record_outcome(node, outcome)
+        return outcome
+
+    @staticmethod
+    def _record_outcome(node: TreeNode, outcome: SearchEvaluation) -> None:
+        """Write an outcome's verdict onto the node, hit or miss alike.
+
+        The outcome is a property of the configuration rather than of the path
+        that reached it, so every route to a configuration reports the same
+        gate verdict; the visit counter is what stays per path.
+        """
+
         node.evaluated = True
         node.gate_passed = outcome.valid_q
         node.gate_failures = tuple(outcome.gate_failures)
-        return outcome
 
     # ---- backpropagation ---------------------------------------------------
 
@@ -363,20 +610,86 @@ class SearchEngine:
 
     # ---- the loop ----------------------------------------------------------
 
+    def _ancestor_snapshot(self, node: TreeNode) -> list[dict[str, Any]]:
+        """The node and every ancestor above it, with their statistics now.
+
+        Read after :meth:`backpropagate` so the values are post-update.  Emitted
+        as a snapshot rather than as a delta because a delta would have to be
+        replayed in exactly the right order to arrive at the same numbers, and a
+        post-state is simply true no matter when it is read.
+        """
+
+        visited: list[dict[str, Any]] = []
+        current: TreeNode | None = node
+        while current is not None:
+            visited.append(
+                {
+                    "node_id": current.node_id,
+                    "visits": current.visits,
+                    "q_value": current.q_value,
+                }
+            )
+            current = self.nodes.get(current.parent) if current.parent else None
+        return visited
+
+    def _control_gate(self) -> bool:
+        """Honour a pause or a stop; ``False`` means the run must end now.
+
+        The gate sits at the top of an iteration rather than inside one because
+        the iteration is the unit of work and the unit of accounting: a pause
+        requested during a backtest takes effect when that backtest returns, which
+        is the only point where stopping costs nothing and loses nothing.
+
+        A stop requested while paused ends the wait immediately.  An operator who
+        clicks stop on a held run should not have to resume it first.
+        """
+
+        if self.control.should_stop():
+            self.journal.emit(EVENT_STATE, state="stopped")
+            return False
+        if self.control.should_pause():
+            self.journal.emit(EVENT_STATE, state="paused")
+            self.control.wait_while_paused()
+            self.journal.emit(EVENT_STATE, state="resumed")
+            if self.control.should_stop():
+                self.journal.emit(EVENT_STATE, state="stopped")
+                return False
+        return True
+
     def run(self, root: TreeNode, *, max_nodes: int = 200) -> SearchRunResult:
         """Run until the budget is exhausted; node growth is a safety rail.
 
         ``max_nodes`` bounds pathological growth (a node whose every action is
         already present still costs a traversal) without ever replacing the
         budget test: the loop exits on credits, and the rail only exists so a
-        bug cannot spin forever.
+        bug cannot spin forever.  A third exit exists alongside them -- the
+        control gate, which is the only way a caller can stop a run early.
         """
 
         self.seed_root(root)
         trace: list[Mapping[str, Any]] = []
         metrics_by_node: dict[str, Mapping[str, Any]] = {}
+        # One operator set per distinct evaluated configuration.  Keyed by the
+        # configuration hash because a hit and a miss measure the same
+        # configuration: counting the two paths that reached it would rank an
+        # operator by how many routes the search took rather than by how many
+        # configurations used it.
+        operator_units: dict[str, tuple[str, ...]] = {}
+        # The node the last non-expanding walk stopped at.  The walk is a
+        # deterministic function of the tree and its counters, so a node it
+        # declines to expand comes back on the very next iteration: the loop
+        # would then neither spend a credit nor add a node, and neither budget
+        # test could stop it -- the run would burn a core instead of returning.
+        # E_gen falling below zero on a node that still has children is the
+        # search's consolidation signal (see ``_descend_and_expand``), so seeing
+        # it twice with nothing changed means the search is done.
+        stalled: str | None = None
+        stopped = False
         while not self.ledger.exhausted and len(self.nodes) < max_nodes:
-            node, freshly_expanded = self._descend_and_expand(root)
+            if not self._control_gate():
+                stopped = True
+                break
+            node, freshly_expanded, _hops, expansion = self._descend_and_expand(root)
             # Only a node created in this iteration is simulated.  Re-entering an
             # existing node just to expand it one more level is a tree-building
             # step, and charging a credit for it would spend the budget on
@@ -384,16 +697,42 @@ class SearchEngine:
             # budget that difference is the difference between reaching a
             # two-factor configuration and never leaving the one-factor floor.
             if not freshly_expanded:
-                if not node.children:
+                reason = SKIP_STALLED if node.children and node.node_id == stalled else SKIP_NO_EXPANSION
+                self.journal.emit(EVENT_SKIP, node_id=node.node_id, reason=reason)
+                if not node.children or node.node_id == stalled:
                     break
+                stalled = node.node_id
                 continue
+            stalled = None
             if not node.factor_names:
+                # No credit is spent and no outcome is recorded on the node
+                # itself, so nothing here reaches the node's own verdict -- the
+                # event log mirrors that by carrying the propagation and the skip
+                # without an evaluation.
                 self.backpropagate(node, SearchEvaluation(0.0, False, ("no_factor_yet",), {}))
+                self.journal.emit(EVENT_BACKPROP, node_id=node.node_id, visited=self._ancestor_snapshot(node))
+                self.journal.emit(EVENT_SKIP, node_id=node.node_id, reason=SKIP_NO_FACTORS)
                 continue
             outcome = self.simulate(node)
+            # Emitted before the propagation so a reader applying events in order
+            # sees the node reach its own verdict before its ancestors move.
+            self.journal.emit(
+                EVENT_EVALUATE,
+                node_id=node.node_id,
+                q=outcome.q_value,
+                valid_q=outcome.valid_q,
+                gate_failures=list(outcome.gate_failures),
+                cached=outcome.cached,
+                credits_spent=self.ledger.spent,
+                phi=self.ledger.phi,
+                metrics=dict(outcome.metrics) if outcome.metrics else {},
+            )
             self.backpropagate(node, outcome)
+            self.journal.emit(EVENT_BACKPROP, node_id=node.node_id, visited=self._ancestor_snapshot(node))
             if outcome.metrics:
                 metrics_by_node[node.node_id] = dict(outcome.metrics)
+            operators = self._node_operators(node)
+            operator_units.setdefault(node.config_hash, operators)
             trace.append(
                 {
                     "node_id": node.node_id,
@@ -402,12 +741,18 @@ class SearchEngine:
                     "top_n": node.composition.top_n,
                     "weighting": node.composition.weighting,
                     "gate_layers": len(node.gating.layers),
+                    "operators": list(operators),
                     "q": outcome.q_value,
                     "valid_q": outcome.valid_q,
                     "cached": outcome.cached,
                     "gate_failures": list(outcome.gate_failures),
                     "credits_spent": self.ledger.spent,
                     "phi": self.ledger.phi,
+                    # How many moves this expansion had on the table.  Cheap to
+                    # keep and the first number worth reading when a node looks
+                    # like it had no choice: a one offered and one taken is a
+                    # search with nothing to decide.
+                    "offered_actions": len(expansion[0]["offered"]) if expansion else 0,
                 }
             )
         best = self.best_node()
@@ -420,16 +765,26 @@ class SearchEngine:
             evaluations=self.ledger.by_kind.get("backtest", 0),
             cache_hits=sum(1 for row in trace if row["cached"]),
             metrics_by_node=metrics_by_node,
+            operator_usage=summarise_strategy_operator_usage(operator_units.values()),
+            stopped=stopped,
         )
 
-    def _descend_and_expand(self, root: TreeNode) -> tuple[TreeNode, bool]:
+    def _descend_and_expand(
+        self, root: TreeNode
+    ) -> tuple[TreeNode, bool, list[Mapping[str, Any]], list[Mapping[str, Any]] | None]:
         """Walk down by PUCT and materialise one new child.
 
-        Returns ``(node, is_freshly_expanded)``.  A freshly expanded node is one
-        this iteration created; a node returned with ``False`` was already in the
-        tree and is being re-entered for its own expansion next iteration.  The
-        distinction matters because only the freshly created node is worth a
-        credit -- see :meth:`run`.
+        Returns ``(node, is_freshly_expanded, hops, offer)``.  A freshly expanded
+        node is one this iteration created; a node returned with ``False`` was
+        already in the tree and is being re-entered for its own expansion next
+        iteration.  The distinction matters because only the freshly created node
+        is worth a credit -- see :meth:`run`.
+
+        ``hops`` is the chain of selection steps the walk took to get here, and
+        ``offer`` is what the expansion walked over.  Both are recorded because
+        both are unrecoverable once this method returns: the leaf is the only
+        thing a caller gets, and a walk's route and a rejected offer are the two
+        things a reader most wants to see.
 
         The expansion-motivation term gates the walk: a node whose ``E_gen`` has
         fallen below zero -- possible only once φ is small and the parent's mean
@@ -437,19 +792,23 @@ class SearchEngine:
         instead of opening new sub-branches with the last credits.
         """
 
+        hops: list[Mapping[str, Any]] = []
         node = root
         while True:
             actions = self.actions.actions_for(node)
-            child = self.expand(node, actions) if actions else None
+            offer: list[Mapping[str, Any]] | None = [] if actions else None
+            child = self.expand(node, actions, record=offer) if actions else None
             if child is not None:
-                return child, True
+                return child, True, hops, offer
             if not node.children:
-                return node, False
+                return node, False, hops, None
+            # The consolidation signal stops the walk from opening new
+            # sub-branches under a parent whose numbers have gone negative.
             if self.expansion_motivation(node) < 0 and node.visits > 0:
-                return node, False
-            step = self.select_child(node)
+                return node, False, hops, None
+            step = self._select(node, hops)
             if step is None:
-                return node, False
+                return node, False, hops, None
             node, _label = step
 
     def best_node(self) -> TreeNode | None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import date, timedelta
 from types import SimpleNamespace
 
@@ -101,6 +102,114 @@ def test_dedup_exact_and_statistical_reasons() -> None:
         [FactorSignature("old", "y", values=pd.Series([0, 0, 1, 1, 1, 0], dtype=float))],
     )
     assert not distinct.is_duplicate
+
+
+def _panel(scale: float, *, dates: int = 40, symbols: int = 6) -> pd.DataFrame:
+    """A deterministic wide factor panel in the layout the evaluator writes."""
+
+    index = pd.bdate_range("2023-01-02", periods=dates)
+    columns = [f"S{position:03d}.XSHE" for position in range(symbols)]
+    base = pd.DataFrame(
+        [[float((row * 7 + column * 3) % 11) for column in range(symbols)] for row in range(dates)],
+        index=index,
+        columns=columns,
+    )
+    return base * scale
+
+
+def _write_artifact(directory, name: str, panel: pd.DataFrame) -> tuple[str, str]:
+    path = directory / f"{name}.parquet"
+    panel.to_parquet(path, engine="pyarrow")
+    return str(path), hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_process_screens_against_reference_values_read_from_artifacts(tmp_path) -> None:
+    """The production path de-duplicates on values, not on expressions alone.
+
+    The evaluators in this repo hand back an artifact path rather than the panel
+    itself, and ``process`` assembles its own reference list when the caller
+    supplies none.  Both halves have to be fed from the artifacts for the
+    correlation criteria to run at all -- with them empty, two factors scoring
+    1.00 on the same panel were both registered as accepted.
+    """
+
+    registry = FactorRegistry(tmp_path / "factors.sqlite")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    yearly = {"2020": 0.04, "2021": 0.05, "2022": -0.06, "2023": 0.04}
+    metrics = _annual_metrics(0.05, yearly)
+    panels = {}
+
+    def evaluator(candidate: FactorCandidate) -> EvaluationResult:
+        panel = panels[candidate.name]
+        path, checksum = _write_artifact(artifacts, candidate.name, panel)
+        return EvaluationResult(metrics=metrics, artifact_path=path, artifact_checksum=checksum)
+
+    service = FactorAcceptanceService(registry, evaluator, calibrations={})  # explicit development fallback
+
+    panels["first"] = _panel(1.0)
+    first = service.process(FactorCandidate("first", "price_volume", "-pct_change(adjclose, 20)"))
+    assert first.record.status == "accepted"
+
+    # Same series up to sign and scale, and an expression that normalises
+    # differently, so only a value comparison can see the duplication.
+    panels["second"] = _panel(-2.0)
+    second = service.process(FactorCandidate("second", "price_volume", "-1 * pct_change(adjclose, 20)"))
+
+    assert second.record.status == "duplicate"
+    assert second.dedup is not None
+    assert second.dedup.reason == "absolute_pearson"
+    assert second.dedup.duplicate_of == first.record.factor_id
+    assert second.dedup.pearson == pytest.approx(-1.0)
+    assert second.record.metadata["dedup_candidate_values"] is True
+    assert service.reference_values_loaded == 1
+    assert service.reference_values_missing == 0
+
+
+def test_process_degrades_to_the_expression_check_when_an_artifact_is_unreadable(tmp_path) -> None:
+    """An unreadable reference is a missing comparison, not a failed registration.
+
+    The reference contributes no values, so the value criteria stay quiet for it
+    and the candidate is judged on its expression; the census counts the
+    reference as value-less instead of letting a clean verdict imply a screen
+    that never ran.
+    """
+
+    registry = FactorRegistry(tmp_path / "factors.sqlite")
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    yearly = {"2020": 0.04, "2021": 0.05, "2022": -0.06, "2023": 0.04}
+    metrics = _annual_metrics(0.05, yearly)
+    panels = {}
+
+    def evaluator(candidate: FactorCandidate) -> EvaluationResult:
+        if candidate.name == "gone":
+            # Registered, but its panel is not on disk: the state a reference
+            # whose artifact was moved or never written is in.
+            return EvaluationResult(
+                metrics=metrics,
+                artifact_path=str(artifacts / "never_written.parquet"),
+                artifact_checksum="never_written",
+            )
+        panel = panels[candidate.name]
+        path, checksum = _write_artifact(artifacts, candidate.name, panel)
+        return EvaluationResult(metrics=metrics, artifact_path=path, artifact_checksum=checksum)
+
+    service = FactorAcceptanceService(registry, evaluator, calibrations={})  # explicit development fallback
+
+    panels["gone"] = _panel(1.0)
+    accepted = service.process(FactorCandidate("gone", "price_volume", "-pct_change(adjclose, 20)"))
+    assert accepted.record.status == "accepted"
+
+    # Same values as the unreadable record carries, different expression.
+    panels["copy"] = _panel(1.0)
+    candidate = service.process(FactorCandidate("copy", "price_volume", "-1 * pct_change(adjclose, 20)"))
+
+    assert candidate.record.status == "accepted"
+    assert candidate.dedup is not None and not candidate.dedup.is_duplicate
+    assert candidate.record.metadata["dedup_candidate_values"] is True
+    assert service.reference_values_missing == 1
+    assert service.reference_values_loaded == 0
 
 
 def test_registry_roundtrip_and_filters(tmp_path) -> None:

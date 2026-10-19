@@ -22,6 +22,7 @@ from typing import Any
 
 import typer
 
+from rdagent.scenarios.gf_quant.strategy.search.actions import DEFAULT_RUN_SEED
 from rdagent.scenarios.gf_quant.strategy.search.budget import DEFAULT_TOTAL_CREDITS
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import (
     DEFAULT_SYMBOL_COUNT,
@@ -67,7 +68,27 @@ def main(
     ),
     fresh_tree: bool = typer.Option(False, help="Ignore an existing sidecar and start a new tree."),
     no_proposals: bool = typer.Option(False, help="Registry-only action space, no LLM proposal rounds."),
+    seed: int = typer.Option(
+        DEFAULT_RUN_SEED,
+        help="Seed for the factor pool draw and the expansion draw.  One seed governs "
+        "both, so a run continued from the same sidecar with the same seed takes the "
+        "same route and a defect stays reproducible.",
+    ),
     report: Path | None = typer.Option(None, help="Write a JSON run report to this path."),
+    no_journal: bool = typer.Option(
+        False,
+        help=(
+            "Do not write the event journal beside the tree.  The tree itself is "
+            "unaffected; what is lost is the record of which actions each node was "
+            "offered and how each branch scored, so the viewer shows the tree but "
+            "cannot replay the run."
+        ),
+    ),
+    viewer_port: int = typer.Option(
+        8848,
+        min=0,
+        help="Port named in the viewer hint printed at startup.  0 prints no hint.",
+    ),
 ) -> None:
     """Run one MCTS joint search to budget exhaustion."""
 
@@ -104,6 +125,17 @@ def main(
         _emit("cache (pulled, none found)", manifest.as_payload())
     cache = SearchDataCache(paths.cache)
 
+    if viewer_port:
+        # Printed before the run starts, because the point is to have the page
+        # already open when the first node appears.  It names the port only:
+        # which run is shown is chosen in the page's picker, because the id the
+        # viewer uses is relative to the root it was started on and the two
+        # commands need not have been started on the same root.
+        typer.echo(
+            f"\nwatch it live:  python -m rdagent.app.gf_rd_loop.viewer --port {viewer_port}"
+            f"\nthen open      http://127.0.0.1:{viewer_port}/  and pick this run"
+        )
+
     run = run_search(
         cache=cache,
         sidecar_dir=paths.sidecar,
@@ -112,14 +144,19 @@ def main(
         continue_existing=not fresh_tree,
         auto_wire_proposals=not no_proposals,
         work_dir=paths.work,
+        seed=seed,
+        journal_enabled=not no_journal,
     )
     best = best_configuration(run)
     summary = {
         "run_id": run.run_id,
+        "seed": seed,
         "paths": paths.as_payload(),
         "credits": run.result.ledger.as_payload(),
         "nodes": len(run.result.nodes),
         "sidecar_bytes": run.sidecar.stat().st_size if run.sidecar.exists() else 0,
+        "journal": str(run.journal_path) if run.journal_path is not None else None,
+        "stopped": run.stopped,
         "llm_proposal_rounds": run.llm_proposal_rounds,
         "strategy_proposal_rounds": run.strategy_proposal_rounds,
         "factors_accepted": list(run.factors_accepted),
@@ -128,6 +165,8 @@ def main(
         "best": best,
         "notes": list(run.warnings),
         "proposal_notes": list(run.proposal_notes),
+        "strategy_operator_usage": dict(run.result.operator_usage),
+        "factor_operator_usage": dict(run.factor_operator_usage),
     }
     _emit("budget", summary["credits"])
     _emit("proposal activity", {
@@ -138,9 +177,13 @@ def main(
         "proposal_notes": summary["proposal_notes"],
     })
     _emit("best configuration", best)
+    _emit("operator usage", {
+        "strategy": summary["strategy_operator_usage"],
+        "factor": summary["factor_operator_usage"],
+    })
     _emit("run summary", {
         key: summary[key]
-        for key in ("run_id", "paths", "nodes", "sidecar_bytes", "cache_hits", "notes")
+        for key in ("run_id", "paths", "nodes", "sidecar_bytes", "cache_hits", "stopped", "journal", "notes")
     })
     if report is not None:
         report.parent.mkdir(parents=True, exist_ok=True)

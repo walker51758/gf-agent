@@ -4,16 +4,34 @@ The model produces declarative JSON only. It may choose factors and portfolio
 parameters, but it never writes executable backtest code; deterministic local
 or remote framework code remains responsible for composition, lag and the
 immutable system execution-cost contract.
+
+The prompt is not written twice.  Every vocabulary it offers is rendered from
+the constant the validator uses, every default it announces comes from
+:data:`proposal_contract.PROMPT_DEFAULTS` (which this module's decoder reads as
+well), and the conditional rules it states come from
+:data:`proposal_contract.CROSS_FIELD_RULES`.  The decoder's division of labour
+is deliberate: *shape* is checked here, because a null or a non-numeric value
+must not reach ``int()`` and come back as a TypeError that names no field, while
+*which values are legal* stays with the specs, whose messages the prompt quotes.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from rdagent.scenarios.gf_quant.strategy.candidate import (
-    DEFAULT_STANDARDIZE_MIN_STD,
+    BOOK_SIZE_RUNGS,
+    GATE_DIRECTIONS,
+    INTERACTION_KINDS,
+    MAX_INTERACTION_TERMS,
+    MISSING_VALUE_POLICIES,
+    RISK_PARITY_SHRINKAGE_KINDS,
+    SCORE_TRANSFORM_KINDS,
+    STANDARDIZE_KINDS,
+    TRANSFORM_KINDS,
     BacktestSpec,
     CompositionSpec,
     ExecutionDataSpec,
@@ -25,6 +43,30 @@ from rdagent.scenarios.gf_quant.strategy.candidate import (
 )
 from rdagent.scenarios.gf_quant.strategy.costs import BUY_COST_BPS, SELL_COST_BPS
 from rdagent.scenarios.gf_quant.strategy.orchestrator import StrategyProposalContext
+from rdagent.scenarios.gf_quant.strategy.proposal_contract import (
+    PROMPT_DEFAULTS,
+    render_rules,
+)
+
+#: Weighting schemes a proposal may name.  ``hierarchical`` and
+#: ``factor_risk_budget`` are implemented by the engine but stay out of the
+#: vocabulary: both need panels the framework injects (group membership over
+#: held symbols; factor exposures and their covariance), which is the same rule
+#: that keeps ``industry_map``, ``risk_parity_budgets`` and ``universe_rules``
+#: unprompted.  Naming them anyway would invite a scheme that always fails
+#: closed on a real run.
+PROPOSAL_WEIGHTING_SCHEMES: tuple[str, ...] = (
+    "equal",
+    "rank",
+    "proportional",
+    "score_transform",
+    "inverse_volatility",
+    "risk_parity",
+)
+INJECTED_ONLY_WEIGHTING_SCHEMES: tuple[str, ...] = (
+    "hierarchical",
+    "factor_risk_budget",
+)
 
 
 def _metric(metrics: Mapping[str, Any], *names: str) -> Any:
@@ -41,6 +83,141 @@ def _safe_name(value: Any, context: StrategyProposalContext) -> str:
     return f"{base}_{epoch_suffix}_t{context.trial_index:02d}"
 
 
+# --------------------------------------------------------------------------- #
+# Payload decoding.  A JSON null and a missing key are the same instruction --
+# the model did not set the field -- so both resolve to the documented default.
+# --------------------------------------------------------------------------- #
+
+
+def _present(payload: Mapping[str, Any], key: str) -> Any:
+    value = payload.get(key)
+    return None if value is None else value
+
+
+def _number(value: Any, key: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{key} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{key} must be a number, got {value!r}") from error
+    if not math.isfinite(number):
+        raise ValueError(f"{key} must be a finite number, got {value!r}")
+    return number
+
+
+def _optional_number(payload: Mapping[str, Any], key: str) -> float | None:
+    value = _present(payload, key)
+    return None if value is None else _number(value, key)
+
+
+def _defaulted_number(payload: Mapping[str, Any], key: str) -> float:
+    value = _present(payload, key)
+    return float(PROMPT_DEFAULTS[key]) if value is None else _number(value, key)
+
+
+def _whole(value: Any, key: str) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) != int(value)
+    ):
+        # Truncating here would bypass the specs' whole-number checks; reporting
+        # it names the field instead of failing later on a value nobody can see.
+        raise ValueError(f"{key} must be a whole number, got {value!r}")
+    return int(value)
+
+
+def _optional_whole(payload: Mapping[str, Any], key: str) -> int | None:
+    value = _present(payload, key)
+    return None if value is None else _whole(value, key)
+
+
+def _defaulted_whole(payload: Mapping[str, Any], key: str) -> int | float | bool:
+    value = _present(payload, key)
+    return PROMPT_DEFAULTS[key] if value is None else _whole(value, key)
+
+
+def _defaulted_flag(payload: Mapping[str, Any], key: str) -> bool:
+    value = _present(payload, key)
+    if value is None:
+        return bool(PROMPT_DEFAULTS[key])
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean, got {value!r}")
+    return value
+
+
+def _optional_text(payload: Mapping[str, Any], key: str) -> str | None:
+    value = _present(payload, key)
+    return None if value is None else str(value)
+
+
+def _number_or(payload: Mapping[str, Any], key: str, default: float) -> float:
+    """A number field outside the prompt vocabulary: null takes the default."""
+
+    value = _present(payload, key)
+    return float(default) if value is None else _number(value, key)
+
+
+def _default_text(key: str) -> str:
+    """How a documented default is printed in the prompt.
+
+    The guard test renders the same value the same way and looks for it beside
+    the field name, so a prompt that announces one default while the decoder
+    applies another cannot survive the suite.
+    """
+
+    value = PROMPT_DEFAULTS[key]
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:g}"
+    return str(value)
+
+
+def _text(payload: Mapping[str, Any], key: str, default: str) -> str:
+    value = _present(payload, key)
+    return default if value is None else str(value)
+
+
+def _mapping(payload: Mapping[str, Any], key: str) -> dict[str, Any] | None:
+    """A JSON object field with string keys, values passed through to the spec."""
+
+    value = _present(payload, key)
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{key} must be a JSON object, got {type(value).__name__}")
+    return {str(name): item for name, item in value.items()}
+
+
+def _list_mapping(payload: Mapping[str, Any], key: str) -> dict[str, list[str]] | None:
+    """A JSON object whose values are lists of names (``{group: [name, ...]}``)."""
+
+    value = _mapping(payload, key)
+    if value is None:
+        return None
+    for name, members in value.items():
+        if isinstance(members, (str, bytes)) or not isinstance(members, Sequence):
+            raise ValueError(f"{key}[{name!r}] must be a list of names")
+    return {name: [str(member) for member in members] for name, members in value.items()}
+
+
+def _nested_mapping(payload: Mapping[str, Any], key: str) -> dict[str, dict[str, Any]] | None:
+    """A JSON object of JSON objects (``{name: {symbol: number}}``)."""
+
+    value = _mapping(payload, key)
+    if value is None:
+        return None
+    nested: dict[str, dict[str, Any]] = {}
+    for name, inner in value.items():
+        if not isinstance(inner, Mapping):
+            raise ValueError(f"{key}[{name!r}] must be a JSON object")
+        nested[name] = {str(symbol): number for symbol, number in inner.items()}
+    return nested
+
+
 class LLMStrategyProposalEngine:
     """Convert a real RD-Agent API response into a validated strategy candidate."""
 
@@ -51,8 +228,7 @@ class LLMStrategyProposalEngine:
         universe: str = "csi_all",
         min_factors: int = 2,
         max_factors: int = 6,
-        min_top_n: int = 20,
-        max_top_n: int = 100,
+        book_size_rungs: Sequence[int] = BOOK_SIZE_RUNGS,
     ) -> None:
         if api_backend is None:
             from rdagent.oai.llm_utils import APIBackend
@@ -60,14 +236,18 @@ class LLMStrategyProposalEngine:
             api_backend = APIBackend()
         if not 1 <= min_factors <= max_factors <= 8:
             raise ValueError("factor bounds must satisfy 1 <= min <= max <= 8")
-        if not 1 <= min_top_n <= max_top_n:
-            raise ValueError("top_n bounds are invalid")
+        rungs = tuple(int(rung) for rung in book_size_rungs)
+        if not rungs or any(rung < 1 for rung in rungs) or tuple(sorted(set(rungs))) != rungs:
+            raise ValueError("book size rungs must be distinct positive whole numbers in ascending order")
         self.api_backend = api_backend
         self.universe = universe
         self.min_factors = min_factors
         self.max_factors = max_factors
-        self.min_top_n = min_top_n
-        self.max_top_n = max_top_n
+        self.book_size_rungs = rungs
+
+    @property
+    def book_size_text(self) -> str:
+        return ", ".join(str(rung) for rung in self.book_size_rungs)
 
     @staticmethod
     def _factor_payload(context: StrategyProposalContext) -> list[dict[str, Any]]:
@@ -126,29 +306,38 @@ Return exactly one JSON object with these keys:
 - hypothesis: why these factors should complement each other economically;
 - factor_names: {self.min_factors}-{self.max_factors} distinct names copied exactly from the list;
 - rule: concise declarative score/selection description, never Python code;
-- top_n: integer in [{self.min_top_n}, {self.max_top_n}];
-- weighting: one of equal, rank, proportional, score_transform,
-  inverse_volatility, risk_parity;
+- top_n: the number of holdings, which must be one of {self.book_size_text} --
+  the book sizes the search holds; a proposed book keeps the ability to be
+  widened or narrowed afterwards only while it sits on one of them;
+- weighting: one of {", ".join(PROPOSAL_WEIGHTING_SCHEMES)}.  the engine also
+  implements {", ".join(INJECTED_ONLY_WEIGHTING_SCHEMES)}, which need group
+  membership and factor-exposure panels the framework injects rather than the
+  proposal; do not name them;
 - weight_cap: null or a number in (0, 1];
 - weight_floor: null or a number in (0, 1] raising every held name to at
   least this weight (it must not exceed weight_cap); leave it null unless a
   minimum effective position is part of the hypothesis;
-- score_transform_kind: only with weighting score_transform, one of linear,
-  truncated, sigmoid; score_transform_slope: positive number used by linear
-  and sigmoid; score_transform_cut: number used as the truncation point
-  (truncated) or the sigmoid midpoint;
-- inverse_vol_window: integer >= 2 (default 20) used only with weighting
-  inverse_volatility -- the volatility lookback over the realised daily
-  returns up to each decision date; inverse_vol_min: null or a positive
+- score_transform_kind: only with weighting score_transform, and then required,
+  one of {", ".join(SCORE_TRANSFORM_KINDS)}; score_transform_slope: positive
+  number used by linear and sigmoid (default {_default_text("score_transform_slope")}); score_transform_cut: number
+  used as the truncation point (truncated) or the sigmoid midpoint (default {_default_text("score_transform_cut")});
+- inverse_vol_window: integer >= 2 (default {_default_text("inverse_vol_window")}) read only by the
+  inverse_volatility weighting -- the volatility lookback over the realised
+  daily returns up to each decision date; inverse_vol_min: null or a positive
   number flooring every volatility estimate; inverse_vol_multiply_score:
-  boolean (default false) -- multiply the inverse-volatility weights by the
-  score before normalising;
-- risk_parity_window: integer >= 2 (default 60) used only with weighting
-  risk_parity -- the covariance lookback over the realised daily returns up
-  to each decision date; risk_parity_shrinkage_kind: only with weighting
-  risk_parity, one of none, diagonal; risk_parity_shrinkage: number in
-  [0, 1) used only with weighting risk_parity -- the intensity of shrinking
-  the covariance towards its diagonal;
+  boolean (default {_default_text("inverse_vol_multiply_score")}) -- multiply the inverse-volatility weights by the
+  score before normalising; with any other weighting these keys are ignored
+  rather than refused, so leave them out unless they are meant;
+- risk_parity_window: integer >= 2 (default {_default_text("risk_parity_window")}) used only with weighting
+  risk_parity -- the covariance lookback over the realised daily returns up to
+  each decision date; risk_parity_shrinkage_kind: one of
+  {", ".join(RISK_PARITY_SHRINKAGE_KINDS)} (default {_default_text("risk_parity_shrinkage_kind")}), risk_parity_shrinkage:
+  number in [0, 1) (default {_default_text("risk_parity_shrinkage")}) -- the intensity of shrinking the
+  covariance towards its diagonal; risk_parity_tolerance: a positive number
+  (default {_default_text("risk_parity_tolerance")}) -- the covariance solver's convergence tolerance; all four,
+  and risk_parity_budgets, are read
+  only by the risk_parity weighting, and any of them left at a value other than
+  its default with another weighting refuses the proposal;
 - drift_band_name: null or a number in (0, 1] -- on a rebalance date, when no
   single name's target weight deviates from its drifted weight by more than
   this absolute band, the rebalance is skipped and the book keeps its drifted
@@ -170,9 +359,9 @@ Return exactly one JSON object with these keys:
   greater than holding_buffer_entry -- a held name that dropped out of the
   top_n keeps its seat while its percentile stays at or above this easier
   threshold (it collapses onto holding_buffer_entry when null);
-  holding_buffer_max_extra: integer >= 0 -- how many rescued holdings may
-  push the book beyond top_n; all three are ignored unless
-  holding_buffer_entry is set;
+  holding_buffer_max_extra: integer >= 0 (default {_default_text("holding_buffer_max_extra")}) -- how many rescued
+  holdings may push the book beyond top_n; entry is the enabler: retain and
+  max_extra are refused unless holding_buffer_entry is set;
 - diversity_max_correlation: null or a number in [-1, 1] -- candidates are
   admitted in score order and a candidate whose correlation with an
   already-admitted name (measured on the realised daily returns available up
@@ -183,70 +372,69 @@ Return exactly one JSON object with these keys:
 - participation_max_rate: null or a number in (0, 1] -- the share of a name's
   average traded amount a single day's order may consume; the remainder is
   worked over the following trading days (needs the injected traded-amount
-  panels); participation_max_days: null or an integer >= 1 -- how many trading
-  days an unfilled order may stay pending before it is cancelled;
-  participation_amount_window: null or an integer >= 1 -- the trailing window
-  the average traded amount is measured over; participation_unfilled: null or
-  one of cancel, carry -- what happens to the unfilled remainder, carry (the
-  default) keeps it pending under participation_max_days; cannot be combined
-  with staged_max_days;
-- lot_rounding: boolean (default false) -- round every executed weight down to
-  a whole number of tradable lots; lot_rounding_mode: null or one of down,
-  nearest (down is the default and never trades more than the target);
-  lot_min_notional: null or a positive number -- a rounded order below this
-  notional is dropped and stays in cash;
+  panels).  It is the enabler of the group: participation_max_days (integer
+  >= 1), participation_amount_window (integer >= 1) and participation_unfilled
+  (cancel or carry) are refused without it.  participation_unfilled carry (the
+  default) keeps the remainder pending under participation_max_days and needs
+  participation_max_days set; cannot be combined with staged_max_days;
+- lot_rounding: boolean (default {_default_text("lot_rounding")}) -- round every executed weight down to
+  a whole number of tradable lots; it is the enabler of lot_rounding_mode
+  (down or nearest; refusing the field without it) and lot_min_notional (a
+  positive number; a rounded order below this notional is dropped and stays in
+  cash), both of which are refused unless lot_rounding is true;
 - side_aware_tradability: null or one of block_buy, block_sell, block_both --
   a suspended name, or a name printing at its price limit, cannot be traded on
   the blocked side; the mask only blocks a trade, a held name keeps its
   position;
 - staged_max_days: null or an integer >= 1 -- spread one rebalance over at
   most this many trading days, the remainder stays pending; staged_priority:
-  null or one of score, weight (default score) -- the service order of the
-  staged orders; cannot be combined with participation_max_rate;
+  null or one of score, weight -- the service order of the staged orders,
+  defaulting to weight because it needs no score panel; it is refused unless
+  staged_max_days is set; cannot be combined with participation_max_rate;
 - vol_target_annual: null or a positive number -- the annualised volatility the
-  realised book is scaled towards; vol_target_window: null or an integer >= 2
-  (default 20) -- the realised-return lookback; vol_target_min_scale: null or
-  a number in (0, 1] and vol_target_max_scale: null or a number >= 1 bound the
-  scaling factor and must be provided together;
+  realised book is scaled towards.  It is the enabler of the group:
+  vol_target_window (integer >= 2), vol_target_min_scale (number in (0, 1])
+  and vol_target_max_scale (number >= 1) are all required when it is set, and
+  they must bracket the no-op scale (min_scale < 1 <= max_scale);
 - drawdown_thresholds: null or an object mapping warning, reduce and halt to
   strictly increasing numbers in (0, 1] -- the drawdown levels that drive the
-  state machine; drawdown_confirm_days: null or an integer >= 1 -- how many
-  consecutive eligible days a level must hold before the state moves;
-  drawdown_scales: null or an object mapping the same three state names to
-  numbers in [0, 1] -- the target-weight scale of each state (a halt scale of
-  0.0 freezes the book, it does not liquidate it); drawdown_recovery: null or
-  a number in (0, 1] -- how far the drawdown must retrace from its deepest
-  point, held for drawdown_confirm_days, before the state steps back down;
+  state machine.  It is the enabler of the group: drawdown_confirm_days
+  (integer >= 1), drawdown_recovery (number in (0, 1]) and drawdown_scales
+  (an object mapping the same three state names to numbers in [0, 1], where a
+  halt scale of 0.0 freezes the book rather than liquidating it) are all
+  required when it is set and refused without it;
 - signal_decay_window: null or an integer >= 2 -- the trailing number of
-  decision periods the factor-decay monitor reads; signal_decay_fail_periods:
-  null or an integer >= 1 -- how many consecutive weak rank-IC periods mark a
-  factor as decaying; signal_decay_ic_threshold: null or a finite number --
-  the rank-IC level a period must stay strictly below to count as weak;
-  signal_decay_scale: null or a number in [0, 1] -- the share of its blend
-  contribution a decaying factor keeps (the factor is scaled, never replaced);
-- signal_lag: integer at least 1;
-- signal_transform: null or one of linear, log, signed_log, sqrt -- one
+  decision periods the factor-decay monitor reads; it is the enabler of
+  signal_decay_fail_periods (integer >= 1), signal_decay_ic_threshold (a
+  finite number, the rank-IC level a period must stay strictly below to count
+  as weak) and signal_decay_scale (a number in [0, 1], the share of its blend
+  contribution a decaying factor keeps; the factor is scaled, never replaced);
+- signal_lag: integer at least 1 (default {_default_text("signal_lag")});
+- signal_transform: null or one of {", ".join(TRANSFORM_KINDS)} -- one
   optional monotone cross-sectional transform of every raw factor value
   before ranking (signal_transform_scale > 0 and signal_transform_shift are
   numbers used only by linear);
 - signal_winsorize_lower and signal_winsorize_upper: null or quantiles with
-  0 <= lower < upper <= 1; signal_winsorize_min_samples: integer >= 1;
-- signal_standardize: null or one of zscore, rank_z, robust_z;
-- signal_standardize_min_std: positive number;
-- signal_missing_value: null or one of drop_stock, cross_section_median,
-  neutral_rank -- how missing factor values are handled before ranking:
-  drop_stock removes any symbol with a missing value from that factor's
-  panel, cross_section_median fills each missing value with that date's
-  cross-sectional median, neutral_rank fills missing percentile ranks with
-  the neutral 0.5; signal_missing_max_fill_ratio: null or a number in
-  (0, 1] -- fail instead of filling when more than this share of a date's
-  cross-section would be filled (never with drop_stock);
-- signal_interaction_pairs: null or a list of at most 8 interaction terms,
-  each a JSON list [factor_a, factor_b, kind] with two distinct factor names
-  copied exactly from factor_names and kind one of product, min,
-  geometric_mean; each term builds one extra synthetic blend member from the
-  two factors' post-direction percentile ranks and joins the final blend as
-  an additional member;
+  0 <= lower < upper <= 1, provided together or not at all;
+  signal_winsorize_min_samples: integer >= 1 (default
+  {_default_text("signal_winsorize_min_samples")});
+- signal_standardize: null or one of {", ".join(STANDARDIZE_KINDS)};
+- signal_standardize_min_std: positive number (default {_default_text("signal_standardize_min_std")});
+- signal_missing_value: null or one of {", ".join(MISSING_VALUE_POLICIES)} -- how missing factor
+  values are handled before ranking: drop_stock removes any symbol with a
+  missing value from that factor's panel, cross_section_median fills each
+  missing value with that date's cross-sectional median, neutral_rank fills
+  missing percentile ranks with the neutral 0.5; signal_missing_max_fill_ratio:
+  null or a number in (0, 1] -- fail instead of filling when more than this
+  share of a date's cross-section would be filled; it needs a
+  signal_missing_value policy and is refused with drop_stock, which never fills;
+- signal_interaction_pairs: null or a list of at most {MAX_INTERACTION_TERMS} interaction
+  terms, each a JSON list [factor_a, factor_b, kind] with two distinct factor
+  names copied exactly from factor_names and kind one of
+  {", ".join(INTERACTION_KINDS)}; the terms themselves must be distinct; each
+  term builds one extra synthetic blend member from the two factors'
+  post-direction percentile ranks and joins the final blend as an additional
+  member;
 - signal_blend_weights: null or an object mapping every blend member to a
   positive weight; the blend members are the candidate factors plus every
   interaction term named "factor_a*factor_b"; weights are normalized to sum
@@ -261,10 +449,15 @@ Return exactly one JSON object with these keys:
   signal_blend_weights;
 - gating_layers: null or a non-empty list of quantile gate layers applied in
   order to the score panel, each a JSON object with exactly these keys:
-  factor (copied exactly from factor_names), direction (top or bottom),
-  quantile (a number strictly between 0 and 1), min_pass (integer >= 1).
-  A symbol survives a date only when it passes every layer; a symbol that
-  fails any layer receives no weight on that date;
+  factor (copied exactly from factor_names), direction (one of
+  {", ".join(GATE_DIRECTIONS)}), quantile (a number strictly between 0 and 1),
+  min_pass (a whole number >= 1, default 1).  A symbol survives a date only
+  when it passes every layer; a symbol that fails any layer receives no weight
+  on that date;
+
+Cross-field constraints.  These are the rules the engine enforces on top of the
+per-field ranges above, and a proposal that breaks any of them is refused:
+{render_rules()}
 
 Use the frozen direction supplied for each factor.  Prefer complementary themes
 and explain any conditional factor.  Do not use future data, do not invent a
@@ -273,6 +466,198 @@ Transaction costs are not proposal fields. The system always charges
 {BUY_COST_BPS:g} bps on buys and {SELL_COST_BPS:g} bps on sells; do not emit any
 cost or fee key.
 """.strip()
+
+    def _top_n(self, payload: Mapping[str, Any]) -> int:
+        raw = _present(payload, "top_n")
+        if raw is None:
+            raise ValueError(
+                f"the strategy proposal must name top_n; choose one of the book sizes the search holds "
+                f"({self.book_size_text})"
+            )
+        top_n = _whole(raw, "top_n")
+        if top_n not in self.book_size_rungs:
+            # The proposal arm and the search's structural ladder share one
+            # vocabulary: a book size between rungs has no next move, so the
+            # node would be frozen on that dimension.
+            raise ValueError(
+                f"top_n must be one of the book sizes the search holds ({self.book_size_text}), got {top_n}"
+            )
+        return top_n
+
+    def _gating(self, payload: Mapping[str, Any]) -> GatingSpec:
+        layers = _present(payload, "gating_layers")
+        if layers is None:
+            return GatingSpec()
+        if not isinstance(layers, list):
+            raise ValueError("gating_layers must be a list of gate layers")
+        built: list[GateLayer] = []
+        for position, layer in enumerate(layers):
+            if not isinstance(layer, Mapping):
+                raise ValueError(f"gating layer {position} must be a JSON object")
+            for key in ("factor", "direction", "quantile"):
+                if key not in layer:
+                    raise ValueError(f"gating layer {position} is missing the {key!r} key")
+            # Every value travels raw except the defaults: the layer's own checks
+            # name the field and the rule, and ``int(None)`` used to report a
+            # null min_pass as "each gating layer must be a JSON object".
+            built.append(
+                GateLayer(
+                    factor=str(layer["factor"]),
+                    direction=str(layer["direction"]),
+                    quantile=layer["quantile"],
+                    min_pass=1 if layer.get("min_pass") is None else layer["min_pass"],
+                )
+            )
+        return GatingSpec(layers=tuple(built))
+
+    def _signal(self, payload: Mapping[str, Any]) -> SignalSpec:
+        raw_pairs = _present(payload, "signal_interaction_pairs") or ()
+        if isinstance(raw_pairs, (str, bytes)) or not isinstance(raw_pairs, Sequence):
+            raise ValueError("signal_interaction_pairs must be a list of [first, second, kind] triples")
+        for pair in raw_pairs:
+            # Same fail-closed rule as SignalSpec and the worker: no silent
+            # truncation of an over-long pair.
+            if not isinstance(pair, (list, tuple)) or len(pair) != 3:
+                raise ValueError("each interaction pair must be a [first, second, kind] triple")
+        blend_weights = _present(payload, "signal_blend_weights")
+        if blend_weights is not None and not isinstance(blend_weights, Mapping):
+            # Same message as SignalSpec/worker for a list-valued payload.
+            raise ValueError("blend_weights must not be empty")
+        return SignalSpec(
+            transform=_optional_text(payload, "signal_transform"),
+            transform_scale=_number_or(payload, "signal_transform_scale", 1.0),
+            transform_shift=_number_or(payload, "signal_transform_shift", 0.0),
+            winsorize_lower=_optional_number(payload, "signal_winsorize_lower"),
+            winsorize_upper=_optional_number(payload, "signal_winsorize_upper"),
+            winsorize_min_samples=_defaulted_whole(payload, "signal_winsorize_min_samples"),
+            standardize=_optional_text(payload, "signal_standardize"),
+            standardize_min_std=_defaulted_number(payload, "signal_standardize_min_std"),
+            missing_value=_optional_text(payload, "signal_missing_value"),
+            missing_max_fill_ratio=_optional_number(payload, "signal_missing_max_fill_ratio"),
+            blend_weights=_mapping(payload, "signal_blend_weights"),
+            blend_groups=_list_mapping(payload, "signal_blend_groups"),
+            blend_group_weights=_mapping(payload, "signal_blend_group_weights"),
+            blend_within_weights=_nested_mapping(payload, "signal_blend_within_weights"),
+            interaction_pairs=tuple((str(pair[0]), str(pair[1]), str(pair[2])) for pair in raw_pairs),
+            # Batch C2 signal operators (roadmap 4.6/4.7/4.12) are
+            # data-dependent configuration inputs -- deliberately absent
+            # from the prompt vocabulary (the industry map, style/risk
+            # exposures and regime states are injections the agent cannot
+            # know), but a hallucinated key still passes through and fails
+            # closed in spec validation.
+            industry_neutralize=_flag(payload, "signal_industry_neutralize", False),
+            industry_neutralize_industry_map=_mapping(payload, "signal_industry_neutralize_industry_map"),
+            industry_neutralize_method=_text(payload, "signal_industry_neutralize_method", "demean"),
+            # Raw passthrough (fact 37 discipline): int() would silently
+            # truncate 2.5 and bypass the whole-number fail-closed the
+            # canonical payload path raises.
+            industry_neutralize_min_group=_int_or(payload, "signal_industry_neutralize_min_group", 3),
+            industry_neutralize_version=_optional_text(payload, "signal_industry_neutralize_version"),
+            industry_neutralize_exposures=_nested_mapping(payload, "signal_industry_neutralize_exposures"),
+            style_neutralize=_flag(payload, "signal_style_neutralize", False),
+            style_neutralize_exposures=_nested_mapping(payload, "signal_style_neutralize_exposures"),
+            style_neutralize_min_samples=_int_or(payload, "signal_style_neutralize_min_samples", 5),
+            regime_states=_mapping(payload, "signal_regime_states"),
+            regime_factor_groups=_list_mapping(payload, "signal_regime_factor_groups"),
+            regime_lag=_int_or(payload, "signal_regime_lag", 1),
+            # Batch 6 FactorDecayMonitor (roadmap 9.5).  Raw passthrough
+            # (fact 37 discipline): the four values are whole/range
+            # checked in SignalSpec, so int()/float() here would silently
+            # truncate 2.5 and bypass the fail-closed path.
+            decay_window=_present(payload, "signal_decay_window"),
+            decay_fail_periods=_present(payload, "signal_decay_fail_periods"),
+            decay_ic_threshold=_present(payload, "signal_decay_ic_threshold"),
+            decay_scale=_present(payload, "signal_decay_scale"),
+        )
+
+    def _composition(self, payload: Mapping[str, Any]) -> CompositionSpec:
+        return CompositionSpec(
+            top_n=self._top_n(payload),
+            weighting=_text(payload, "weighting", "equal"),
+            weight_cap=_optional_number(payload, "weight_cap"),
+            weight_floor=_optional_number(payload, "weight_floor"),
+            weight_floor_allow_cash=_flag(payload, "weight_floor_allow_cash", True),
+            score_transform_kind=_optional_text(payload, "score_transform_kind"),
+            score_transform_slope=_defaulted_number(payload, "score_transform_slope"),
+            score_transform_cut=_defaulted_number(payload, "score_transform_cut"),
+            holding_buffer_entry=_optional_number(payload, "holding_buffer_entry"),
+            holding_buffer_retain=_optional_number(payload, "holding_buffer_retain"),
+            holding_buffer_max_extra=_defaulted_whole(payload, "holding_buffer_max_extra"),
+            diversity_max_correlation=_optional_number(payload, "diversity_max_correlation"),
+            industry_weight_cap=_optional_number(payload, "industry_weight_cap"),
+            industry_map=_mapping(payload, "industry_map"),
+            cash_residual_max=_optional_number(payload, "cash_residual_max"),
+            inverse_vol_window=_defaulted_whole(payload, "inverse_vol_window"),
+            inverse_vol_min=_optional_number(payload, "inverse_vol_min"),
+            inverse_vol_multiply_score=_defaulted_flag(payload, "inverse_vol_multiply_score"),
+            hierarchical_groups=_list_mapping(payload, "hierarchical_groups"),
+            hierarchical_group_weights=_mapping(payload, "hierarchical_group_weights"),
+            risk_parity_window=_defaulted_whole(payload, "risk_parity_window"),
+            risk_parity_budgets=_mapping(payload, "risk_parity_budgets"),
+            risk_parity_shrinkage_kind=_text(payload, "risk_parity_shrinkage_kind", PROMPT_DEFAULTS["risk_parity_shrinkage_kind"]),
+            risk_parity_shrinkage=_defaulted_number(payload, "risk_parity_shrinkage"),
+            risk_parity_tolerance=_defaulted_number(payload, "risk_parity_tolerance"),
+            frb_budgets=_mapping(payload, "frb_budgets"),
+            frb_exposures=_nested_mapping(payload, "frb_exposures"),
+            frb_factor_covariance=_nested_mapping(payload, "frb_factor_covariance"),
+            frb_idiosyncratic=_mapping(payload, "frb_idiosyncratic"),
+            frb_idio_max=_optional_number(payload, "frb_idio_max"),
+            frb_ridge=_number_or(payload, "frb_ridge", 0.0),
+            # Batch C3 exposure-constraint families (roadmap
+            # 6.4/6.5/6.6/6.7/6.9) are data-dependent configuration inputs
+            # -- deliberately absent from the prompt vocabulary (the
+            # benchmark weights, exposure matrices and betas are
+            # injections the agent cannot know), but a hallucinated key
+            # still passes through and fails closed in spec validation.
+            industry_deviation_max=_present(payload, "industry_deviation_max"),
+            industry_deviation_industry_map=_present(payload, "industry_deviation_industry_map"),
+            industry_deviation_exempt=_present(payload, "industry_deviation_exempt") or (),
+            industry_deviation_benchmark=_present(payload, "industry_deviation_benchmark"),
+            style_exposure_bounds=_present(payload, "style_exposure_bounds"),
+            style_exposure_matrix=_present(payload, "style_exposure_matrix"),
+            style_exposure_benchmark=_present(payload, "style_exposure_benchmark"),
+            beta_constraint_min=_present(payload, "beta_constraint_min"),
+            beta_constraint_max=_present(payload, "beta_constraint_max"),
+            beta_by_symbol=_present(payload, "beta_by_symbol"),
+            factor_exposure_bounds=_present(payload, "factor_exposure_bounds"),
+            factor_exposure_matrix=_present(payload, "factor_exposure_matrix"),
+            projection_max_iter=_int_or(payload, "projection_max_iter", 512),
+            projection_tolerance=_number_or(payload, "projection_tolerance", 1e-9),
+        )
+
+    def _backtest(self, payload: Mapping[str, Any]) -> BacktestSpec:
+        return BacktestSpec(
+            signal_lag=_defaulted_whole(payload, "signal_lag"),
+            drift_band_name=_optional_number(payload, "drift_band_name"),
+            drift_band_portfolio=_optional_number(payload, "drift_band_portfolio"),
+            drift_band_forced_days=_optional_whole(payload, "drift_band_forced_days"),
+            turnover_shrinkage=_optional_number(payload, "turnover_shrinkage"),
+            turnover_max_step=_optional_number(payload, "turnover_max_step"),
+            min_holding_days=_optional_whole(payload, "min_holding_days"),
+            # Batch 6 order layer and portfolio-risk operators.  Every key
+            # travels raw (fact 37 discipline): whole-number and range
+            # checks live in BacktestSpec.__post_init__, so a cast here
+            # would truncate a non-whole payload before the fail-closed
+            # message could fire.
+            participation_max_rate=_present(payload, "participation_max_rate"),
+            participation_max_days=_present(payload, "participation_max_days"),
+            participation_amount_window=_present(payload, "participation_amount_window"),
+            participation_unfilled=_present(payload, "participation_unfilled"),
+            lot_rounding=_defaulted_flag(payload, "lot_rounding"),
+            lot_min_notional=_present(payload, "lot_min_notional"),
+            lot_rounding_mode=_present(payload, "lot_rounding_mode"),
+            side_aware_tradability=_present(payload, "side_aware_tradability"),
+            staged_max_days=_present(payload, "staged_max_days"),
+            staged_priority=_present(payload, "staged_priority"),
+            vol_target_annual=_present(payload, "vol_target_annual"),
+            vol_target_window=_present(payload, "vol_target_window"),
+            vol_target_min_scale=_present(payload, "vol_target_min_scale"),
+            vol_target_max_scale=_present(payload, "vol_target_max_scale"),
+            drawdown_thresholds=_present(payload, "drawdown_thresholds"),
+            drawdown_confirm_days=_present(payload, "drawdown_confirm_days"),
+            drawdown_recovery=_present(payload, "drawdown_recovery"),
+            drawdown_scales=_present(payload, "drawdown_scales"),
+        )
 
     def __call__(self, context: StrategyProposalContext) -> StrategyCandidate:
         response = self.api_backend.build_messages_and_create_chat_completion(
@@ -288,7 +673,7 @@ cost or fee key.
         if not isinstance(payload, Mapping):
             raise ValueError("strategy proposal must be a JSON object")
 
-        factor_names = tuple(str(value) for value in payload.get("factor_names", []))
+        factor_names = tuple(str(value) for value in (_present(payload, "factor_names") or ()))
         if len(factor_names) != len(set(factor_names)):
             raise ValueError("strategy proposal contains duplicate factor names")
         if not self.min_factors <= len(factor_names) <= self.max_factors:
@@ -298,304 +683,17 @@ cost or fee key.
         if unknown:
             raise ValueError(f"strategy proposal invented factors: {unknown[:3]}")
 
-        top_n = int(payload.get("top_n", 0))
-        if not self.min_top_n <= top_n <= self.max_top_n:
-            raise ValueError(f"top_n must be in [{self.min_top_n}, {self.max_top_n}]")
-
-        gating_layers = payload.get("gating_layers") or []
-        if not isinstance(gating_layers, list):
-            raise ValueError("gating_layers must be a list of gate layers")
-        try:
-            gating = GatingSpec(
-                layers=tuple(
-                    GateLayer(
-                        factor=str(layer["factor"]),
-                        direction=str(layer["direction"]),
-                        quantile=float(layer["quantile"]),
-                        min_pass=int(layer.get("min_pass", 1)),
-                    )
-                    for layer in gating_layers
-                )
-            )
-        except KeyError as exc:
-            raise ValueError(f"gating layer is missing the {exc} key") from exc
-        except TypeError as exc:
-            raise ValueError("each gating layer must be a JSON object") from exc
-
-        try:
-            raw_interaction_pairs = payload.get("signal_interaction_pairs") or ()
-            for pair in raw_interaction_pairs:
-                # Same fail-closed rule as SignalSpec and the worker: no
-                # silent truncation of an over-long pair.
-                if not isinstance(pair, (list, tuple)) or len(pair) != 3:
-                    raise ValueError("each interaction pair must be a [first, second, kind] triple")
-            signal_interaction_pairs = tuple(
-                (str(pair[0]), str(pair[1]), str(pair[2])) for pair in raw_interaction_pairs
-            )
-            signal_missing_value = payload.get("signal_missing_value")
-            signal_blend_weights = payload.get("signal_blend_weights")
-            if signal_blend_weights is not None and not isinstance(signal_blend_weights, Mapping):
-                # Same message as SignalSpec/worker for a list-valued payload.
-                raise ValueError("blend_weights must not be empty")
-            signal_blend_groups = payload.get("signal_blend_groups")
-            signal_group_weights = payload.get("signal_blend_group_weights")
-            signal_within_weights = payload.get("signal_blend_within_weights")
-            signal = SignalSpec(
-                transform=None if payload.get("signal_transform") is None else str(payload["signal_transform"]),
-                transform_scale=(
-                    1.0 if payload.get("signal_transform_scale") is None else float(payload["signal_transform_scale"])
-                ),
-                transform_shift=(
-                    0.0 if payload.get("signal_transform_shift") is None else float(payload["signal_transform_shift"])
-                ),
-                winsorize_lower=(
-                    None if payload.get("signal_winsorize_lower") is None else float(payload["signal_winsorize_lower"])
-                ),
-                winsorize_upper=(
-                    None if payload.get("signal_winsorize_upper") is None else float(payload["signal_winsorize_upper"])
-                ),
-                winsorize_min_samples=int(payload.get("signal_winsorize_min_samples", 1)),
-                standardize=None if payload.get("signal_standardize") is None else str(payload["signal_standardize"]),
-                standardize_min_std=(
-                    DEFAULT_STANDARDIZE_MIN_STD
-                    if payload.get("signal_standardize_min_std") is None
-                    else float(payload["signal_standardize_min_std"])
-                ),
-                missing_value=None if signal_missing_value is None else str(signal_missing_value),
-                missing_max_fill_ratio=(
-                    None
-                    if payload.get("signal_missing_max_fill_ratio") is None
-                    else float(payload["signal_missing_max_fill_ratio"])
-                ),
-                blend_weights=(
-                    None
-                    if signal_blend_weights is None
-                    else {str(key): float(value) for key, value in signal_blend_weights.items()}
-                ),
-                blend_groups=(
-                    None
-                    if signal_blend_groups is None
-                    else {
-                        str(group): [str(factor) for factor in factors]
-                        for group, factors in signal_blend_groups.items()
-                    }
-                ),
-                blend_group_weights=(
-                    None
-                    if signal_group_weights is None
-                    else {str(key): float(value) for key, value in signal_group_weights.items()}
-                ),
-                blend_within_weights=(
-                    None
-                    if signal_within_weights is None
-                    else {
-                        str(group): {str(factor): float(weight) for factor, weight in weights.items()}
-                        for group, weights in signal_within_weights.items()
-                    }
-                ),
-                interaction_pairs=signal_interaction_pairs,
-                # Batch C2 signal operators (roadmap 4.6/4.7/4.12) are
-                # data-dependent configuration inputs -- deliberately absent
-                # from the prompt vocabulary (the industry map, style/risk
-                # exposures and regime states are injections the agent cannot
-                # know), but a hallucinated key still passes through and fails
-                # closed in spec validation.
-                industry_neutralize=bool(payload.get("signal_industry_neutralize", False)),
-                industry_neutralize_industry_map=(
-                    None
-                    if payload.get("signal_industry_neutralize_industry_map") is None
-                    else {
-                        str(symbol): str(label)
-                        for symbol, label in payload["signal_industry_neutralize_industry_map"].items()
-                    }
-                ),
-                industry_neutralize_method=str(payload.get("signal_industry_neutralize_method", "demean")),
-                # Raw passthrough (fact 37 discipline): int() would silently
-                # truncate 2.5 and bypass the whole-number fail-closed the
-                # canonical payload path raises.
-                industry_neutralize_min_group=payload.get("signal_industry_neutralize_min_group", 3),
-                industry_neutralize_version=(
-                    None
-                    if payload.get("signal_industry_neutralize_version") is None
-                    else str(payload["signal_industry_neutralize_version"])
-                ),
-                industry_neutralize_exposures=(
-                    None
-                    if payload.get("signal_industry_neutralize_exposures") is None
-                    else {
-                        str(name): {str(symbol): float(number) for symbol, number in values.items()}
-                        for name, values in payload["signal_industry_neutralize_exposures"].items()
-                    }
-                ),
-                style_neutralize=bool(payload.get("signal_style_neutralize", False)),
-                style_neutralize_exposures=(
-                    None
-                    if payload.get("signal_style_neutralize_exposures") is None
-                    else {
-                        str(name): {str(symbol): float(number) for symbol, number in values.items()}
-                        for name, values in payload["signal_style_neutralize_exposures"].items()
-                    }
-                ),
-                style_neutralize_min_samples=payload.get("signal_style_neutralize_min_samples", 5),
-                regime_states=(
-                    None
-                    if payload.get("signal_regime_states") is None
-                    else {
-                        str(date_key): str(label)
-                        for date_key, label in payload["signal_regime_states"].items()
-                    }
-                ),
-                regime_factor_groups=(
-                    None
-                    if payload.get("signal_regime_factor_groups") is None
-                    else {
-                        str(label): [str(factor) for factor in factors]
-                        for label, factors in payload["signal_regime_factor_groups"].items()
-                    }
-                ),
-                regime_lag=payload.get("signal_regime_lag", 1),
-                # Batch 6 FactorDecayMonitor (roadmap 9.5).  Raw passthrough
-                # (fact 37 discipline): the four values are whole/range
-                # checked in SignalSpec, so int()/float() here would silently
-                # truncate 2.5 and bypass the fail-closed path.
-                decay_window=payload.get("signal_decay_window"),
-                decay_fail_periods=payload.get("signal_decay_fail_periods"),
-                decay_ic_threshold=payload.get("signal_decay_ic_threshold"),
-                decay_scale=payload.get("signal_decay_scale"),
-            )
-        except (TypeError, IndexError) as exc:
-            raise ValueError(f"invalid signal DAG field in the strategy proposal: {exc}") from exc
-
         return StrategyCandidate(
             name=_safe_name(payload.get("name"), context),
             universe=self.universe,
-            composition=CompositionSpec(
-                top_n=top_n,
-                weighting=str(payload.get("weighting", "equal")),
-                weight_cap=(None if payload.get("weight_cap") is None else float(payload["weight_cap"])),
-                weight_floor=(None if payload.get("weight_floor") is None else float(payload["weight_floor"])),
-                weight_floor_allow_cash=bool(payload.get("weight_floor_allow_cash", True)),
-                score_transform_kind=(
-                    None if payload.get("score_transform_kind") is None else str(payload["score_transform_kind"])
-                ),
-                score_transform_slope=(
-                    1.0 if payload.get("score_transform_slope") is None else float(payload["score_transform_slope"])
-                ),
-                score_transform_cut=(
-                    0.0 if payload.get("score_transform_cut") is None else float(payload["score_transform_cut"])
-                ),
-                holding_buffer_entry=(
-                    None if payload.get("holding_buffer_entry") is None else float(payload["holding_buffer_entry"])
-                ),
-                holding_buffer_retain=(
-                    None if payload.get("holding_buffer_retain") is None else float(payload["holding_buffer_retain"])
-                ),
-                holding_buffer_max_extra=int(payload.get("holding_buffer_max_extra", 0)),
-                diversity_max_correlation=(
-                    None
-                    if payload.get("diversity_max_correlation") is None
-                    else float(payload["diversity_max_correlation"])
-                ),
-                industry_weight_cap=(
-                    None if payload.get("industry_weight_cap") is None else float(payload["industry_weight_cap"])
-                ),
-                industry_map=(
-                    None
-                    if payload.get("industry_map") is None
-                    else {str(symbol): str(label) for symbol, label in payload["industry_map"].items()}
-                ),
-                cash_residual_max=(
-                    None if payload.get("cash_residual_max") is None else float(payload["cash_residual_max"])
-                ),
-                inverse_vol_window=(
-                    20 if payload.get("inverse_vol_window") is None else int(payload["inverse_vol_window"])
-                ),
-                inverse_vol_min=(
-                    None if payload.get("inverse_vol_min") is None else float(payload["inverse_vol_min"])
-                ),
-                inverse_vol_multiply_score=bool(payload.get("inverse_vol_multiply_score", False)),
-                hierarchical_groups=(
-                    None
-                    if payload.get("hierarchical_groups") is None
-                    else {
-                        str(group): tuple(str(member) for member in members)
-                        for group, members in payload["hierarchical_groups"].items()
-                    }
-                ),
-                hierarchical_group_weights=(
-                    None
-                    if payload.get("hierarchical_group_weights") is None
-                    else {str(group): float(value) for group, value in payload["hierarchical_group_weights"].items()}
-                ),
-                risk_parity_window=payload.get("risk_parity_window", 60),
-                risk_parity_budgets=(
-                    None
-                    if payload.get("risk_parity_budgets") is None
-                    else {str(symbol): float(budget) for symbol, budget in payload["risk_parity_budgets"].items()}
-                ),
-                risk_parity_shrinkage_kind=str(payload.get("risk_parity_shrinkage_kind", "diagonal")),
-                risk_parity_shrinkage=(
-                    0.1 if payload.get("risk_parity_shrinkage") is None else float(payload["risk_parity_shrinkage"])
-                ),
-                risk_parity_tolerance=(
-                    1e-8 if payload.get("risk_parity_tolerance") is None else float(payload["risk_parity_tolerance"])
-                ),
-                frb_budgets=(
-                    None
-                    if payload.get("frb_budgets") is None
-                    else {str(factor): float(budget) for factor, budget in payload["frb_budgets"].items()}
-                ),
-                frb_exposures=(
-                    None
-                    if payload.get("frb_exposures") is None
-                    else {
-                        str(name): {str(symbol): float(number) for symbol, number in values.items()}
-                        for name, values in payload["frb_exposures"].items()
-                    }
-                ),
-                frb_factor_covariance=(
-                    None
-                    if payload.get("frb_factor_covariance") is None
-                    else {
-                        str(name): {str(symbol): float(number) for symbol, number in values.items()}
-                        for name, values in payload["frb_factor_covariance"].items()
-                    }
-                ),
-                frb_idiosyncratic=(
-                    None
-                    if payload.get("frb_idiosyncratic") is None
-                    else {str(symbol): float(variance) for symbol, variance in payload["frb_idiosyncratic"].items()}
-                ),
-                frb_idio_max=None if payload.get("frb_idio_max") is None else float(payload["frb_idio_max"]),
-                frb_ridge=(0.0 if payload.get("frb_ridge") is None else float(payload["frb_ridge"])),
-                # Batch C3 exposure-constraint families (roadmap
-                # 6.4/6.5/6.6/6.7/6.9) are data-dependent configuration inputs
-                # -- deliberately absent from the prompt vocabulary (the
-                # benchmark weights, exposure matrices and betas are
-                # injections the agent cannot know), but a hallucinated key
-                # still passes through and fails closed in spec validation.
-                industry_deviation_max=payload.get("industry_deviation_max"),
-                industry_deviation_industry_map=payload.get("industry_deviation_industry_map"),
-                industry_deviation_exempt=payload.get("industry_deviation_exempt") or (),
-                industry_deviation_benchmark=payload.get("industry_deviation_benchmark"),
-                style_exposure_bounds=payload.get("style_exposure_bounds"),
-                style_exposure_matrix=payload.get("style_exposure_matrix"),
-                style_exposure_benchmark=payload.get("style_exposure_benchmark"),
-                beta_constraint_min=payload.get("beta_constraint_min"),
-                beta_constraint_max=payload.get("beta_constraint_max"),
-                beta_by_symbol=payload.get("beta_by_symbol"),
-                factor_exposure_bounds=payload.get("factor_exposure_bounds"),
-                factor_exposure_matrix=payload.get("factor_exposure_matrix"),
-                projection_max_iter=payload.get("projection_max_iter", 512),
-                projection_tolerance=payload.get("projection_tolerance", 1e-9),
-            ),
-            signal=signal,
-            gating=gating,
+            composition=self._composition(payload),
+            signal=self._signal(payload),
+            gating=self._gating(payload),
             # Candidate-pool filters (roadmap section 3) are configuration
             # inputs, not agent-selectable parameters: deliberately absent
             # from the prompt vocabulary, but a hallucinated ``universe_rules``
             # key is still passed through and fails closed in spec validation.
-            universe_rules=None if payload.get("universe_rules") is None else UniverseSpec.from_payload(
+            universe_rules=None if _present(payload, "universe_rules") is None else UniverseSpec.from_payload(
                 dict(payload["universe_rules"])
             ),
             # The order-layer market panels (roadmap 8.6-8.9) are data
@@ -604,56 +702,13 @@ cost or fee key.
             # ExecutionDataSpec when malformed.
             execution_data=(
                 None
-                if payload.get("execution_data") is None
+                if _present(payload, "execution_data") is None
                 else ExecutionDataSpec.from_payload(dict(payload["execution_data"]))
             ),
             factor_names=factor_names,
-            rule=str(payload.get("rule", "cross-sectional rank blend")).strip(),
-            hypothesis=str(payload.get("hypothesis", "")).strip(),
-            backtest=BacktestSpec(
-                signal_lag=int(payload.get("signal_lag", 1)),
-                drift_band_name=(
-                    None if payload.get("drift_band_name") is None else float(payload["drift_band_name"])
-                ),
-                drift_band_portfolio=(
-                    None if payload.get("drift_band_portfolio") is None else float(payload["drift_band_portfolio"])
-                ),
-                drift_band_forced_days=(
-                    None if payload.get("drift_band_forced_days") is None else int(payload["drift_band_forced_days"])
-                ),
-                turnover_shrinkage=(
-                    None if payload.get("turnover_shrinkage") is None else float(payload["turnover_shrinkage"])
-                ),
-                turnover_max_step=(
-                    None if payload.get("turnover_max_step") is None else float(payload["turnover_max_step"])
-                ),
-                min_holding_days=(
-                    None if payload.get("min_holding_days") is None else int(payload["min_holding_days"])
-                ),
-                # Batch 6 order layer and portfolio-risk operators.  Every key
-                # travels raw (fact 37 discipline): whole-number and range
-                # checks live in BacktestSpec.__post_init__, so int()/float()
-                # here would truncate a non-whole payload before the
-                # fail-closed message could fire.
-                participation_max_rate=payload.get("participation_max_rate"),
-                participation_max_days=payload.get("participation_max_days"),
-                participation_amount_window=payload.get("participation_amount_window"),
-                participation_unfilled=payload.get("participation_unfilled"),
-                lot_rounding=payload.get("lot_rounding", False),
-                lot_min_notional=payload.get("lot_min_notional"),
-                lot_rounding_mode=payload.get("lot_rounding_mode"),
-                side_aware_tradability=payload.get("side_aware_tradability"),
-                staged_max_days=payload.get("staged_max_days"),
-                staged_priority=payload.get("staged_priority"),
-                vol_target_annual=payload.get("vol_target_annual"),
-                vol_target_window=payload.get("vol_target_window"),
-                vol_target_min_scale=payload.get("vol_target_min_scale"),
-                vol_target_max_scale=payload.get("vol_target_max_scale"),
-                drawdown_thresholds=payload.get("drawdown_thresholds"),
-                drawdown_confirm_days=payload.get("drawdown_confirm_days"),
-                drawdown_recovery=payload.get("drawdown_recovery"),
-                drawdown_scales=payload.get("drawdown_scales"),
-            ),
+            rule=str(_present(payload, "rule") or "cross-sectional rank blend").strip(),
+            hypothesis=str(_present(payload, "hypothesis") or "").strip(),
+            backtest=self._backtest(payload),
             metadata={
                 "proposal_backend": "rdagent_llm",
                 "epoch_id": context.epoch_id,
@@ -662,3 +717,29 @@ cost or fee key.
                 "working_set_id": context.working_set.working_set_id,
             },
         )
+
+
+def _flag(payload: Mapping[str, Any], key: str, default: bool) -> bool:
+    """A boolean field that is absent from the prompt vocabulary.
+
+    These keys are injections rather than model choices, so a null reads as the
+    default and a non-boolean fails closed with the field named.
+    """
+
+    value = _present(payload, key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean, got {value!r}")
+    return value
+
+
+def _int_or(payload: Mapping[str, Any], key: str, default: int) -> Any:
+    """A whole-number field outside the prompt vocabulary, passed through raw.
+
+    ``None`` takes the default; anything else travels untouched so the spec's
+    own whole-number check speaks (a cast here would truncate 2.5 silently).
+    """
+
+    value = _present(payload, key)
+    return default if value is None else value

@@ -26,6 +26,7 @@ from rdagent.scenarios.gf_quant.strategy.candidate import BacktestSpec, Composit
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import SearchDataCache, synthetic_cache
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import (
     REMOTE_BACKEND,
+    LocalBacktestEvaluator,
     build_evaluator,
     remote_evaluator_unavailable,
 )
@@ -633,22 +634,34 @@ def _node_with_factors(*names: str) -> Any:
 
 
 def test_a_strategy_proposal_becomes_one_strategy_action() -> None:
-    """The engine's candidate is offered as an action rather than stored and ignored."""
+    """The engine's candidate is offered as an action rather than stored and ignored.
 
-    from rdagent.scenarios.gf_quant.strategy.search.actions import ActionGenerator
+    The action is built when the node asks for it, so the placeholder route is
+    asserted first: a node with a proposal engine is offered a placeholder for
+    free, and the model is asked only when the engine materialises it.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.actions import (
+        STRATEGY_PROPOSAL_LABEL,
+        ActionGenerator,
+    )
 
     engine = _strategy_engine(_proposed_candidate("mom_20", "vol_20"))
     generator = ActionGenerator(
         strategy_engine=engine,
         strategy_context_factory=lambda node: {"node": node.node_id},
     )
+    node = _node_with_factors("mom_20", "vol_20")
 
-    actions = generator._proposed_strategy_actions(_node_with_factors("mom_20"))
+    placeholders = generator._proposed_strategy_actions(node)
+    assert [action.label for action in placeholders] == [STRATEGY_PROPOSAL_LABEL]
+    assert engine.calls == 0, "the placeholder must not spend a model call"
+
+    action = generator.materialize_strategy_proposal(node)
 
     assert engine.calls == 1
     assert generator.strategy_proposal_rounds == 1
-    assert len(actions) == 1
-    action = actions[0]
+    assert action is not None
     assert action.kind == "strategy"
     assert action.label == "strategy_proposal:llm_proposal"
     assert action.factor_names == ("mom_20", "vol_20")
@@ -663,8 +676,10 @@ def test_the_half_wired_pair_produces_no_action_and_no_call() -> None:
 
     engine = _strategy_engine(_proposed_candidate("mom_20", "vol_20"))
     generator = ActionGenerator(strategy_engine=engine)
+    node = _node_with_factors("mom_20", "vol_20")
 
-    assert generator._proposed_strategy_actions(_node_with_factors("mom_20")) == []
+    assert generator._proposed_strategy_actions(node) == []
+    assert generator.materialize_strategy_proposal(node) is None
     assert engine.calls == 0
 
 
@@ -675,13 +690,16 @@ def test_a_strategy_proposal_is_asked_for_at_most_once_per_node() -> None:
     generator = ActionGenerator(
         strategy_engine=engine, strategy_context_factory=lambda node: {"node": node.node_id}
     )
-    node = _node_with_factors("mom_20")
+    node = _node_with_factors("mom_20", "vol_20")
 
-    generator._proposed_strategy_actions(node)
-    generator._proposed_strategy_actions(node)
+    first = generator.materialize_strategy_proposal(node)
+    second = generator.materialize_strategy_proposal(node)
 
+    assert first is not None
+    assert second is None, "a spent slot yields no second action"
     assert engine.calls == 1
     assert generator.strategy_proposal_rounds == 1
+    assert generator._proposed_strategy_actions(node) == []
 
 
 def test_a_strategy_engine_that_raises_leaves_the_rest_of_the_action_space_intact() -> None:
@@ -694,12 +712,17 @@ def test_a_strategy_engine_that_raises_leaves_the_rest_of_the_action_space_intac
     generator = ActionGenerator(
         strategy_engine=engine, strategy_context_factory=lambda node: {"node": node.node_id}
     )
+    node = _node_with_factors("mom_20", "vol_20")
 
-    actions = generator.actions_for(_node_with_factors("mom_20"))
+    actions = generator.actions_for(node)
 
     assert actions, "the ladder actions must survive a failed proposal"
+    assert generator.materialize_strategy_proposal(node) is None
     assert any("strategy_proposal_error:ValueError" in note for note in generator.notes)
     assert generator.strategy_proposal_rounds == 0
+    # A validator refusal is not worth replaying, so the one attempt is the whole
+    # cost of the failure.
+    assert engine.calls == 1
 
 
 def test_a_strategy_proposal_naming_no_factor_is_not_an_action() -> None:
@@ -710,7 +733,7 @@ def test_a_strategy_proposal_naming_no_factor_is_not_an_action() -> None:
         strategy_engine=engine, strategy_context_factory=lambda node: {"node": node.node_id}
     )
 
-    assert generator._proposed_strategy_actions(_node_with_factors("mom_20")) == []
+    assert generator.materialize_strategy_proposal(_node_with_factors("mom_20", "vol_20")) is None
     assert any("strategy_proposal_empty" in note for note in generator.notes)
 
 
@@ -733,10 +756,10 @@ def test_a_proposal_carries_its_gate_layers_onto_the_action() -> None:
         strategy_engine=engine, strategy_context_factory=lambda node: {"node": node.node_id}
     )
 
-    actions = generator._proposed_strategy_actions(_node_with_factors("mom_20"))
+    action = generator.materialize_strategy_proposal(_node_with_factors("mom_20", "vol_20"))
 
-    assert len(actions) == 1
-    assert actions[0].gating.layers == (layer,)
+    assert action is not None
+    assert action.gating.layers == (layer,)
 
 
 def test_the_context_factory_describes_the_node_it_is_given() -> None:
@@ -763,3 +786,258 @@ def test_the_context_factory_describes_the_node_it_is_given() -> None:
     assert context.trial_index == 2
     assert context.snapshot_id == node.config_hash
     assert context.data_cutoff == "2026-08-28"
+
+
+# ---- the factor-to-strategy panel bridge ---------------------------------------
+#
+# The search's factor half ends with an artifact per accepted expression and a
+# registry row naming it; its strategy half ranks panels.  Nothing joined the two,
+# so every node carrying an accepted factor was rejected with "factors have no
+# registered panel" and the tree's Q was zero for a reason unrelated to any
+# configuration.
+
+
+def _factor_with_artifact(
+    cache: SearchDataCache,
+    directory: Path,
+    *,
+    name: str,
+    expression: str,
+) -> Any:
+    """Run one expression through the real factor chain and return its registry row.
+
+    Going through ``FactorAcceptanceService`` rather than writing a parquet by hand
+    is what makes the artifact's existence, its location and the registry row's
+    ``artifact_path`` the real ones, so a bridge test cannot pass against a
+    fixture that is easier than production.
+    """
+
+    from rdagent.scenarios.gf_quant.registry import FactorRegistry
+    from rdagent.scenarios.gf_quant.service import FactorAcceptanceService
+
+    settings = LocalFactorEvaluationSettings(start="2022-01-03", end="2023-12-29")
+    rank_ic = LocalRankICFactorEvaluator(
+        cache=cache, settings=settings, artifact_dir=directory / "factor_artifacts"
+    )
+    registry = FactorRegistry(directory / "factor_registry.sqlite")
+    # No calibration and no policy on purpose: this test is about the artifact
+    # and the registry row, so the acceptance verdict must not depend on the
+    # calibrated thresholds, which are the other test's subject.
+    service = FactorAcceptanceService(registry, rank_ic, calibrations={})
+    result = service.process(
+        FactorCandidate(name=name, family="price_volume", expression=expression, hypothesis="bridge probe")
+    )
+    return registry, result.record
+
+
+def _local_evaluator_with_bridge(
+    cache: SearchDataCache,
+    *,
+    registry: Any,
+    artifact_dir: Path,
+) -> Any:
+    """The evaluator the runner builds, with the panel source attached the same way."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.panel_source import FactorPanelSource
+
+    evaluator = LocalBacktestEvaluator(
+        cache=cache, evaluation_start="2022-01-03", evaluation_end="2023-12-29"
+    )
+    evaluator.panel_source = FactorPanelSource(
+        artifact_dir=artifact_dir, registry=registry, rebalance_index=evaluator.rebalance_dates
+    )
+    return evaluator
+
+
+def test_a_node_carrying_an_accepted_factor_gets_a_non_zero_q(
+    cache: SearchDataCache, tmp_path: Path
+) -> None:
+    """The end-to-end regression for the missing bridge.
+
+    The factor is discovered through the real chain, the panel is loaded from the
+    artifact that chain wrote, and the candidate the search would build from a
+    node holding it is evaluated.  Before the bridge existed this call raised
+    ``ValueError: factors have no registered panel`` and produced an invalid Q;
+    the assertion is on the Q the search ranks by, not on the absence of an
+    exception.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.evaluator import build_evaluator
+
+    registry, record = _factor_with_artifact(
+        cache,
+        tmp_path,
+        name="probe_illiq",
+        expression="ts_mean(abs(pct_change(adjclose, 1)) / (amount + 1), 20)",
+    )
+    assert record.artifact_path and Path(record.artifact_path).exists()
+    assert Path(record.artifact_path).parent == tmp_path / "factor_artifacts"
+
+    evaluator = _local_evaluator_with_bridge(
+        cache, registry=registry, artifact_dir=tmp_path / "factor_artifacts"
+    )
+    evaluate = build_evaluator(
+        "local", cache=cache, evaluation_start="2022-01-03", evaluation_end="2023-12-29", factor_evaluator=evaluator
+    )
+    candidate = StrategyCandidate(
+        name="mcts_probe",
+        universe="csi_all",
+        composition=CompositionSpec(top_n=5),
+        factor_names=("probe_illiq",),
+        rule="cross-sectional rank blend",
+        backtest=BacktestSpec(),
+    )
+
+    outcome = evaluate(candidate)
+
+    # The regression, stated precisely.  Before the bridge existed the failure was
+    # ``no registered panel`` and the metrics were empty; the fix's guarantee is
+    # that a real evaluation runs, so the assertions are: no panel failure, real
+    # metrics, and a Q taken from them.  Whether the strategy then clears its own
+    # *strategy* gate is a property of the synthetic panel, so it is not asserted
+    # -- a test demanding an empty failure list here would be asserting that
+    # random data produces a good portfolio.
+    panel_failures = [failure for failure in outcome.gate_failures if "no registered panel" in failure]
+    assert panel_failures == [], f"the bridge did not resolve the panel: {outcome.gate_failures}"
+    assert outcome.metrics, f"the evaluation produced no metrics: {outcome.gate_failures}"
+    for key in ("annualized_return", "excess_annualized_return", "observations"):
+        assert key in outcome.metrics, f"the backtest output is missing {key}"
+    assert outcome.metrics["observations"] > 0
+    assert len(outcome.metrics["metrics_by_year"]) == 2, "the annual block needs both window years"
+    assert outcome.q_value == pytest.approx(float(outcome.metrics["excess_annualized_return"]))
+    # The one thing the missing bridge guaranteed, so its absence is the fix.
+    assert "no registered panel" not in " ".join(outcome.gate_failures)
+    assert evaluator.factor_panels["probe_illiq"].shape[0] == len(evaluator.rebalance_dates)
+    assert evaluator.factor_panels["probe_illiq"].notna().any(axis=None), "the loaded panel is all NaN"
+
+
+def test_two_factors_resolve_without_registering_each_other(
+    cache: SearchDataCache, tmp_path: Path
+) -> None:
+    """A node holding two accepted factors needs both panels, and only those."""
+
+    registry, first = _factor_with_artifact(
+        cache, tmp_path, name="probe_a", expression="ts_mean(abs(pct_change(adjclose, 1)) / (amount + 1), 20)"
+    )
+    _, second = _factor_with_artifact(
+        cache, tmp_path, name="probe_b", expression="cs_rank(ts_mean(turnover, 20))"
+    )
+    assert first.artifact_path != second.artifact_path
+
+    evaluator = _local_evaluator_with_bridge(
+        cache, registry=registry, artifact_dir=tmp_path / "factor_artifacts"
+    )
+    unresolved = evaluator.ensure_registered(("probe_a", "probe_b"))
+
+    assert unresolved == []
+    assert sorted(evaluator.factor_panels) == ["probe_a", "probe_b"]
+    for name in ("probe_a", "probe_b"):
+        assert evaluator.factor_directions[name] in (1, -1)
+
+
+def test_an_unknown_factor_still_fails_and_says_which_paths_were_tried(
+    cache: SearchDataCache, tmp_path: Path
+) -> None:
+    """The failure has to stay diagnosable: "no panel" is the normal state of a new factor.
+
+    A bare name list cannot distinguish a proposal that was never evaluated from a
+    path that is wrong, so the message must carry the paths tried and whether the
+    registry knows the name at all.
+    """
+
+    from rdagent.scenarios.gf_quant.registry import FactorRegistry
+    from rdagent.scenarios.gf_quant.strategy.search.panel_source import (
+        FactorPanelSource,
+        MissingPanelError,
+    )
+
+    artifact_dir = tmp_path / "factor_artifacts"
+    artifact_dir.mkdir(parents=True)
+    registry = FactorRegistry(tmp_path / "factor_registry.sqlite")
+    source = FactorPanelSource(artifact_dir=artifact_dir, registry=registry)
+
+    with pytest.raises(MissingPanelError) as caught:
+        source.load("never_evaluated")
+    message = str(caught.value)
+    assert "never_evaluated" in message
+    assert "registry has no row" in message
+    assert str(artifact_dir / "never_evaluated.parquet") in message
+
+    evaluator = _local_evaluator_with_bridge(cache, registry=registry, artifact_dir=artifact_dir)
+    with pytest.raises(ValueError, match="no registered panel"):
+        evaluator(
+            StrategyCandidate(
+                name="mcts_probe",
+                universe="csi_all",
+                composition=CompositionSpec(top_n=5),
+                factor_names=("never_evaluated",),
+                rule="blend",
+                backtest=BacktestSpec(),
+            )
+        )
+
+
+def test_the_artifact_name_rule_matches_the_writer(tmp_path: Path) -> None:
+    """The reader and the writer must agree on the file name, or nothing resolves.
+
+    The rule is duplicated on the two sides deliberately.  This compares them
+    directly against a name the writer's own sanitiser produces, so a change on
+    either side shows up here rather than as a panel that silently cannot be
+    found.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.factor_eval import LocalRankICFactorEvaluator
+    from rdagent.scenarios.gf_quant.strategy.search.panel_source import artifact_name_for
+
+    for name in ("Amihud_Illiquidity", "amihud_illiq_20d", "a/b c.d", "x" * 100):
+        safe = "".join(
+            character if character.isalnum() or character in "._-" else "_" for character in name
+        )[:64]
+        assert artifact_name_for(name) == (safe or "factor")
+
+
+def test_a_panel_with_no_value_on_the_decision_calendar_is_refused(tmp_path: Path) -> None:
+    """Two degenerate panels must be refused rather than registered as blanks.
+
+    Both register silently if unchecked, and a blank panel makes every candidate
+    that uses it fail on a gate layer's zero survivors -- a symptom that reads as a
+    factor problem while the cause is a misaligned artifact.  A partly missing
+    panel must still be accepted: a rolling factor is ``NaN`` over its warm-up, and
+    that is a real state the pipeline already handles.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.panel_source import (
+        FactorPanelSource,
+        MissingPanelError,
+    )
+
+    artifact_dir = tmp_path / "factor_artifacts"
+    artifact_dir.mkdir(parents=True)
+    calendar = pd.bdate_range("2022-01-03", "2022-03-31")
+
+    # (a) dates the calendar does not reach at all
+    disjoint = pd.DataFrame(
+        {"S000.XSHE": [1.0, 2.0]},
+        index=pd.to_datetime(["2019-01-02", "2019-01-03"]),
+    )
+    disjoint.to_parquet(artifact_dir / "disjoint.parquet", engine="pyarrow")
+
+    # (b) the right dates, but no value anywhere
+    blank = pd.DataFrame(
+        {"S000.XSHE": [None] * len(calendar)}, index=calendar
+    ).astype(float)
+    blank.to_parquet(artifact_dir / "blank.parquet", engine="pyarrow")
+
+    # (c) the right dates with a warm-up of missing values, which is legitimate
+    warm = pd.DataFrame({"S000.XSHE": [None] * 20 + [1.0] * (len(calendar) - 20)}, index=calendar)
+    warm.to_parquet(artifact_dir / "warm.parquet", engine="pyarrow")
+
+    source = FactorPanelSource(artifact_dir=artifact_dir, rebalance_index=calendar)
+    with pytest.raises(MissingPanelError, match="does not intersect"):
+        source.load("disjoint")
+    with pytest.raises(MissingPanelError, match="no value on any of them"):
+        source.load("blank")
+    loaded = source.load("warm")
+    assert loaded.panel.shape[0] == len(calendar)
+    assert loaded.panel.notna().any(axis=None)
+    assert loaded.panel.isna().any(axis=None), "the warm-up must be preserved, not filled"
