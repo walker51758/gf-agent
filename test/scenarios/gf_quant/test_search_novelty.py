@@ -1,0 +1,524 @@
+"""The memory table and the strict deduplication over it.
+
+Two things are being pinned, and only one of them is about the model.
+
+The first is the *schema*: three statuses, two verdicts, no variants.  A table
+that quietly grew a ``variant`` row would let a renamed holding period look like
+a new branch, which is exactly the inflation plan 7.3 step 5 refuses.
+
+The second is the *fail-closed* contract.  A judge that returns garbage, times
+out, or names a neighbour it was never shown cannot make an intuition look
+novel.  Every one of those cases is tested by asserting the draft is treated as
+a duplicate and either rewritten or dropped.
+
+No test touches the network: the judge is a scripted callable.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from rdagent.scenarios.gf_quant.strategy.search.intuition import Intuition, parse_intuitions
+from rdagent.scenarios.gf_quant.strategy.search.novelty import (
+    NEIGHBOUR_COUNT,
+    STATUS_PROPOSED,
+    STATUS_REJECTED,
+    STATUS_SELECTED,
+    STATUSES,
+    VERDICT_DUPLICATE,
+    VERDICT_NOVEL,
+    VERDICTS,
+    IntuitionMemory,
+    Neighbour,
+    NoveltyAgent,
+    bigram_similarity,
+    default_memory_path,
+    judge_prompt,
+    nearest_neighbours,
+    parse_judgements,
+    retrieval_score,
+)
+
+
+def _payload(index: int, *, tags: list[str] | None = None, title: str | None = None) -> dict[str, object]:
+    return {
+        "title": title or f"第{index}号直觉：存货周转与毛利率背离",
+        "thesis": f"第{index}号论点：库存上升而毛利率下滑时，分析师下修往往滞后一个季度。",
+        "mechanism": f"分析师跟踪存在时滞，库存上升的公司不会立刻被下调预期。序号{index}",
+        "mechanism_tags": tags if tags is not None else ["inventory_cycle", "info_diffusion"],
+        "signal_source": "财务报表与价格",
+        "signal_horizon_days": 60,
+        "universe": "全部 A 股",
+        "direction": "long_short",
+        "failure_mode": "库存上升样本里下修与毛利率下滑同时发生即为反证。",
+    }
+
+
+def _drafts(count: int = 5, *, tags: list[str] | None = None) -> tuple[Intuition, ...]:
+    return parse_intuitions(json.dumps([_payload(index, tags=tags) for index in range(count)], ensure_ascii=False))
+
+
+def _rewrite_draft() -> Intuition:
+    """A rewrite of draft 0 that is genuinely another idea.
+
+    Distinct title and mechanism, so the id cannot collide with any of the five
+    drafts -- an id collision would be read by the agent as "the same idea came
+    back" and drop the slot for the wrong reason.
+    """
+
+    payload = _payload(0)
+    payload["title"] = "限电窗口下的高耗能行业毛利压缩"
+    payload["thesis"] = "限电政策集中在下半年落地时，高耗能企业的产量与毛利先于分析师下调出现压缩。"
+    payload["mechanism"] = "政策冲击沿着用电成本传导，卖方对产能利用率的修订滞后于公告。"
+    payload["mechanism_tags"] = ["policy_and_regulation", "seasonality"]
+    payload["signal_source"] = "行业用电与财务报表"
+    (draft,) = parse_intuitions(json.dumps([payload], ensure_ascii=False))
+    return draft
+
+
+def _memory(tmp_path) -> IntuitionMemory:
+    return IntuitionMemory(tmp_path / "intuitions.sqlite")
+
+
+class _Judge:
+    """Scripted judge: one response per call, prompts recorded."""
+
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = list(responses)
+        self.prompts: list[str] = []
+
+    def create(self, *, user_prompt: str, system_prompt: str) -> str:
+        self.prompts.append(user_prompt)
+        if not self.responses:
+            raise AssertionError("judge called more times than scripted")
+        return self.responses.pop(0)
+
+
+def _judge_json(verdicts: list[tuple[str, str]]) -> str:
+    return json.dumps(
+        [
+            {"intuition_id": iid, "verdict": verdict, "nearest_id": verdict == "duplicate" and "int_000" or "", "reason": "r", "steer": "s"}
+            for iid, verdict in verdicts
+        ],
+        ensure_ascii=False,
+    )
+
+
+# --- the schema -------------------------------------------------------------
+
+
+def test_status_and_verdict_are_closed_enumerations_without_a_variant() -> None:
+    assert STATUSES == ("proposed", "selected", "rejected")
+    assert "variant" not in STATUSES
+    assert VERDICTS == ("duplicate", "novel")
+
+
+def test_store_round_trips_every_plan_field(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    (draft,) = _drafts(1)
+    memory.record(draft, run_id="run1", status=STATUS_PROPOSED, verdict=VERDICT_NOVEL)
+    memory.write_branch_result(draft.intuition_id, best_q=0.031, gate_passed=True)
+
+    rows = memory.rows()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["intuition_id"] == draft.intuition_id
+    assert row["run_id"] == "run1"
+    assert row["title"] == draft.title
+    assert row["thesis"] == draft.thesis
+    assert row["mechanism"] == draft.mechanism
+    assert json.loads(row["mechanism_tags"]) == list(draft.mechanism_tags)
+    assert row["signal_source"] == draft.signal_source
+    assert row["signal_horizon_days"] == 60
+    assert row["universe"] == draft.universe
+    assert row["direction"] == "long_short"
+    assert row["status"] == "proposed"
+    assert row["verdict"] == "novel"
+    assert row["best_q"] == pytest.approx(0.031)
+    assert row["gate_passed"] == 1
+    assert row["created_at"]
+    memory.close()
+
+
+def test_store_survives_reopening(tmp_path) -> None:
+    path = tmp_path / "intuitions.sqlite"
+    (draft,) = _drafts(1)
+    with IntuitionMemory(path) as memory:
+        memory.record(draft, run_id="run1")
+    with IntuitionMemory(path) as memory:
+        assert memory.count() == 1
+        assert memory.recent_history()[0].title == draft.title
+
+
+def test_sqlite_refuses_a_status_outside_the_closed_set(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    memory.connect()
+    with pytest.raises(sqlite3.IntegrityError):
+        memory._connection.execute(  # noqa: SLF001 - the constraint is the subject
+            "INSERT INTO intuitions (intuition_id, run_id, created_at, title, thesis, mechanism, mechanism_tags,"
+            " signal_source, signal_horizon_days, universe, direction, status, nearest_id, verdict)"
+            " VALUES ('x','r','now','t','a long enough thesis','m','[]','s',1,'u','long_short','variant','','novel')"
+        )
+    memory.close()
+
+
+def test_python_writer_refuses_an_unknown_status_or_verdict(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    (draft,) = _drafts(1)
+    with pytest.raises(ValueError):
+        memory.record(draft, run_id="run1", status="variant")
+    with pytest.raises(ValueError):
+        memory.record(draft, run_id="run1", verdict="maybe")
+    memory.close()
+
+
+def test_default_path_is_under_the_ignored_memory_directory() -> None:
+    path = default_memory_path()
+    assert path.name == "intuitions.sqlite"
+    assert path.parent.name == "intuition_memory"
+    assert "git_ignore_folder" in path.parts
+
+
+# --- retrieval --------------------------------------------------------------
+
+
+def _neighbour(index: int, tags: list[str], *, title: str = "") -> Neighbour:
+    return Neighbour(
+        intuition_id=f"int_{index:03d}",
+        title=title or f"历史直觉{index}",
+        thesis="库存与毛利的关系",
+        mechanism="机制说明",
+        mechanism_tags=tuple(tags),
+        signal_source="财务报表",
+        signal_horizon_days=60,
+        universe="全部 A 股",
+        direction="long_short",
+        status="proposed",
+        score=0.0,
+    )
+
+
+def test_retrieval_ranks_tag_overlap_first() -> None:
+    pool = (
+        _neighbour(0, ["inventory_cycle", "info_diffusion"]),  # exact tag match
+        _neighbour(1, ["seasonality"]),  # no overlap
+        _neighbour(2, ["inventory_cycle"]),  # partial overlap
+    )
+    ranked = nearest_neighbours(["inventory_cycle", "info_diffusion"], "存货周转", pool)
+    assert [row.intuition_id for row in ranked][:2] == ["int_000", "int_002"]
+    assert ranked[0].score > ranked[1].score
+
+
+def test_retrieval_fills_the_rest_with_bigram_similarity() -> None:
+    pool = (
+        _neighbour(0, ["seasonality"], title="存货周转与毛利率背离"),
+        _neighbour(1, ["seasonality"], title="换手率与流动性溢价"),
+    )
+    ranked = nearest_neighbours(["inventory_cycle"], "存货周转与毛利率背离", pool)
+    assert ranked[0].intuition_id == "int_000"
+    assert ranked[0].score > ranked[1].score
+
+
+def test_retrieval_honours_the_five_row_limit() -> None:
+    pool = tuple(_neighbour(index, ["inventory_cycle"]) for index in range(9))
+    ranked = nearest_neighbours(["inventory_cycle"], "存货", pool)
+    assert len(ranked) == NEIGHBOUR_COUNT == 5
+
+
+def test_retrieval_order_is_stable_for_equal_scores() -> None:
+    pool = tuple(_neighbour(index, ["inventory_cycle"]) for index in range(4))
+    first = [row.intuition_id for row in nearest_neighbours(["inventory_cycle"], "存货", pool)]
+    second = [row.intuition_id for row in nearest_neighbours(["inventory_cycle"], "存货", pool)]
+    assert first == second == sorted(first)
+
+
+def test_bigram_similarity_is_symmetric_and_bounded() -> None:
+    assert bigram_similarity("存货周转", "存货周转") == pytest.approx(1.0)
+    assert bigram_similarity("存货周转", "完全不同的东西") == pytest.approx(0.0)
+    assert bigram_similarity("存货周转", "存货") == pytest.approx(bigram_similarity("存货", "存货周转"))
+
+
+def test_tag_match_outweighs_shared_wording() -> None:
+    tags_only = _neighbour(0, ["inventory_cycle"])
+    words_only = _neighbour(1, [], title="存货周转  与毛利  ւ")
+    assert retrieval_score(["inventory_cycle"], "完全无关", tags_only) > retrieval_score(
+        ["inventory_cycle"], "存货周转与毛利", words_only
+    )
+
+
+# --- the judge --------------------------------------------------------------
+
+
+def test_judge_prompt_shows_drafts_peers_and_recall() -> None:
+    drafts = _drafts(2)
+    recall = {drafts[0].intuition_id: (_neighbour(0, ["inventory_cycle"]),), drafts[1].intuition_id: ()}
+    pairs = {drafts[0].intuition_id: {drafts[1].intuition_id}, drafts[1].intuition_id: {drafts[0].intuition_id}}
+    prompt = judge_prompt(drafts, recall, pairs)
+    assert drafts[0].title in prompt
+    assert "int_000" in prompt
+    assert drafts[1].intuition_id in prompt
+    assert "duplicate" in prompt and "novel" in prompt
+
+
+def test_parse_judgements_accepts_a_bare_array_and_a_wrapped_object() -> None:
+    array = json.dumps([{"intuition_id": "a", "verdict": "novel"}])
+    assert set(parse_judgements(array)) == {"a"}
+    wrapped = json.dumps({"judgements": [{"intuition_id": "b", "verdict": "duplicate"}]})
+    assert set(parse_judgements(wrapped)) == {"b"}
+
+
+def test_parse_judgements_rejects_garbage() -> None:
+    for response in ("", "nope", json.dumps({"x": 1}), json.dumps([{"verdict": "novel"}])):
+        with pytest.raises(Exception):
+            parse_judgements(response)
+
+
+# --- the round intake -------------------------------------------------------
+
+
+def _agent(memory, judge: _Judge, regenerate=None, run_id: str = "run1") -> NoveltyAgent:
+    return NoveltyAgent(memory, client=judge, regenerate=regenerate or (lambda draft: None), run_id=run_id)
+
+
+def test_all_novel_drafts_are_accepted_and_stored_as_proposed(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(5)
+    judge = _Judge([_judge_json([(draft.intuition_id, "novel") for draft in drafts])])
+    outcome = _agent(memory, judge).ensure_novel(drafts)
+    assert outcome.count == 5
+    assert outcome.dropped_slots == 0
+    assert {row["status"] for row in memory.rows()} == {STATUS_PROPOSED}
+    assert {row["verdict"] for row in memory.rows()} == {VERDICT_NOVEL}
+    memory.close()
+
+
+def test_a_duplicate_is_rewritten_once_and_the_rewrite_is_accepted(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(5)
+    original, replacement = drafts[0], _rewrite_draft()
+    judge = _Judge(
+        [
+            # first pass: draft 0 is a duplicate, the rest are novel
+            _judge_json([(draft.intuition_id, "duplicate" if draft.intuition_id == original.intuition_id else "novel") for draft in drafts]),
+            # second pass on the rewrite only
+            _judge_json([(replacement.intuition_id, "novel")]),
+        ]
+    )
+    asked: list[Intuition] = []
+
+    def regenerate(draft: Intuition) -> Intuition:
+        asked.append(draft)
+        return replacement
+
+    outcome = _agent(memory, judge, regenerate).ensure_novel(drafts)
+    assert outcome.count == 5
+    assert [draft.intuition_id for draft in asked] == [original.intuition_id]
+    assert outcome.rewritten_titles == (replacement.title,)
+    reversed_ids = {draft.intuition_id for draft in outcome.accepted}
+    assert original.intuition_id not in reversed_ids
+    assert replacement.intuition_id in reversed_ids
+    assert any(draft.rewritten for draft in outcome.accepted)
+    # The rewrite prompt carried the judge's steer and the taken mechanisms.
+    assert "转向" in judge.prompts[1] or "已被占用" in judge.prompts[1]
+    memory.close()
+
+
+def test_a_duplicate_that_stays_duplicate_is_dropped_and_stored_rejected(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(5)
+    original, replacement = drafts[0], _rewrite_draft()
+    judge = _Judge(
+        [
+            _judge_json([(draft.intuition_id, "duplicate" if draft.intuition_id == original.intuition_id else "novel") for draft in drafts]),
+            _judge_json([(replacement.intuition_id, "duplicate")]),
+        ]
+    )
+    outcome = _agent(memory, judge, lambda draft: replacement).ensure_novel(drafts)
+    assert outcome.count == 4
+    assert outcome.dropped_slots == 1
+    # No substitution: four survivors, none of them a made-up fifth.
+    assert {draft.intuition_id for draft in outcome.accepted}.isdisjoint({replacement.intuition_id})
+    rejected = {row["intuition_id"]: row for row in memory.rows() if row["status"] == STATUS_REJECTED}
+    # Both the original and its failed rewrite are recorded: the first so the
+    # rewrite could be judged against it, the second as the slot that was
+    # dropped.  Neither becomes a root and nothing else is invented in its place.
+    assert set(rejected) == {original.intuition_id, replacement.intuition_id}
+    assert all(row["verdict"] == VERDICT_DUPLICATE for row in rejected.values())
+    # The row keeps either the neighbour the judge named or the draft's own top
+    # recall; both are recorded on the Intuition object the caller gets back.
+    assert all(draft.nearest_id or draft.reason for draft in outcome.rejected)
+    memory.close()
+
+
+def test_the_store_never_contains_a_variant_status_after_a_drop(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(2)
+    judge = _Judge(
+        [
+            _judge_json([(draft.intuition_id, "duplicate") for draft in drafts]),
+            _judge_json([(draft.intuition_id, "duplicate") for draft in drafts[:1]]),
+            _judge_json([(draft.intuition_id, "duplicate") for draft in drafts[1:]]),
+        ]
+    )
+    _agent(memory, judge, lambda draft: draft if draft else None).ensure_novel(drafts)
+    statuses = {row["status"] for row in memory.rows()}
+    assert statuses <= set(STATUSES)
+    assert "variant" not in statuses
+    memory.close()
+
+
+def test_a_failed_rewrite_drops_the_slot(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(3)
+
+    def explode(draft: Intuition) -> Intuition:
+        raise RuntimeError("rewrite backend down")
+
+    judge = _Judge([_judge_json([(draft.intuition_id, "novel") for draft in drafts[:2]] + [(drafts[2].intuition_id, "duplicate")])])
+    outcome = _agent(memory, judge, explode).ensure_novel(drafts)
+    assert outcome.count == 2
+    assert outcome.dropped_slots == 1
+    assert all(draft.status == STATUS_REJECTED for draft in outcome.rejected)
+    memory.close()
+
+
+def test_a_failed_judge_call_treats_everything_as_duplicate(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(2)
+
+    class _Broken:
+        def create(self, **_):
+            raise TimeoutError("judge timeout")
+
+    agent = NoveltyAgent(memory, client=_Broken(), regenerate=lambda draft: None, run_id="run1")
+    outcome = agent.ensure_novel(drafts)
+    assert outcome.count == 0
+    assert outcome.dropped_slots == 2
+    memory.close()
+
+
+@pytest.mark.parametrize("bad", ["not json", json.dumps({"judgements": []})])
+def test_an_unparseable_judgement_response_fails_closed(tmp_path, bad: str) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(2)
+    judge = _Judge([bad, bad])
+    outcome = _agent(memory, judge).ensure_novel(drafts)
+    assert outcome.count == 0
+    memory.close()
+
+
+def test_a_judgement_naming_an_unseen_neighbour_falls_back_to_the_recall(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    historical = _drafts(1)[0]
+    memory.record(historical, run_id="run0", status=STATUS_PROPOSED)
+    # A different draft from the stored one: a draft never retrieves itself, so
+    # reusing payload 0 here would leave the recall empty by construction.
+    drafts = parse_intuitions(json.dumps([_payload(7)], ensure_ascii=False))
+    judge = _Judge(
+        [
+            json.dumps(
+                [
+                    {
+                        "intuition_id": drafts[0].intuition_id,
+                        "verdict": "duplicate",
+                        "nearest_id": "int_invented",
+                        "reason": "same",
+                        "steer": "换方向",
+                    }
+                ],
+                ensure_ascii=False,
+            )
+        ]
+    )
+    outcome = _agent(memory, judge).ensure_novel(drafts)
+    assert outcome.count == 0
+    assert outcome.rejected[0].nearest_id == historical.intuition_id
+    memory.close()
+
+
+def test_an_unknown_verdict_string_is_a_duplicate(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(1)
+    judge = _Judge([json.dumps([{"intuition_id": drafts[0].intuition_id, "verdict": "maybe"}])])
+    outcome = _agent(memory, judge).ensure_novel(drafts)
+    assert outcome.count == 0
+    memory.close()
+
+
+def test_a_rewrite_still_sees_the_idea_it_replaced(tmp_path) -> None:
+    """The regression this pins: recall must exclude only the draft itself.
+
+    The first version excluded every id in the batch from every draft's recall,
+    on the reading that "this batch is not its own history".  That made the
+    rewrite pass blind to the draft it was meant to move away from -- the
+    original is stored under its own id by the time the rewrite is judged -- so
+    a paraphrase came back ``novel`` and the duplicate survived.  The assertion
+    is on the second prompt, which must name the original.
+    """
+
+    memory = _memory(tmp_path)
+    drafts = _drafts(2)
+    replacement = _rewrite_draft()
+    judge = _Judge(
+        [
+            _judge_json([(drafts[0].intuition_id, "novel"), (drafts[1].intuition_id, "duplicate")]),
+            # The second pass judges the regenerated draft, under *its* id.
+            _judge_json([(replacement.intuition_id, "novel")]),
+        ]
+    )
+    seen: list[Intuition] = []
+
+    def regenerate(draft: Intuition) -> Intuition:
+        seen.append(draft)
+        return replacement
+
+    outcome = _agent(memory, judge, regenerate).ensure_novel(drafts)
+    assert outcome.count == 2
+    # The second prompt -- the rewrite's -- must still name the idea it replaced.
+    assert drafts[1].intuition_id in judge.prompts[1]
+    # And a draft still cannot retrieve itself.
+    assert drafts[0].intuition_id not in judge.prompts[0].split("库内最近邻")[1].split("判定口径")[0].split("int_")[0]
+    assert len(seen) == 1
+    memory.close()
+
+
+def test_second_round_sees_the_first_round_in_its_recall(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    first = _drafts(1)
+    judge_first = _Judge([_judge_json([(first[0].intuition_id, "novel")])])
+    _agent(memory, judge_first, run_id="run1").ensure_novel(first)
+
+    second = parse_intuitions(json.dumps([_payload(9)], ensure_ascii=False))
+    judge_second = _Judge([_judge_json([(second[0].intuition_id, "novel")])])
+    _agent(memory, judge_second, run_id="run2").ensure_novel(second)
+    assert first[0].intuition_id in judge_second.prompts[0]
+    memory.close()
+
+
+def test_history_for_the_prompt_carries_titles_tags_and_adoption_without_q(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(2)
+    memory.record(drafts[0], run_id="run1", status=STATUS_SELECTED)
+    memory.record(drafts[1], run_id="run1", status=STATUS_PROPOSED)
+    memory.write_branch_result(drafts[0].intuition_id, best_q=0.42, gate_passed=True)
+
+    history = memory.recent_history(limit=20)
+    assert {entry.title for entry in history} == {drafts[0].title, drafts[1].title}
+    adopted = {entry.title: entry.adopted for entry in history}
+    assert adopted[drafts[0].title] and not adopted[drafts[1].title]
+    for entry in history:
+        payload = entry.as_payload()
+        assert set(payload) == {"title", "mechanism_tags", "status"}
+        assert "q" not in json.dumps(payload).lower()
+    memory.close()
+
+
+def test_history_is_capped_at_the_prompt_width(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    for index in range(25):
+        memory.record(_drafts(1)[0] if index == 0 else parse_intuitions(json.dumps([_payload(index)], ensure_ascii=False))[0], run_id="run")
+    assert len(memory.recent_history()) == 20
+    memory.close()

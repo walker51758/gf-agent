@@ -1,0 +1,267 @@
+"""The intuition agent and its structural gate.
+
+Everything here runs against a scripted fake backend.  The point is not that a
+model would produce these drafts -- it is that the *contract* holds whatever it
+produces: five typed drafts, one rewrite on a malformed batch, and a prompt that
+shows the mechanism list, the recent titles with their tags and adoption status,
+and the data families the cache can serve, while withholding Q.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from rdagent.scenarios.gf_quant.strategy.search.intuition import (
+    DRAFTS_PER_ROUND,
+    IntuitionAgent,
+    IntuitionFormatError,
+    data_families_block,
+    history_prompt_block,
+    intuition_prompt,
+    load_data_families,
+    parse_intuitions,
+    rewrite_prompt,
+)
+from rdagent.scenarios.gf_quant.strategy.search.intuition_taxonomy import (
+    MECHANISM_FAMILIES,
+    KNOWN_TAGS,
+    MIN_MECHANISM_TAGS,
+    canonical_tag,
+    taxonomy_prompt_block,
+)
+from rdagent.scenarios.gf_quant.strategy.search.novelty import HistoryEntry
+
+
+def _draft(index: int, tags: list[str] | None = None, horizon: object = 60) -> dict[str, object]:
+    return {
+        "title": f"存货周转与毛利率背离的第{index}号直觉",
+        "thesis": f"第{index}号：存货周转天数上升时，毛利率的下滑往往先于分析师下修出现。",
+        "mechanism": f"分析师跟踪存在时滞，库存上升的公司不会立刻被下调预期。{index}",
+        "mechanism_tags": tags if tags is not None else ["inventory_cycle", "info_diffusion"],
+        "signal_source": "财务报表与价格",
+        "signal_horizon_days": horizon,
+        "universe": "全部 A 股",
+        "direction": "long_short",
+        "failure_mode": "在库存上升的样本里，下修与毛利率下滑同时发生即为反证。",
+    }
+
+
+def _batch(count: int = DRAFTS_PER_ROUND) -> str:
+    return json.dumps([_draft(index) for index in range(count)], ensure_ascii=False)
+
+
+class _Scripted:
+    """A backend that returns a scripted response per call and records prompts."""
+
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = list(responses)
+        self.prompts: list[tuple[str, str]] = []
+        self.calls = 0
+
+    def __call__(self, *, user_prompt: str, system_prompt: str) -> str:
+        self.prompts.append((user_prompt, system_prompt))
+        self.calls += 1
+        if not self.responses:
+            raise AssertionError("fake backend called more times than scripted")
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+# --- the taxonomy -----------------------------------------------------------
+
+
+def test_taxonomy_has_the_twelve_plan_families_with_tags_names_and_definitions() -> None:
+    assert len(MECHANISM_FAMILIES) == 12
+    assert len({family.tag for family in MECHANISM_FAMILIES}) == 12
+    for family in MECHANISM_FAMILIES:
+        assert family.tag and family.name and family.definition
+        assert family.tag.isascii() and family.tag.islower()
+        assert family.name not in {other.name for other in MECHANISM_FAMILIES if other is not family}
+
+
+def test_taxonomy_is_a_reference_list_not_a_closed_set() -> None:
+    # An unknown family is not an error, and the prompt says so in words rather
+    # than leaving the model to infer it from an absence of rules.
+    block = taxonomy_prompt_block()
+    assert "参考" in block and "不是封闭集合" in block
+    assert canonical_tag("我自己的新机制") == "我自己的新机制"
+    assert canonical_tag("inventory_cycle") == "inventory_cycle"
+    # The Chinese name of a listed family resolves to its tag, so the memory
+    # table has one key per family however the model phrased it.
+    assert canonical_tag("存货与经营周期") == "inventory_cycle"
+    assert "inventory_cycle" in KNOWN_TAGS
+
+
+def test_taxonomy_block_can_be_removed_for_the_ab() -> None:
+    with_list = intuition_prompt(families=MECHANISM_FAMILIES)
+    without = intuition_prompt(families=())
+    assert "参考清单" in with_list
+    assert "参考清单" not in without
+    # The rest of the prompt is identical, which is what makes the A/B a
+    # comparison of one variable.
+    for fragment in ("恰好 5 条", "signal_horizon_days", "failure_mode"):
+        assert fragment in with_list and fragment in without
+
+
+# --- the structure gate -----------------------------------------------------
+
+
+def test_parse_accepts_five_drafts_and_types_every_field() -> None:
+    drafts = parse_intuitions(_batch())
+    assert len(drafts) == 5
+    first = drafts[0]
+    assert first.signal_horizon_days == 60
+    assert first.mechanism_tags == ("inventory_cycle", "info_diffusion")
+    assert first.direction == "long_short"
+    assert first.status == "proposed" and first.verdict == "novel"
+    assert len({draft.intuition_id for draft in drafts}) == 5
+
+
+def test_parse_strips_a_json_fence_instead_of_spending_the_retry() -> None:
+    drafts = parse_intuitions("```json\n" + _batch(2) + "\n```")
+    assert len(drafts) == 2
+
+
+@pytest.mark.parametrize(
+    "mutate, reason",
+    [
+        (lambda item: item.pop("failure_mode"), "missing fields"),
+        (lambda item: item.update(mechanism_tags=["only_one"]), "mechanism tags"),
+        (lambda item: item.update(mechanism_tags=["a", "b", "c", "d", "e"]), "mechanism tags"),
+        (lambda item: item.update(direction="sideways"), "direction"),
+        (lambda item: item.update(signal_horizon_days="soon"), "must be an integer"),
+        (lambda item: item.update(signal_horizon_days=0), "outside"),
+        (lambda item: item.update(title=""), "too short"),
+        (lambda item: item.update(thesis=5), "must be a string"),
+    ],
+)
+def test_parse_rejects_bad_fields(mutate, reason: str) -> None:
+    payload = [_draft(0)]
+    mutate(payload[0])
+    with pytest.raises(IntuitionFormatError) as caught:
+        parse_intuitions(json.dumps(payload, ensure_ascii=False))
+    assert reason in str(caught.value)
+
+
+def test_parse_rejects_non_json_and_non_arrays() -> None:
+    for response in ("", "not json at all", json.dumps({"a": 1})):
+        with pytest.raises(IntuitionFormatError):
+            parse_intuitions(response)
+
+
+def test_parse_records_unknown_families_instead_of_rejecting_them() -> None:
+    payload = [_draft(0, tags=["inventory_cycle", "my_new_family"])]
+    (draft,) = parse_intuitions(json.dumps(payload, ensure_ascii=False))
+    assert draft.extra_tags == ("my_new_family",)
+
+
+def test_every_draft_carries_two_to_four_tags() -> None:
+    assert MIN_MECHANISM_TAGS == 2
+    (draft,) = parse_intuitions(json.dumps([_draft(0, tags=["seasonality", "behavioral_bias", "policy_and_regulation"])], ensure_ascii=False))
+    assert len(draft.mechanism_tags) == 3
+
+
+# --- the agent --------------------------------------------------------------
+
+
+def test_agent_returns_five_drafts_and_asks_once() -> None:
+    backend = _Scripted([_batch()])
+    generation = IntuitionAgent(backend=backend).generate()
+    assert len(generation.drafts) == DRAFTS_PER_ROUND
+    assert generation.attempts == 1
+    assert generation.shortfall == 0
+    assert backend.calls == 1
+
+
+def test_agent_retries_once_on_a_structural_failure() -> None:
+    backend = _Scripted(["I cannot do JSON today", _batch()])
+    generation = IntuitionAgent(backend=backend).generate()
+    assert len(generation.drafts) == 5
+    assert generation.attempts == 2
+    assert backend.calls == 2
+    # The retry prompt names the rule that was broken.
+    assert "结构校验失败" in backend.prompts[1][0]
+
+
+def test_agent_gives_up_after_one_retry_and_returns_fewer_roots() -> None:
+    backend = _Scripted(["nope", "still not json"])
+    generation = IntuitionAgent(backend=backend).generate()
+    assert generation.drafts == ()
+    assert generation.attempts == 2
+    assert generation.shortfall == DRAFTS_PER_ROUND
+    assert generation.error
+    assert backend.calls == 2
+
+
+def test_agent_does_not_pad_a_short_batch() -> None:
+    backend = _Scripted([_batch(4)])
+    generation = IntuitionAgent(backend=backend).generate()
+    assert len(generation.drafts) == 4
+    assert generation.shortfall == 1
+
+
+# --- the prompt -------------------------------------------------------------
+
+
+def test_history_block_shows_titles_tags_and_adoption_but_never_q() -> None:
+    history = [
+        HistoryEntry(title="存货积压与应计异象", mechanism_tags=("inventory_cycle",), status="selected"),
+        HistoryEntry(title="换手率与流动性溢价", mechanism_tags=("limits_to_arbitrage",), status="proposed"),
+    ]
+    block = history_prompt_block(history)
+    assert "存货积压与应计异象" in block
+    assert "inventory_cycle" in block
+    assert "已采用" in block and "未采用" in block
+    assert "Q" not in block
+    assert "q" not in block.lower().replace("quality", "")
+    prompt = intuition_prompt(history=history)
+    assert "上一轮及更早的直觉" in prompt
+    # Nothing derived from best_q can leak in: the entry type has no such field.
+    assert not hasattr(history[0], "best_q")
+
+
+def test_prompt_lists_the_data_families_it_is_given() -> None:
+    families = ({"name": "价量", "detail": "11 个字段"}, {"name": "财务报表", "detail": "3 张表"})
+    block = data_families_block(families)
+    assert "价量" in block and "11 个字段" in block and "财务报表" in block
+    assert "价量" in intuition_prompt(data_families=families)
+
+
+def test_load_data_families_reads_a_cache_directory(tmp_path) -> None:
+    for name in ("adjclose", "volume", "mv", "balance", "industry_ci"):
+        (tmp_path / f"{name}.parquet").write_bytes(b"")
+    names = {family["name"] for family in load_data_families(tmp_path)}
+    assert {"价量", "财务报表", "行业分类"} <= names
+
+
+def test_load_data_families_on_a_cold_machine_still_builds_a_prompt(tmp_path) -> None:
+    families = load_data_families(tmp_path)
+    assert families
+    assert all("没有" in family["detail"] for family in families)
+    assert "当前缓存可用的数据族" in data_families_block(families)
+
+
+def test_rewrite_prompt_names_the_slots_and_the_taken_mechanisms() -> None:
+    (draft,) = parse_intuitions(json.dumps([_draft(0)], ensure_ascii=False))
+    draft = draft.with_verdict(verdict="duplicate", nearest_id="int_abc", steer="转向政策与监管", reason="同机制", rewritten=False)
+    prompt = rewrite_prompt(
+        rejected=[(2, draft)],
+        families=MECHANISM_FAMILIES,
+        history=(),
+        data_families=(),
+        taken=["inventory_cycle", "info_diffusion"],
+    )
+    assert "槽位 2" in prompt
+    assert "转向政策与监管" in prompt
+    assert "inventory_cycle" in prompt
+    assert "恰好 1 条" in prompt
+
+
+def test_agent_rewrite_returns_nothing_on_a_bad_response() -> None:
+    (draft,) = parse_intuitions(json.dumps([_draft(0)], ensure_ascii=False))
+    backend = _Scripted(["not json"])
+    assert IntuitionAgent(backend=backend).rewrite([(1, draft)]) == ()
