@@ -866,3 +866,189 @@ def test_the_price_fields_on_disk_are_the_dsl_names() -> None:
     }
     assert _VALUATION_FIELDS == ("market_cap", "pb_ratio", "pe_ratio", "ps_ratio")
     assert CACHE_MANIFEST == "manifest.json"
+
+
+# --- writing the production target -------------------------------------------
+
+
+def test_the_default_target_is_the_production_cache() -> None:
+    """Plan line 577: the files are merged *into the formal cache*."""
+
+    assert prep.DEFAULT_OUTPUT.name == "search_cache"
+    assert prep.DEFAULT_OUTPUT.parent.name == "gf_quant"
+    # The sibling directory survives only as the opt-in dry-run target.
+    assert prep.EXTRA_OUTPUT.name == "search_cache_2020_2024"
+    assert prep.EXTRA_OUTPUT != prep.DEFAULT_OUTPUT
+
+
+def test_a_prepare_takes_a_backup_before_replacing(tmp_path: Path, monkeypatch) -> None:
+    """Every pre-existing file is copied aside, and the new cache replaces it."""
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    target = tmp_path / "search_cache"
+    target.mkdir()
+    (target / "adjclose.parquet").write_text("stale copy", encoding="utf-8")
+    (target / "retired_field.parquet").write_text("gone with the old contract", encoding="utf-8")
+
+    prep.prepare(
+        target,
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+    payload = json.loads((target / prep.PREP_MANIFEST).read_text(encoding="utf-8"))
+    backup = Path(payload["backup"]["path"])
+
+    assert payload["backup"]["created"] is True
+    assert payload["target_root"] == str(target)
+    assert backup.parent == target.parent
+    assert backup.name.startswith("search_cache_backup_")
+    # The backup holds the bytes as they were, not as they are now.
+    assert (backup / "adjclose.parquet").read_text(encoding="utf-8") == "stale copy"
+    assert (backup / "retired_field.parquet").exists()
+    # A file the new contract no longer produces must not linger.
+    assert not (target / "retired_field.parquet").exists()
+    # The manifest names both halves: what was written and where the old copy went.
+    assert "adjclose.parquet" in payload["written_files"]
+    assert payload["sources"]["backup"]["path"] == payload["backup"]["path"]
+
+
+def test_a_failed_backup_aborts_before_anything_is_written(tmp_path: Path, monkeypatch) -> None:
+    """No backup, no write — a failure must not leave a half-replaced cache."""
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    target = tmp_path / "search_cache"
+    target.mkdir()
+    (target / "adjclose.parquet").write_text("original", encoding="utf-8")
+
+    def refuse(root, *, stamp=None):
+        raise RuntimeError("backup destination unavailable")
+
+    monkeypatch.setattr(prep, "backup_target", refuse)
+
+    with pytest.raises(RuntimeError, match="backup destination unavailable"):
+        prep.prepare(
+            target,
+            force=True,
+            local_root=source,
+            universe=tuple(LOCAL_SYMBOLS),
+            fundamental_pull=_stub_financial_pull([]),
+            industry_pull=_stub_industry_pull([]),
+        )
+    # The original is untouched and no manifest was written.
+    assert (target / "adjclose.parquet").read_text(encoding="utf-8") == "original"
+    assert not (target / prep.PREP_MANIFEST).exists()
+
+
+def test_a_failure_while_building_leaves_the_target_untouched(tmp_path: Path, monkeypatch) -> None:
+    """A pull that dies mid-build must not have touched the production files."""
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    target = tmp_path / "search_cache"
+    target.mkdir()
+    before = {"adjclose.parquet": b"original-close", "manifest.json": b"original-manifest"}
+    for name, content in before.items():
+        (target / name).write_bytes(content)
+
+    def explode(*, symbols, start_quarter, end_quarter):
+        raise RuntimeError("vendor died mid-table")
+
+    with pytest.raises(RuntimeError, match="vendor died mid-table"):
+        prep.prepare(
+            target,
+            force=True,
+            local_root=source,
+            universe=tuple(LOCAL_SYMBOLS),
+            fundamental_pull=explode,
+            industry_pull=_stub_industry_pull([]),
+        )
+    for name, content in before.items():
+        assert (target / name).read_bytes() == content, f"{name} was modified by a failed run"
+    # Nothing arrived at the target, and no backup was taken either (the failure
+    # happens before the commit step).
+    assert not [p for p in target.parent.iterdir() if p.name.startswith("search_cache_backup_")]
+
+
+def test_replace_target_drops_files_the_new_cache_does_not_carry(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "a.parquet").write_bytes(b"new-a")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "a.parquet").write_bytes(b"old-a")
+    (target / "stale.parquet").write_bytes(b"stale")
+
+    written = prep.replace_target(staged, target)
+
+    assert written == ["a.parquet"]
+    assert (target / "a.parquet").read_bytes() == b"new-a"
+    assert not (target / "stale.parquet").exists()
+
+
+def test_replace_target_refuses_an_empty_staged_cache(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    target = tmp_path / "search_cache"
+    target.mkdir()
+    (target / "keep.parquet").write_bytes(b"keep")
+
+    with pytest.raises(RuntimeError, match="refusing to replace"):
+        prep.replace_target(staged, target)
+    assert (target / "keep.parquet").read_bytes() == b"keep"
+
+
+def test_backup_target_returns_none_for_a_fresh_target(tmp_path: Path) -> None:
+    assert prep.backup_target(tmp_path / "missing") is None
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert prep.backup_target(empty) is None
+
+
+# --- the stratified draw stays independently callable ------------------------
+
+
+def test_the_stratified_draw_covers_every_industry_that_can_supply_two() -> None:
+    """The rule is applied, unit-tested, and kept off the production path for now."""
+
+    sample = prep.stratified_sample(MEMBERS, INDUSTRIES, seed=42)
+    for code in ("40", "42"):
+        assert sample["industry_distribution"][code] >= 2, code
+    assert sample["industry_distribution"]["35"] == 1
+    assert sample["industry_shortfalls"] == {"35": 1}
+    # Deterministic under a fixed seed even when the input order changes.
+    again = prep.stratified_sample(list(reversed(MEMBERS)), INDUSTRIES, seed=42)
+    assert again["symbols"] == sample["symbols"]
+
+
+def test_the_manifest_says_why_the_stratified_rule_was_not_applied(built: Path) -> None:
+    payload = _manifest(built)
+    plan = payload["universe_plan"]
+    assert plan["rule_applied"] is False
+    assert "industry" in plan["reason"], plan["reason"]
+    assert payload["sampling_rule"] == "not applied for this cache; see universe_plan"
+
+
+def test_the_industry_group_count_is_reported_as_found_not_as_30(built: Path) -> None:
+    """The local panel has fewer level-1 groups than the plan's "30"; report the truth.
+
+    The fixture uses four groups.  Padding to 30 or asserting ``== 30`` would be
+    the failure mode this guards: the plan's number describes the intended
+    universe, the cache can only report what its industry file actually holds.
+    """
+
+    payload = _manifest(built)
+    coverage = payload["industry_coverage"]
+    industry = pd.read_parquet(built / INDUSTRY_FILE)
+    groups = int(industry["indus_code"].nunique())
+
+    assert coverage["groups"] == groups
+    assert coverage["groups"] == 4
+    assert coverage["groups"] != 30

@@ -49,6 +49,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
@@ -103,7 +105,17 @@ COVERAGE_THRESHOLD = 0.95
 
 PREP_MANIFEST = "prep_manifest.json"
 COVERAGE_FILE = "coverage_report.json"
-DEFAULT_OUTPUT = ROOT / "git_ignore_folder" / "gf_quant" / "search_cache_2020_2024"
+# The plan (line 577) says the financial and industry files of
+# ``round_2223_expanded/cache`` are to be *merged into the formal cache* and the
+# price cache extended to 2020-01-01 -- so the default target is the production
+# cache.  An earlier version wrote to a sibling directory instead; that was
+# reading "do not overwrite the production cache" as "write elsewhere", when the
+# requirement was to overwrite it *with a way back*.  The sibling path is still
+# available through ``--out`` for a dry run, but it is no longer the default.
+DEFAULT_OUTPUT = ROOT / "git_ignore_folder" / "gf_quant" / "search_cache"
+# The opt-in dry-run target.  Named so a run can build a full cache beside the
+# production one without touching it.
+EXTRA_OUTPUT = ROOT / "git_ignore_folder" / "gf_quant" / "search_cache_2020_2024"
 # The cache the plan names as the merge source: prices from 2020-09-18 and
 # financials/industry from 2016q1..2023q4 for the 60 names the production cache
 # carries.  Read, never written.
@@ -170,6 +182,12 @@ class PrepManifest:
     # from ``price_fields``/``financial_fields`` because provenance is per
     # family and per pull, not per field.
     sources: dict[str, Any] = field(default_factory=dict)
+    # The directory the files were written into, plus the backup taken before the
+    # replace and the names actually written.  ``sources.backup`` carries the
+    # same backup block so a reader who only looks at provenance still finds it.
+    target_root: str = ""
+    backup: dict[str, Any] = field(default_factory=dict)
+    written_files: list[str] = field(default_factory=list)
     # Universe bookkeeping: which names the local caches already serve, which
     # had to be pulled, and which local names were dropped.
     universe_plan: dict[str, Any] = field(default_factory=dict)
@@ -202,6 +220,9 @@ class PrepManifest:
             "fetched_at": self.fetched_at,
             "source": self.source,
             "sources": self.sources,
+            "target_root": self.target_root,
+            "backup": self.backup,
+            "written_files": list(self.written_files),
             "universe_plan": self.universe_plan,
             "notes": list(self.notes),
         }
@@ -809,6 +830,87 @@ def industry_coverage(
     }
 
 
+# --- writing the target without a half-written cache ------------------------
+#
+# Writing straight into the production cache has two failure modes the old
+# code did not handle: a crash halfway through leaves a cache whose manifest
+# describes files that were never written, and an unwanted overwrite has no way
+# back.  Both are handled by a fixed sequence: back up, stage into a sibling
+# temporary directory, verify the staged copy, then replace file by file.  The
+# order matters -- the backup is taken before anything is written, so a failure
+# at any later step leaves the original cache intact.
+#
+# ``search_cache`` has no subdirectories (one parquet per field plus the JSON
+# manifests), so a flat file-by-file replace is exact rather than an
+# approximation.
+
+
+def backup_target(target: str | Path, *, stamp: str | None = None) -> Path | None:
+    """Copy every file in ``target`` into a sibling ``<name>_backup_<stamp>``.
+
+    Returns the backup directory, or ``None`` when the target is absent or empty
+    (nothing to lose).  Raises when the copy fails: the caller has not written
+    anything yet, so a failed backup must abort the run rather than proceed
+    against an unprotected target.
+    """
+
+    root = Path(target)
+    if not root.exists():
+        return None
+    files = sorted(path for path in root.iterdir() if path.is_file())
+    if not files:
+        return None
+    stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    destination = root.parent / f"{root.name}_backup_{stamp}"
+    destination.mkdir(parents=True, exist_ok=False)
+    for path in files:
+        shutil.copy2(path, destination / path.name)
+    # A backup that cannot be read back is not a backup.
+    missing = [path.name for path in files if not (destination / path.name).exists()]
+    if missing:
+        raise RuntimeError(f"backup at {destination} is incomplete; missing {missing}")
+    return destination
+
+
+def stage_cache(staged: str | Path, writer: Any) -> Path:
+    """Build the cache in ``staged`` by calling ``writer(Path)``.
+
+    Kept as a function rather than inline so the tests can drive the staging
+    half and the commit half separately, and so a failure inside ``writer`` is
+    unambiguously "nothing has reached the target yet".
+    """
+
+    root = Path(staged)
+    root.mkdir(parents=True, exist_ok=True)
+    writer(root)
+    return root
+
+
+def replace_target(staged: str | Path, target: str | Path) -> list[str]:
+    """Move every file from ``staged`` into ``target``, one at a time.
+
+    Files are replaced by name; files present in ``target`` but absent from
+    ``staged`` are removed, because a field the new contract no longer carries
+    must not linger as a stale column the loader would read.  Returns the list of
+    names written.
+    """
+
+    source, destination = Path(staged), Path(target)
+    staged_files = {path.name: path for path in source.iterdir() if path.is_file()}
+    if not staged_files:
+        raise RuntimeError(f"staged cache at {source} is empty; refusing to replace {destination}")
+    destination.mkdir(parents=True, exist_ok=True)
+
+    written: list[str] = []
+    for name in sorted(staged_files):
+        os.replace(staged_files[name], destination / name)
+        written.append(name)
+    for path in sorted(destination.iterdir()):
+        if path.is_file() and path.name not in staged_files:
+            path.unlink()
+    return written
+
+
 def prepare(
     output: str | Path = DEFAULT_OUTPUT,
     *,
@@ -841,6 +943,7 @@ def prepare(
     target = Path(output)
     if (target / PREP_MANIFEST).exists() and not force:
         return load_prep_manifest(target)
+    output_root = target
 
     price_pull = price_pull or pull_prices
     fundamental_pull = fundamental_pull or fetch_financials
@@ -894,7 +997,15 @@ def prepare(
             "local_but_dropped": sorted(set(local_symbols) - set(sample["symbols"])),
         }
     resolved_universe = sample["symbols"]
+    # Everything is written into ``staged`` first and moved into place only after
+    # the whole cache exists, so a failure at any point before the commit leaves
+    # the target exactly as it was.
     target.mkdir(parents=True, exist_ok=True)
+    staged = target.parent / f".{target.name}.staging-{os.getpid()}"
+    if staged.exists():
+        shutil.rmtree(staged)
+    staged.mkdir(parents=True)
+    target = staged
 
     # --- prices: local first, vendor for the head/tail gap -------------------
     windows = price_request_windows(local_price_window(local_root))
@@ -1132,8 +1243,31 @@ def prepare(
     payload["shortfall"] = shortfall(payload, COVERAGE_THRESHOLD)
     manifest.shortfall = payload["shortfall"]
 
-    (target / PREP_MANIFEST).write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-    (target / COVERAGE_FILE).write_text(
+    # --- commit: back up, verify, then replace file by file ------------------
+    backup = backup_target(output_root)
+    written = replace_target(staged, output_root)
+    # The staging directory is empty once every file has been moved.  Leave it
+    # in place: this tree is under the user's cloud sync, and a removal that
+    # fails on a synced directory would turn a completed write into an
+    # exception after the target already holds the new cache.
+    staged_cleanup = "left in place; empty after the move" if staged.exists() else "removed"
+    written = sorted(written)
+    payload["backup"] = {
+        "path": str(backup) if backup is not None else None,
+        "files": sorted(path.name for path in backup.iterdir()) if backup is not None else [],
+        "created": backup is not None,
+    }
+    payload["target_root"] = str(output_root)
+    payload["written_files"] = written
+    payload["staging_dir"] = str(staged)
+    payload["staging_cleanup"] = staged_cleanup
+    payload["sources"]["backup"] = payload["backup"]
+    sources = payload["sources"]
+
+    (output_root / PREP_MANIFEST).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    (output_root / COVERAGE_FILE).write_text(
         json.dumps(
             {
                 "price_fields": payload["price_fields"],
@@ -1141,6 +1275,8 @@ def prepare(
                 "industry_coverage": payload["industry_coverage"],
                 "shortfall": payload["shortfall"],
                 "threshold": COVERAGE_THRESHOLD,
+                "target_root": payload["target_root"],
+                "backup": payload["backup"],
             },
             ensure_ascii=False,
             indent=2,
@@ -1148,7 +1284,7 @@ def prepare(
         ),
         encoding="utf-8",
     )
-    return manifest
+    return load_prep_manifest(output_root)
 
 
 def load_local_prices(source_root: str | Path | None) -> tuple[pd.DataFrame | None, dict[str, Any]]:
@@ -1310,6 +1446,9 @@ def load_prep_manifest(root: str | Path = DEFAULT_OUTPUT) -> PrepManifest:
         source=payload["source"],
         notes=list(payload.get("notes", [])),
         sources=dict(payload.get("sources", {})),
+        target_root=str(payload.get("target_root", "")),
+        backup=dict(payload.get("backup", {})),
+        written_files=list(payload.get("written_files", [])),
         universe_plan=dict(payload.get("universe_plan", {})),
     )
 
@@ -1367,7 +1506,11 @@ def read_universe(path: str | Path) -> tuple[str, ...]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--output", default=str(DEFAULT_OUTPUT))
+    parser.add_argument(
+        "--out",
+        default=str(DEFAULT_OUTPUT),
+        help="target cache directory; defaults to the production search_cache",
+    )
     parser.add_argument("--probe", action="store_true", help="licence/quota check only, then exit")
     parser.add_argument("--force", action="store_true", help="re-pull even when a manifest exists")
     parser.add_argument("--verify-only", action="store_true", help="recompute coverage from the files on disk")
@@ -1394,13 +1537,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.verify_only:
-        print(json.dumps(verify(args.output), ensure_ascii=False, indent=2, default=str))
+        print(json.dumps(verify(args.out), ensure_ascii=False, indent=2, default=str))
         return 0
 
     started = time.time()
     try:
         universe = read_universe(args.universe_from) if args.universe_from else None
-        manifest = prepare(args.output, force=args.force, local_root=args.local_root, universe=universe)
+        manifest = prepare(args.out, force=args.force, local_root=args.local_root, universe=universe)
     except Exception as exc:  # noqa: BLE001 - the CLI reports instead of dumping a traceback
         print(
             json.dumps(
@@ -1415,7 +1558,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         json.dumps(
             {
                 "ok": True,
-                "output": str(Path(args.output)),
+                "output": str(Path(args.out)),
                 "symbols": payload["symbol_count"],
                 "price_window": payload["price_window"],
                 "industries": len(payload["industry_distribution"]),
