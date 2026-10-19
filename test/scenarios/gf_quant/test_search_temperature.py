@@ -161,15 +161,50 @@ def test_the_backend_accepts_an_explicit_temperature(litellm_backend) -> None:
     assert recorded[-1]["temperature"] == pytest.approx(INTUITION_TEMPERATURE)
 
 
-def test_the_backend_keeps_the_settings_temperature_when_none_is_passed(litellm_backend) -> None:
-    # The fold must not turn the caller's silence into ``None``: every other
-    # agent in the repository relies on ``chat_temperature`` surviving.
+def test_the_backend_keeps_the_settings_temperature_when_nothing_is_passed(litellm_backend) -> None:
+    # A caller that says nothing keeps the configured value.
     module, recorded = litellm_backend
     backend = module.LiteLLMAPIBackend()
     backend._create_chat_completion_inner_function(messages=[{"role": "user", "content": "hi"}])
     configured = backend.get_complete_kwargs()["temperature"]
     assert recorded[-1]["temperature"] == configured
     assert recorded[-1]["temperature"] is not None
+
+
+def test_an_explicit_none_keeps_the_settings_temperature(litellm_backend) -> None:
+    """An explicit ``None`` is "no opinion", not "unset the configured value".
+
+    Callers that forward a temperature parameter unconditionally send ``None``
+    when they have nothing to say.  If the fold treated the mere presence of the
+    key as an instruction, every one of those calls would reach ``completion``
+    with ``temperature=None`` and the configured value would be gone.
+    """
+
+    module, recorded = litellm_backend
+    backend = module.LiteLLMAPIBackend()
+    configured = backend.get_complete_kwargs()["temperature"]
+    assert configured is not None, "the settings must supply a temperature for this test to mean anything"
+
+    backend._create_chat_completion_inner_function(
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=None,
+    )
+    assert recorded[-1]["temperature"] == configured
+
+
+def test_an_explicit_value_wins_over_the_settings_temperature(litellm_backend) -> None:
+    # And the two are distinguishable: the assertion would pass on the settings
+    # value alone if the explicit one were ignored, so pin them apart first.
+    module, recorded = litellm_backend
+    backend = module.LiteLLMAPIBackend()
+    configured = backend.get_complete_kwargs()["temperature"]
+    assert configured != pytest.approx(INTUITION_TEMPERATURE)
+
+    backend._create_chat_completion_inner_function(
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=INTUITION_TEMPERATURE,
+    )
+    assert recorded[-1]["temperature"] == pytest.approx(INTUITION_TEMPERATURE)
 
 
 def test_the_round_temperature_reaches_the_transport(litellm_backend) -> None:
@@ -187,3 +222,80 @@ def test_the_judge_temperature_reaches_the_transport(litellm_backend) -> None:
     backend = module.LiteLLMAPIBackend()
     judge_backend(backend)(user_prompt="查重", system_prompt="judge")
     assert recorded and recorded[-1]["temperature"] == pytest.approx(JUDGE_TEMPERATURE)
+
+
+# --- the production entry point ---------------------------------------------
+
+
+def test_the_public_entry_point_carries_both_temperatures(litellm_backend) -> None:
+    """From ``build_messages_and_create_chat_completion`` all the way down.
+
+    The other tests call the inner function or the adapter directly.  Production
+    enters through ``build_messages_and_create_chat_completion``, which forwards
+    ``**kwargs`` through the retry wrapper, so the whole chain -- adapter,
+    entry point, backend, transport -- has to be exercised to claim the value
+    arrives.
+    """
+
+    module, recorded = litellm_backend
+    backend = module.LiteLLMAPIBackend()
+    configured = backend.get_complete_kwargs()["temperature"]
+
+    backend.build_messages_and_create_chat_completion(
+        user_prompt="生成",
+        system_prompt="system",
+        json_mode=True,
+        temperature=INTUITION_TEMPERATURE,
+    )
+    assert recorded, "completion was never called"
+    assert recorded[-1]["temperature"] == pytest.approx(INTUITION_TEMPERATURE)
+    assert recorded[-1]["temperature"] != configured
+
+    backend.build_messages_and_create_chat_completion(
+        user_prompt="查重",
+        system_prompt="system",
+        json_mode=True,
+        temperature=JUDGE_TEMPERATURE,
+    )
+    assert recorded[-1]["temperature"] == pytest.approx(JUDGE_TEMPERATURE)
+
+
+def test_the_intuition_agent_reaches_the_transport_through_the_public_entry(litellm_backend) -> None:
+    # ``IntuitionAgent`` only knows ``_ClientAdapter``; this pins that the
+    # adapter's path lands in ``completion`` rather than stopping one layer up.
+    module, recorded = litellm_backend
+    backend = module.LiteLLMAPIBackend()
+    IntuitionAgent(backend=backend, count=5).generate()
+    assert recorded, "completion was never called"
+    assert recorded[-1]["temperature"] == pytest.approx(INTUITION_TEMPERATURE)
+
+    judge_backend(backend)(user_prompt="查重", system_prompt="judge")
+    assert recorded[-1]["temperature"] == pytest.approx(JUDGE_TEMPERATURE)
+
+
+def test_a_forwarding_caller_that_says_nothing_keeps_the_settings_temperature(litellm_backend) -> None:
+    """The shape ``scripts/ab_intuition_taxonomy.py::_RepoBackend`` uses.
+
+    That wrapper forwards ``temperature=temperature`` unconditionally, so a call
+    made without a temperature sends ``None``.  The configured value has to
+    survive that, which is the defect this test pins.
+    """
+
+    module, recorded = litellm_backend
+    backend = module.LiteLLMAPIBackend()
+
+    def forwarding_call(*, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
+        return backend.build_messages_and_create_chat_completion(
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            json_mode=True,
+            temperature=temperature,
+        )
+
+    configured = backend.get_complete_kwargs()["temperature"]
+    forwarding_call(user_prompt="生成", system_prompt="system")
+    assert recorded[-1]["temperature"] == configured
+    assert recorded[-1]["temperature"] is not None
+
+    forwarding_call(user_prompt="生成", system_prompt="system", temperature=INTUITION_TEMPERATURE)
+    assert recorded[-1]["temperature"] == pytest.approx(INTUITION_TEMPERATURE)

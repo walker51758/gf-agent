@@ -151,11 +151,18 @@ class LiteLLMAPIBackend(APIBackend):
         complete_kwargs = self.get_complete_kwargs()
         # ``CompleteKwargs`` always carries ``temperature``, so a caller that
         # passes its own would collide with ``**complete_kwargs`` below.  Fold
-        # the caller's value into the dict first: explicit stays explicit, and
-        # a caller that says nothing keeps ``LITELLM_SETTINGS.chat_temperature``
-        # (or the ``chat_model_map`` entry) unchanged.
+        # the caller's value into the dict first.
+        #
+        # ``None`` means "the caller has no opinion" and keeps
+        # ``LITELLM_SETTINGS.chat_temperature`` (or the ``chat_model_map``
+        # entry); only a real number overrides it.  Callers that forward a
+        # parameter unconditionally pass ``None`` when they have nothing to say,
+        # and overwriting with ``None`` would strip the configured temperature
+        # from every request they make.
         if "temperature" in kwargs:
-            complete_kwargs["temperature"] = kwargs.pop("temperature")
+            value = kwargs.pop("temperature")
+            if value is not None:
+                complete_kwargs["temperature"] = value
         model = complete_kwargs["model"]
 
         response = completion(
