@@ -58,6 +58,20 @@ Usage::
 because a quota or licence failure otherwise surfaces after the universe has
 already been sampled.  Exit codes: ``0`` for a completed run (including the
 reuse path, which reports ``"reused": true``), ``1`` for any failure.
+
+Two kinds of missingness, two different answers -- do not read one as the other:
+
+* **A field that exists but is empty or all-NaN** is a coverage fact.  It is
+  written out as it stands, its ``missing_rate`` is reported, and it appears in
+  ``shortfall``.  Nothing is filled in, and the cache is still produced.
+* **A contracted price field whose file would not exist at all** -- never
+  written by any source, or (because of that) refused by the staged check --
+  aborts the run with the target untouched.  A cache whose own manifest says
+  ``turnover`` belongs in it, while no ``turnover.parquet`` exists, fails every
+  later read of that cache.  Refusing to produce it is the accepted trade-off.
+
+So: absent *values* are reported and delivered; an absent *file* refuses the
+cache.
 """
 
 from __future__ import annotations
@@ -922,8 +936,10 @@ def industry_coverage(
 #
 # 1. build every file into a sibling ``.<name>.staging-<pid>`` directory;
 # 2. ``verify_staged`` -- read each parquet, require a non-empty frame, and
-#    require the file set to match what the manifest will claim, plus the
-#    contracted field vocabulary;
+#    require the file set on disk to match the list of names the write path
+#    recorded while producing it, plus the contracted field vocabulary.  The
+#    expected list comes from the writers, not from the directory: a directory
+#    scanned against itself can never disagree with itself;
 # 3. ``backup_target`` -- copy the current target aside, before anything in the
 #    target is touched;
 # 4. ``replace_target`` -- move the staged files in one by one.
@@ -939,6 +955,36 @@ def industry_coverage(
 # approximation.
 
 
+def _quarter_label(day: str) -> str:
+    """``YYYY-MM-DD`` -> ``YYYYqN``, the spelling the manifest's keys use."""
+
+    period = pd.Period(pd.Timestamp(day), freq="Q")
+    return f"{period.year}q{period.quarter}"
+
+
+def worker_layout_names(frame: pd.DataFrame) -> list[str]:
+    """The file names :func:`_write_worker_layout` will produce for ``frame``.
+
+    The helper writes one parquet per contracted field present in the frame, plus
+    the calendar.  Its names are derived here from the same two inputs the helper
+    reads, so the staged check knows what to expect without looking at the
+    directory first -- which is the whole point of having a record.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.data_cache import (
+        WORKER_CALENDAR_NAME,
+        _FIELD_ALIASES,
+    )
+
+    names = [
+        f"{name}.parquet"
+        for name in sorted(set(_FIELD_ALIASES.values()))
+        if name in frame.columns
+    ]
+    names.append(f"{WORKER_CALENDAR_NAME}.parquet")
+    return names
+
+
 def verify_staged(
     staged: str | Path,
     *,
@@ -950,9 +996,11 @@ def verify_staged(
     Three checks, each aimed at a way a staged cache can be wrong while looking
     complete:
 
-    * **file set** -- exactly ``expected_files`` are present.  A missing parquet
-      is a field the loader will fail on; an extra one is a file the manifest
-      does not describe.
+    * **file set** -- exactly ``expected_files`` are present, where that list is
+      the record the write path kept of what it wrote.  A missing parquet is a
+      file a writer claimed but did not leave behind; an extra one is a file no
+      writer accounts for.  Both indicate the staging step and its record have
+      diverged, which is why the two sides are compared rather than re-derived.
     * **readable and non-empty** -- every ``.parquet`` opens and has at least one
       row.  A zero-row field is the shape a silently failed pull leaves behind.
     * **contracted vocabulary** -- every field named in ``price_fields`` has its
@@ -1215,8 +1263,17 @@ def prepare(
             local_dates=local_price_provenance.get("window"),
         )
     dump_path = target / f"{WORKER_CLOSE_NAME}.parquet"
+    # Every name the write path produces is recorded here as it is produced.
+    # ``verify_staged`` compares this record against the directory, so the two
+    # sides can disagree -- a scan of the staging directory compared with itself
+    # could not.  The helpers below write several files each, so their names are
+    # derived from the same inputs they are given rather than re-scanned.
+    written_names: list[str] = []
     _write_dump(target, WORKER_CLOSE_NAME, prices.loc[:, ["dt", "symbol", WORKER_CLOSE_NAME]])
+    written_names.append(f"{WORKER_CLOSE_NAME}.parquet")
+    worker_names = worker_layout_names(prices)
     _write_worker_layout(target, prices)
+    written_names.extend(worker_names)
     cache_manifest = CacheManifest(
         index_code="+".join(BASE_INDICES),
         symbols=tuple(resolved_universe),
@@ -1226,6 +1283,7 @@ def prepare(
         api_calls=pulled_calls,
         rows=int(len(prices)),
     )
+    written_names.append(CACHE_MANIFEST)
     (target / CACHE_MANIFEST).write_text(
         json.dumps(
             CachedManifest(
@@ -1289,6 +1347,7 @@ def prepare(
     for table in FINANCIAL_TABLES:
         part = financials.loc[financials["table"] == table].drop(columns=["table"]).reset_index(drop=True)
         part.to_parquet(target / f"{table}.parquet", engine="pyarrow", index=False)
+        written_names.append(f"{table}.parquet")
         if part.empty:
             empty_tables.append(table)
         else:
@@ -1326,16 +1385,22 @@ def prepare(
         calls += vendor_industry_calls
     industry, industry_provenance = merge_industry(local_industry, vendor_industry, universe=resolved_universe)
     industry.to_parquet(target / INDUSTRY_FILE, engine="pyarrow", index=False)
+    written_names.append(INDUSTRY_FILE)
     if not industry_codes:
         industry_codes = tuple(sorted(industry["indus_code"].astype(str).unique()))
 
+    written_names.append(FUNDAMENTALS_MANIFEST)
     (target / FUNDAMENTALS_MANIFEST).write_text(
         json.dumps(
             {
                 "symbols": list(resolved_universe),
                 "symbol_count": len(resolved_universe),
-                "start_quarter": FINANCIAL_START_QUARTER,
-                "end_quarter": FINANCIAL_END_QUARTER,
+                # The quarters the *files* cover, not the range the merge is
+                # contracted to span.  Those differ whenever the local cache
+                # starts later than 2016q4, and a manifest that disagrees with
+                # the parquet beside it is the same defect as a mislabelled key.
+                "start_quarter": _quarter_label(financial_report_window[0]),
+                "end_quarter": _quarter_label(financial_report_window[1]),
                 "fields": {table: sorted(FINANCIAL_FIELDS[table]) for table in FINANCIAL_TABLES},
                 "field_count": sum(len(names) for names in FINANCIAL_FIELDS.values()),
                 "rows": {table: int(len(financials.loc[financials["table"] == table])) for table in FINANCIAL_TABLES},
@@ -1444,13 +1509,19 @@ def prepare(
     manifest.shortfall = payload["shortfall"]
 
     # --- commit: verify the staged copy, back up, then replace file by file ---
-    # ``expected_files`` is everything the staged directory must contain: the
-    # replaced panels plus nothing else.  The two manifests are written after the
-    # replace, so they are deliberately not in this set.
-    staged_names = sorted(path.name for path in staged.iterdir() if path.is_file())
+    # ``expected_files`` is what the write path *says* it produced, not what the
+    # directory happens to contain.  Deriving it from the directory made the
+    # comparison compare a set with itself: ``missing`` and ``unexpected`` were
+    # empty by construction, so the check could not fail.  ``prep_manifest.json``
+    # and ``coverage_report.json`` are written after the replace and so are
+    # deliberately absent from this list.
+    # ``set`` because the close dump and the worker layout both write
+    # ``adjclose.parquet``; two writers producing one name is fine, one name
+    # counted twice against the directory is not.
+    expected_files = sorted(set(written_names))
     verify_staged(
         staged,
-        expected_files=staged_names,
+        expected_files=expected_files,
         price_fields=sorted(price_fields),
     )
     backup = backup_target(output_root)
@@ -1473,7 +1544,9 @@ def prepare(
     payload["preserved_files"] = sorted(preserved)
     payload["written_files"] = sorted([*written, *POST_REPLACE_FILES])
     payload["staging_dir"] = str(staged)
-    payload["staging_check"] = f"verified {len(staged_names)} staged files before the replace"
+    payload["staging_check"] = (
+        f"verified {len(expected_files)} staged files against the write path's own record"
+    )
     payload["staging_cleanup"] = staged_cleanup
     payload["sources"]["backup"] = payload["backup"]
     sources = payload["sources"]

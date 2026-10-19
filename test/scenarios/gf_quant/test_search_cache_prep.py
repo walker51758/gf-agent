@@ -1120,6 +1120,108 @@ def test_verify_staged_requires_the_contracted_price_fields(tmp_path: Path) -> N
         )
 
 
+def test_a_file_the_write_path_claimed_but_did_not_leave_is_caught(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A writer that claims a name and leaves nothing behind must fail the run.
+
+    The interference is at the *writer*, not at the check: ``to_parquet`` is
+    wrapped so that one specific name silently writes nothing, while the write
+    path still records it.  If the expected list were re-scanned from the
+    directory, the scan would already be missing that file and the comparison
+    would come out empty -- which is exactly the defect this test exists to
+    catch, so the test has to produce the disagreement before the scan can see
+    it.
+    """
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+
+    real_to_parquet = pd.DataFrame.to_parquet
+    swallowed = "adjhigh.parquet"
+
+    def eat_one_frame(self, path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if Path(path).name == swallowed:
+            return None
+        return real_to_parquet(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", eat_one_frame)
+    target = tmp_path / "search_cache"
+    with pytest.raises(RuntimeError, match="missing"):
+        prep.prepare(
+            target,
+            force=True,
+            local_root=source,
+            universe=tuple(LOCAL_SYMBOLS),
+            fundamental_pull=_stub_financial_pull([]),
+            industry_pull=_stub_industry_pull([]),
+        )
+    assert not (target / prep.PREP_MANIFEST).exists(), "a refused run writes no manifest"
+
+
+def test_a_file_no_writer_accounts_for_is_caught(tmp_path: Path, monkeypatch) -> None:
+    """A stray parquet in the staging directory must be reported, not delivered.
+
+    Again the interference is at a writer: the industry table's write also drops
+    an extra file beside itself.  Nothing records that file, so the check must
+    see it as something no writer accounts for.  A check that re-scanned the
+    directory would compare the directory with itself and pass.
+    """
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+
+    real_to_parquet = pd.DataFrame.to_parquet
+    stowaway = "stray.parquet"
+
+    def add_a_stowaway(self, path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        out = real_to_parquet(self, path, *args, **kwargs)
+        if Path(path).name == prep.INDUSTRY_FILE:
+            real_to_parquet(
+                pd.DataFrame({"dt": [pd.Timestamp("2020-01-02")], "symbol": ["A"], "value": [1.0]}),
+                Path(path).parent / stowaway,
+                index=False,
+            )
+        return out
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", add_a_stowaway)
+    target = tmp_path / "search_cache"
+    with pytest.raises(RuntimeError, match="unexpected"):
+        prep.prepare(
+            target,
+            force=True,
+            local_root=source,
+            universe=tuple(LOCAL_SYMBOLS),
+            fundamental_pull=_stub_financial_pull([]),
+            industry_pull=_stub_industry_pull([]),
+        )
+    assert not (target / stowaway).exists(), "a stray file must not reach the target"
+
+
+def test_the_written_name_record_matches_what_the_run_delivers(built: Path) -> None:
+    """The delivered cache is exactly the files the record named.
+
+    ``built`` is a completed run.  Its ``replaced_files`` is the list the replace
+    moved in; every one of them must exist, and nothing else in the directory may
+    exist beyond the two manifests written afterwards and whatever the run
+    deliberately preserved.  This is what keeps the two tests above from being
+    satisfied by a record that simply names everything.
+    """
+
+    payload = _manifest(built)
+    replaced = payload["replaced_files"]
+    assert replaced, "a completed run must report the files it wrote"
+    for name in replaced:
+        assert (built / name).exists(), f"{name} was claimed but is not in the target"
+
+    on_disk = {path.name for path in built.iterdir() if path.is_file()}
+    accounted = set(replaced) | set(payload["post_replace_files"]) | set(payload["preserved_files"])
+    assert on_disk == accounted, f"unaccounted files: {sorted(on_disk - accounted)}"
+    assert "adjclose.parquet" in replaced
+
+
 def test_a_failed_staged_check_leaves_the_target_untouched(tmp_path: Path, monkeypatch) -> None:
     """The check runs before the backup and before any move into the target."""
 
@@ -1260,6 +1362,29 @@ def test_the_financial_quarter_keys_say_what_they_are(tmp_path: Path, monkeypatc
     assert payload["financial_quarters"] != payload["financial_pull_quarters"]
 
 
+def test_the_fundamentals_manifest_names_the_quarters_its_files_hold(
+    built: Path,
+) -> None:
+    """``fundamentals_manifest.json`` must agree with the parquet beside it.
+
+    The merge is contracted to 2016q4..2024q4, but the fixture's files start at
+    2016-03-31 -- one quarter earlier.  A manifest that repeats the contract
+    range while the files hold a different one is the same defect as a
+    mislabelled key: two readings of the same fact that do not match.
+    """
+
+    payload = json.loads((built / prep.FUNDAMENTALS_MANIFEST).read_text(encoding="utf-8"))
+    reports = []
+    for table in FINANCIAL_TABLES:
+        part = pd.read_parquet(built / f"{table}.parquet")
+        reports.append(pd.to_datetime(part["report"]))
+    first = min(series.min() for series in reports)
+    last = max(series.max() for series in reports)
+
+    assert payload["start_quarter"] == f"{first.year}q{first.quarter}", payload["start_quarter"]
+    assert payload["end_quarter"] == f"{last.year}q{last.quarter}", payload["end_quarter"]
+
+
 def test_a_cache_that_needed_no_financial_pull_reports_none(tmp_path: Path, monkeypatch) -> None:
     stub = _StubRqdatac()
     _install(monkeypatch, stub)
@@ -1295,12 +1420,15 @@ def test_a_cache_that_needed_no_financial_pull_reports_none(tmp_path: Path, monk
     assert payload["financial_report_window"][1] == "2024-12-31"
 
 
-def test_the_report_window_ignores_a_table_with_no_rows(tmp_path: Path, monkeypatch) -> None:
-    """An empty table must not poison the window with ``NaT``.
+def test_a_missing_financial_table_refuses_the_run_before_any_write(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A contracted financial table that no source can serve aborts the run.
 
-    ``cashflow`` carries no rows at all while the other two tables do.  The
-    window has to be measured over the tables that exist, and the empty one has
-    to be named in the manifest rather than silently dropped.
+    ``cashflow`` is deleted locally and withheld by the vendor, so its parquet
+    would have no rows.  The staged check names it and the run stops with the
+    target untouched.  The window arithmetic is never reached -- which is why
+    this test asserts a refusal and not a window.
     """
 
     stub = _StubRqdatac()
