@@ -1295,33 +1295,6 @@ def test_a_cache_that_needed_no_financial_pull_reports_none(tmp_path: Path, monk
     assert payload["financial_report_window"][1] == "2024-12-31"
 
 
-def test_the_report_window_ignores_a_table_with_no_rows() -> None:
-    """A zero-row table used to reach ``NaT.strftime`` and raise a pandas error.
-
-    The builder now derives the window from the tables that carry rows.  This
-    exercises the derivation itself, because a zero-row table can no longer get
-    through ``prepare`` -- the staged check rejects it first, which is the
-    earlier and more precise failure.
-    """
-
-    table_with_rows = pd.DataFrame({"report": [pd.Timestamp("2016-03-31"), pd.Timestamp("2024-12-31")]})
-    table_without_rows = pd.DataFrame({"report": pd.to_datetime([])})
-
-    bounds: list[pd.Timestamp] = []
-    empty: list[str] = []
-    for name, part in (("income", table_with_rows), ("cashflow", table_without_rows)):
-        if part.empty:
-            empty.append(name)
-            continue
-        reports = pd.to_datetime(part["report"]).dropna()
-        if not reports.empty:
-            bounds.extend([reports.min(), reports.max()])
-
-    assert empty == ["cashflow"]
-    assert min(bounds).strftime("%Y-%m-%d") == "2016-03-31"
-    assert max(bounds).strftime("%Y-%m-%d") == "2024-12-31"
-
-
 def test_the_report_window_ignores_a_table_with_no_rows(tmp_path: Path, monkeypatch) -> None:
     """An empty table must not poison the window with ``NaT``.
 
