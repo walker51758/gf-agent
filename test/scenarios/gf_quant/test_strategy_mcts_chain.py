@@ -48,6 +48,10 @@ from rdagent.scenarios.gf_quant.strategy.search.runner import build_local_propos
 
 SYMBOLS = tuple(f"S{index:03d}.XSHE" for index in range(14))
 DATES = pd.bdate_range("2021-01-04", "2023-12-29")
+# The fixture cache's own span.  The run-level default window (2020-01-01 ..
+# 2024-12-31) deliberately exceeds it, so a test that wants a covered period
+# names one instead of relying on the default.
+WINDOW_3Y = ("2021-01-04", "2023-12-29")
 
 
 @pytest.fixture(scope="module")
@@ -91,23 +95,56 @@ def test_synthetic_cache_carries_every_field_the_dsl_is_prompted_with(cache: Sea
 def test_settings_keep_the_calendar_years_the_annual_gate_needs(cache: SearchDataCache) -> None:
     """A window that skips a covered year fails the annual gate for no reason."""
 
-    settings = settings_for_cache(cache, minimum_calendar_years=3)
+    settings = settings_for_cache(cache, window=("2021-01-04", "2023-12-29"), minimum_calendar_years=3)
     window = cache.trading_dates()
     window = window[(window >= settings.start) & (window <= settings.end)]
     assert len(set(window.year)) >= 3
+
+
+def test_settings_take_the_run_window_not_a_module_constant(cache: SearchDataCache) -> None:
+    """The window is a run parameter: two runs, two periods, one function.
+
+    The default is 2020-01-01 .. 2024-12-31, which this fixture cache does not
+    cover; what is asserted here is that a caller's window is honoured exactly,
+    because that is what lets the factor verdict and the backtest describe one
+    period.
+    """
+
+    settings = settings_for_cache(cache, window=("2021-06-01", "2022-12-30"))
+    assert settings.start == "2021-06-01"
+    assert settings.end == "2022-12-30"
+    defaulted = settings_for_cache(cache)
+    assert defaulted.start >= "2020-01-01"
+    assert defaulted.end <= "2024-12-31"
+
+
+def test_effective_window_is_the_intersection_and_is_reported_not_hidden(cache: SearchDataCache) -> None:
+    """A cache that cannot cover the request yields the dates it can, not an error."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.factor_eval import effective_window
+
+    # The fixture runs 2021-01-04 .. 2023-12-29.  The M1 default cannot be met.
+    start, end = effective_window(cache, ("2020-01-01", "2024-12-31"))
+    assert start == "2021-01-04"
+    assert end == "2023-12-29"
+    # A request inside the cache comes back unchanged.
+    assert effective_window(cache, ("2022-01-03", "2022-12-30")) == ("2022-01-03", "2022-12-30")
+    # No overlap is still an error: there is nothing to score.
+    with pytest.raises(ValueError, match="no overlap"):
+        effective_window(cache, ("2030-01-01", "2030-12-31"))
 
 
 def test_settings_refuse_an_observation_requirement_the_window_cannot_meet(cache: SearchDataCache) -> None:
     """The observation count is a function of the stride; asking for more fails loudly."""
 
     with pytest.raises(ValueError, match="observations"):
-        settings_for_cache(cache, sample_step=5, minimum_observations=10_000)
+        settings_for_cache(cache, window=WINDOW_3Y, sample_step=5, minimum_observations=10_000)
 
 
 def test_the_evaluator_produces_a_real_rank_ic_through_the_worker_path(cache: SearchDataCache, tmp_path: Path) -> None:
     """The number must come from the worker's own series, not a local reimplementation."""
 
-    settings = settings_for_cache(cache, minimum_calendar_years=3)
+    settings = settings_for_cache(cache, window=WINDOW_3Y, minimum_calendar_years=3)
     evaluator = LocalRankICFactorEvaluator(cache=cache, settings=settings, artifact_dir=tmp_path / "artifacts")
     candidate = FactorCandidate(
         name="probe_vol",
@@ -131,7 +168,7 @@ def test_the_evaluator_fails_closed_on_an_operator_outside_the_allow_list(
 ) -> None:
     """The DSL's own validation must still be doing the rejecting."""
 
-    settings = settings_for_cache(cache, minimum_calendar_years=3)
+    settings = settings_for_cache(cache, window=WINDOW_3Y, minimum_calendar_years=3)
     evaluator = LocalRankICFactorEvaluator(cache=cache, settings=settings, artifact_dir=tmp_path / "artifacts")
     candidate = FactorCandidate(
         name="probe_bad", family="price_volume", hypothesis="probe", expression="os_system('ls')"
@@ -536,7 +573,7 @@ def test_the_return_profile_is_the_daily_long_short_spread(cache: SearchDataCach
 
     evaluator = LocalRankICFactorEvaluator(
         cache=cache,
-        settings=settings_for_cache(cache, minimum_calendar_years=1),
+        settings=settings_for_cache(cache, window=WINDOW_3Y, minimum_calendar_years=1),
         artifact_dir=tmp_path / "artifacts",
     )
     candidate = FactorCandidate(
@@ -568,7 +605,7 @@ def test_the_profile_and_the_metrics_describe_the_same_series(cache: SearchDataC
 
     evaluator = LocalRankICFactorEvaluator(
         cache=cache,
-        settings=settings_for_cache(cache, minimum_calendar_years=1),
+        settings=settings_for_cache(cache, window=WINDOW_3Y, minimum_calendar_years=1),
         artifact_dir=tmp_path / "artifacts",
     )
     result = evaluator(

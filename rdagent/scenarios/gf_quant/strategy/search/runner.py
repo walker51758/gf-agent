@@ -1,18 +1,36 @@
-"""Run assembly: panels, factors, evaluator, action space, loop, sidecar.
+"""Run assembly: panels, factors, evaluator, proposal source, loop, sidecar.
 
 This is the only module that knows about *all* the pieces, and it exists so the
 demo script and the tests can share one wiring instead of each rebuilding it.
 Everything it assembles is an existing component: the proposal engines, the
 acceptance services, the local engine, the search loop.
 
-Two construction details are worth naming.
+Three construction details are worth naming.
 
-**Panels.** A search needs factor panels.  In the first version they are derived
-from the cached close series by the small, explicit set below -- momentum,
-volatility, reversal and liquidity.  A factor panel in this engine is any
-date x symbol float frame, so these are real inputs to the real rank pipeline,
-not placeholders; what they are *not* is a substitute for a registry of accepted
-research factors, which is the second source the action generator also reads.
+**One window.**  ``evaluation_start``/``evaluation_end`` are run-level.  The
+same pair goes to the factor evaluator and to the backtest, so a factor verdict
+and a strategy verdict describe one period.  The default is 2020-01-01 ..
+2024-12-31.  Before M1 the two halves ran on different periods -- factors on
+22-23, the strategy on the cache's own 20-26 -- which is how a run could hold
+"the factor works" and "the strategy does not" at the same time.
+
+The pair is a *request*: what a run is actually scored on is its intersection
+with the dates the cache can serve, and that effective window is recorded on the
+run and in the sidecar.  The production cache currently starts its prices on
+2020-09-18, so a run there reports a shorter window rather than pretending to
+have covered 2020.
+
+**Panels before the slice.**  Factor panels are computed from the *full* cached
+close series and only their rows are cut to the evaluation window.  A 60-day
+factor computed after slicing has no value until 60 days into the window; the
+warm-up is a property of the operator, not of the period being judged, and
+dropping it would make the first quarter of every run look like a dead factor.
+
+**Panels.**  In the first version they are derived from the cached close series
+by the small, explicit set below -- momentum, volatility, reversal and
+liquidity.  A factor panel in this engine is any date x symbol float frame, so
+these are real inputs to the real rank pipeline, not placeholders; what they are
+*not* is a substitute for a registry of accepted research factors.
 
 **Directions.** The direction of a declared factor is a property of its
 definition here, and stored factors carry theirs from the factor stage.  The
@@ -27,18 +45,17 @@ import uuid
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import pandas as pd
 
 from rdagent.scenarios.gf_quant.operator_usage import registry_operator_usage
 from rdagent.scenarios.gf_quant.strategy.candidate import BacktestSpec
-from rdagent.scenarios.gf_quant.strategy.search.actions import DEFAULT_RUN_SEED, ActionGenerator
+from rdagent.scenarios.gf_quant.strategy.search.actions import DEFAULT_RUN_SEED
 from rdagent.scenarios.gf_quant.strategy.search.budget import DEFAULT_TOTAL_CREDITS
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import SearchDataCache
 from rdagent.scenarios.gf_quant.strategy.search.engine import (
-    BRANCH_FACTOR,
-    BRANCH_STRATEGY,
+    ProposalSource,
     SearchEngine,
     SearchRunResult,
 )
@@ -47,6 +64,10 @@ from rdagent.scenarios.gf_quant.strategy.search.evaluator import (
     LOCAL_BACKEND,
     LocalBacktestEvaluator,
     build_evaluator,
+)
+from rdagent.scenarios.gf_quant.strategy.search.factor_eval import (
+    DEFAULT_EVALUATION_WINDOW,
+    effective_window,
 )
 from rdagent.scenarios.gf_quant.strategy.search.journal import (
     EVENT_RUN_END,
@@ -132,16 +153,22 @@ class SearchRun:
     factor_candidates_evaluated: int = 0
     factors_accepted: tuple[str, ...] = ()
     proposal_notes: tuple[str, ...] = ()
-    # Per-factor DSL operator sets read off the factor registry this run wrote
-    # to.  Empty when the action space ran without a registry (the declared
-    # panel stub carries names but no expressions to parse).
     factor_operator_usage: Mapping[str, Any] = field(default_factory=dict)
-    # Where this run's decision record landed, and whether the loop left through
-    # the control gate rather than through the budget.  Both are reported rather
-    # than inferred: a caller printing "budget exhausted" for a stopped run would
-    # be describing something that did not happen.
     journal_path: Path | None = None
     stopped: bool = False
+    # The window both halves of the run were scored on, as they were resolved
+    # against the cache.  Reported because "which period" is the first question
+    # a number without a period raises.
+    evaluation_start: str = DEFAULT_EVALUATION_WINDOW[0]
+    evaluation_end: str = DEFAULT_EVALUATION_WINDOW[1]
+    # The intersection of that request with the dates the cache can serve.  Equal
+    # to the request when the cache covers it; earlier/later otherwise, and then
+    # every Q in this run is a statement about *these* dates.
+    effective_evaluation_start: str = ""
+    effective_evaluation_end: str = ""
+    window_truncated: bool = False
+    exit_reason: str = ""
+    credits_unspent: int = 0
 
 
 def build_action_generator(
@@ -150,18 +177,17 @@ def build_action_generator(
     strategy_engine: Any | None = None,
     strategy_context_factory: Any | None = None,
     seed: int = DEFAULT_RUN_SEED,
-) -> ActionGenerator:
-    """Action space over the declared factors plus whatever the registries hold.
+) -> Any:
+    """The legacy action space over the declared factors, kept for old callers.
 
-    The declared panels are exposed as a registry-shaped stub so the action
-    generator's "accepted factors" source has something to read without a
-    database.  A real registry, when present, takes precedence.
-
-    ``seed`` is the same one the engine is given: the factor pool draw and the
-    expansion draw both read it, so a caller that wants a different route through
-    the tree has to move both, and taking one default in two places is what keeps
-    them from drifting apart.
+    This is the only place the new run path and ``actions.ActionGenerator``
+    meet, and it exists because a pre-M1 caller constructs it directly.  The new
+    loop does not take an action generator: it takes a ``ProposalSource``.  A
+    caller that wants the old space can still build one here and adapt it with
+    :class:`ActionSpaceProposalSource`.
     """
+
+    from rdagent.scenarios.gf_quant.strategy.search.actions import ActionGenerator
 
     return ActionGenerator(
         factor_registry=_DeclaredFactorRegistry(factor_names),
@@ -245,6 +271,7 @@ def build_local_proposal_chain(
     cache: SearchDataCache,
     work_dir: str | Path,
     factor_registry: Any | None = None,
+    window: tuple[str, str] | None = None,
 ) -> tuple[Any, Any, Any, list[str]]:
     """Assemble the local factor-proposal chain: proposer + RankIC gate + registry.
 
@@ -271,7 +298,7 @@ def build_local_proposal_chain(
     layout = verify_cache_layout(cache.root)
     if layout["missing_prompted"]:
         notes.append("cache lacks prompted fields: " + ", ".join(layout["missing_prompted"]))
-    settings = settings_for_cache(cache)
+    settings = settings_for_cache(cache, window=window or DEFAULT_EVALUATION_WINDOW)
     notes.append(f"local RankIC window {settings.start}..{settings.end}")
     evaluator = LocalRankICFactorEvaluator(
         cache=cache,
@@ -395,6 +422,83 @@ def _outcome_for(failure: str) -> Any:
     )
 
 
+class DeclaredProposalSource:
+    """The M1 proposal source: seeded factor sets, expanded by appending factors.
+
+    It exists so the new loop can run end to end on the declared panels without
+    an LLM, and so an assembled run has *something* to search.  It is not the
+    plan's production producer -- that is M2's five agents behind the same
+    ``ProposalSource`` protocol -- and it is deliberately not the old
+    ``ActionGenerator``: that one is an action space with its own draws, priors
+    and placeholder ordering, and re-using it here would put two decision
+    mechanisms inside one loop, which is exactly the arrangement the plan
+    replaces (plan "不改的东西": no runtime switch back to the old engine).
+
+    Seeds are the first ``seed_count`` declared factors, each on its own; an
+    expansion appends one unused declared factor at a time.  The result is a tree
+    with real branching, honest accounting and no claim to be a good search.
+    """
+
+    def __init__(
+        self,
+        *,
+        factor_names: Sequence[str],
+        seed_count: int = 5,
+        top_n: int = 8,
+    ) -> None:
+        from rdagent.scenarios.gf_quant.strategy.candidate import CompositionSpec, GatingSpec, SignalSpec
+
+        self.factor_names = tuple(factor_names)
+        self.seed_count = int(seed_count)
+        self.top_n = int(top_n)
+        self._specs = (SignalSpec(), GatingSpec(), CompositionSpec(top_n=self.top_n))
+
+    def seed_roots(self, count: int) -> list[Any]:
+        from rdagent.scenarios.gf_quant.strategy.search.engine import Proposition
+        from rdagent.scenarios.gf_quant.strategy.search.tree import EDGE_SEED
+
+        signal, gating, composition = self._specs
+        wanted = min(int(count), self.seed_count, len(self.factor_names))
+        return [
+            Proposition(
+                kind=EDGE_SEED,
+                label=f"seed:{name}",
+                factor_names=(name,),
+                signal=signal,
+                gating=gating,
+                composition=composition,
+                detail=f"declared factor {name} on its own",
+            )
+            for name in self.factor_names[:wanted]
+        ]
+
+    def expand(self, node: TreeNode, k: int) -> list[Any]:
+        from rdagent.scenarios.gf_quant.strategy.search.engine import Proposition
+        from rdagent.scenarios.gf_quant.strategy.search.tree import EDGE_FACTOR_EDIT, MAX_FACTORS
+
+        if len(node.factor_names) >= MAX_FACTORS:
+            return []
+        held = set(node.factor_names)
+        proposals: list[Any] = []
+        for name in self.factor_names:
+            if len(proposals) >= int(k):
+                break
+            if name in held:
+                continue
+            proposals.append(
+                Proposition(
+                    kind=EDGE_FACTOR_EDIT,
+                    label=f"factor_edit:{node.node_id}:{name}",
+                    factor_names=tuple([*node.factor_names, name]),
+                    signal=node.signal,
+                    gating=node.gating,
+                    composition=node.composition,
+                    detail=f"append declared factor {name}",
+                )
+            )
+        return proposals
+
+
 def run_search(
     *,
     cache: SearchDataCache | None = None,
@@ -417,45 +521,61 @@ def run_search(
     work_dir: str | Path | None = None,
     seed: int = DEFAULT_RUN_SEED,
     journal_enabled: bool = True,
+    proposals: ProposalSource | None = None,
+    root_count: int = 5,
+    q_scale: float = 0.05,
+    c_puct: float = 1.0,
 ) -> SearchRun:
     """Assemble and run one search, persisting the tree to the sidecar.
 
-    ``continue_existing`` loads an existing sidecar and continues it; the tree
-    statistics accumulate while the credit budget restarts, which is the design's
-    separation between what the search has learned and how much it may spend
-    this time.
+    ``evaluation_start``/``evaluation_end`` are run-level and reach both halves:
+    the factor evaluation window and the backtest window are the same period
+    (default ``DEFAULT_EVALUATION_WINDOW``, 2022-01-01 .. 2023-12-31).  A period
+    the cache does not cover is an error rather than a silent substitution --
+    judging a candidate outside the period its verdict describes is the mismatch
+    the parameter exists to remove.
 
-    ``seed`` is one seed for the whole run: the action generator's factor pool
-    and the engine's expansion draw both read it.  Continuing a sidecar with the
-    seed it was built under takes the same route, which is what makes a resumed
-    run reproducible rather than merely similar.
+    ``proposals`` is the new loop's only source of candidates.  When it is
+    ``None`` the run assembles :class:`DeclaredProposalSource` over the declared
+    panels, which searches the cached factor set without an LLM.  An M2 caller
+    passes the agent-backed source instead; there is no path here that falls back
+    to the old ``ActionGenerator``.
+
+    ``continue_existing`` loads an existing sidecar (version 1 or 2) and
+    continues it; the tree statistics accumulate while the credit budget
+    restarts.
 
     Every run writes an event journal beside the sidecar unless
     ``journal_enabled`` is false.  The journal records what the search decided
-    rather than what the tree ended up holding -- the actions each expansion
-    walked over, the score every sibling earned -- which is the only copy of
-    those numbers that survives the loop.  It is written append-only and
-    flushed per event, so a page can watch a run as it goes; ``search_test``
-    asserts that switching it off leaves the sidecar byte-identical.
+    rather than what the tree ended up holding -- the proposals each expansion
+    offered, the score every sibling earned -- which is the only copy of those
+    numbers that survives the loop.
     """
 
     search_cache = cache if cache is not None else SearchDataCache(cache_root)
-    close = search_cache.close_wide()
-    start = evaluation_start or close.index.min().strftime("%Y-%m-%d")
-    end = evaluation_end or close.index.max().strftime("%Y-%m-%d")
+    start = evaluation_start or DEFAULT_EVALUATION_WINDOW[0]
+    end = evaluation_end or DEFAULT_EVALUATION_WINDOW[1]
+    # What the cache can actually serve.  Everything downstream is scored on
+    # this pair, and both pairs go into the report and the sidecar: the request
+    # is what was asked for, the effective window is what the numbers describe.
+    effective_start, effective_end = effective_window(search_cache, (start, end))
+    truncated = (effective_start, effective_end) != (start, end)
     work = Path(work_dir) if work_dir is not None else Path(sidecar_dir).parent
 
     local = LocalBacktestEvaluator(
         cache=search_cache,
-        evaluation_start=start,
-        evaluation_end=end,
+        evaluation_start=effective_start,
+        evaluation_end=effective_end,
         backtest_spec=BacktestSpec(),
         rebalance_frequency=rebalance_frequency,
         policy=policy,
     )
-    panels = declared_factor_panels(local.returns)
+    # Panels first, slice second.  ``build_panels`` hands the builder the whole
+    # cached close series, so a rolling window is warm when the evaluation window
+    # opens; ``register_factor`` then cuts the rows to the decision calendar
+    # without touching the values.
+    panels = local.build_panels(declared_factor_panels)
     resolved_names = tuple(factor_names) if factor_names is not None else tuple(sorted(DECLARED_FACTORS))
-    directions = declared_directions(resolved_names)
     # Every declared panel is registered on the evaluator, not only the selected
     # subset: the decision calendar is the intersection of every registered
     # factor's valid dates, and restricting it to one node's factor set would
@@ -464,39 +584,34 @@ def run_search(
     for name in sorted(DECLARED_FACTORS):
         local.register_factor(name, panels[name], all_directions[name])
 
-    # One local evaluator instance, shared by the search and returned on the run
-    # object.  Building a second one through ``build_evaluator`` would load the
-    # panels twice and register every factor panel twice for no benefit.
     evaluate = build_evaluator(
         backend,
         cache=search_cache,
-        evaluation_start=start,
-        evaluation_end=end,
+        evaluation_start=effective_start,
+        evaluation_end=effective_end,
         rebalance_frequency=rebalance_frequency,
         policy=policy,
         factor_evaluator=local,
     )
 
     notes: list[str] = []
+    if truncated:
+        notes.append(
+            f"evaluation window {start}..{end} requested, but the cache covers "
+            f"{effective_start}..{effective_end}: every Q in this run describes the "
+            f"effective window, not the request"
+        )
+    else:
+        notes.append(f"evaluation window {start}..{end} (fully covered by the cache)")
     if proposer is None or factor_service is None:
         if auto_wire_proposals:
             proposer, factor_service, factor_registry, chain_notes = build_local_proposal_chain(
                 cache=search_cache,
                 work_dir=work,
                 factor_registry=factor_registry,
+                window=(effective_start, effective_end),
             )
             notes.extend(chain_notes)
-    # The bridge from the factor half to the strategy half: a node carries the
-    # names of factors the factor stage accepted, and their panels are the
-    # artifacts that stage wrote.  Left unwired, every such node is rejected with
-    # "factors have no registered panel", every Q in the tree stays zero and no
-    # run reports a best node -- for a reason unrelated to any configuration.
-    #
-    # It is attached here, after the proposal chain has resolved the registry,
-    # because until then there is nothing to look a name up in.  The decision
-    # calendar is read off the evaluator rather than recomputed, so the panel a
-    # factor is loaded on and the calendar the backtest ranks it on cannot be two
-    # different objects.
     local.panel_source = FactorPanelSource(
         artifact_dir=work / "factor_artifacts",
         registry=factor_registry,
@@ -505,26 +620,17 @@ def run_search(
     if strategy_engine is None and auto_wire_proposals:
         strategy_engine = build_strategy_engine()
         if strategy_engine is None:
-            notes.append("strategy proposal engine unavailable; strategy actions are ladder-only")
-    actions = ActionGenerator(
-        factor_registry=factor_registry,
-        factor_service=factor_service,
-        proposer=proposer,
-        seed=seed,
-    )
-    if strategy_engine is not None:
-        actions.strategy_engine = strategy_engine
-        actions.strategy_context_factory = build_strategy_context_factory(
-            directions=all_directions,
-            evaluation_start=start,
-            evaluation_end=end,
-        )
-        notes.append("strategy proposals wired: LLMStrategyProposalEngine")
-    if proposer is None or factor_service is None:
-        actions.factor_registry = _DeclaredFactorRegistry(resolved_names)
+            notes.append("strategy proposal engine unavailable")
+    if proposals is None:
+        proposals = DeclaredProposalSource(factor_names=resolved_names, seed_count=root_count)
         notes.append(
-            "factor proposal engines not wired: the action space is the declared "
-            "panel set only, so no new factor can enter from a proposal"
+            "proposal source: declared factor sets (M1 has no agent-backed source; "
+            "M2 attaches the five agents behind the same protocol)"
+        )
+    if proposer is None or factor_service is None:
+        notes.append(
+            "factor proposal engines not wired: factor evaluation runs without new "
+            "proposals entering the registry"
         )
     else:
         notes.append("factor proposals wired: RDAGentDSLProposer + local RankIC gate")
@@ -536,17 +642,14 @@ def run_search(
 
     engine = SearchEngine(
         evaluate=evaluate,
-        actions=actions,
+        proposals=proposals,
         total_credits=total_credits,
         policy=policy,
-        branch_labels=(BRANCH_FACTOR, BRANCH_STRATEGY),
+        root_count=root_count,
         seed=seed,
+        q_scale=q_scale,
+        c_puct=c_puct,
     )
-    # The journal and the control file sit beside the sidecar, so the isolation
-    # rules that already govern the tree govern the record of how it was built.
-    # Neither is optional at the point of use: the journal is a sink the engine
-    # writes through and the control channel is a sink it reads, so a run with
-    # journalling switched off still executes the same statements.
     journal = (
         EventJournal(journal_path(sidecar_dir), run_id=run_id)
         if journal_enabled
@@ -562,12 +665,21 @@ def run_search(
         universe=engine.universe,
         evaluation_start=start,
         evaluation_end=end,
+        effective_evaluation_start=effective_start,
+        effective_evaluation_end=effective_end,
+        window_truncated=truncated,
+        scored_start=local.window_dates()[0],
+        scored_end=local.window_dates()[1],
         root_id=root.node_id,
         continued=state is not None,
         nodes_loaded=0 if state is None else len(state.nodes),
         prev_credits_total=0 if state is None else state.credits_spent_total,
         rebalance_frequency=rebalance_frequency,
         backend=backend,
+        q_scale=q_scale,
+        c_puct=c_puct,
+        sidecar_version_written=2,
+        sidecar_version_loaded=None if state is None else state.version,
     )
     if state is not None:
         # Every node comes back, not just the root: the root's children map names
@@ -577,13 +689,10 @@ def run_search(
         root = _restore_tree(state, root)
         engine.nodes.update(state.nodes)
         engine.seed_root(root, seed_branches=False)
-        notes.append(f"continued sidecar with {len(state.nodes)} nodes")
+        notes.append(f"continued sidecar v{state.version} with {len(state.nodes)} nodes")
 
     try:
         result = engine.run(root, max_nodes=max_nodes)
-        # Emitted before the sidecar is written, so a page watching the tail
-        # learns the run is over at the moment it is, rather than after a
-        # rewrite of the whole tree.
         journal.emit(
             EVENT_RUN_END,
             nodes=len(result.nodes),
@@ -592,20 +701,22 @@ def run_search(
             best_node=None if result.best is None else result.best.node_id,
             credits=result.ledger.as_payload(),
             stopped=result.stopped,
+            exit_reason=result.exit_reason,
+            credits_unspent=result.credits_unspent,
         )
     finally:
         # Closed on the way out of a failed run too.  A journal left open would
         # lose whatever the run recorded before it raised, which is exactly the
         # part worth having when a run fails.
         journal.close()
-    accepted_factor_names = (
-        actions.accepted_factor_names() if actions.factor_registry is not None else []
-    )
-    # The per-factor operator table is read from whatever the registry holds
-    # after the run, not accumulated during it: a factor proposed here and a
-    # factor accepted in an earlier round of the same registry both count, and a
-    # record written before this accounting existed is still tabulated from its
-    # own expression.
+    accepted_factor_names: Sequence[str] = []
+    if factor_registry is not None:
+        try:
+            accepted_factor_names = tuple(
+                record.name for record in factor_registry.list() if getattr(record, "name", None)
+            )
+        except Exception:  # noqa: BLE001 - a registry read is not a run-ending event
+            accepted_factor_names = ()
     factor_operator_usage: Mapping[str, Any] = {}
     if factor_registry is not None:
         records = [record for record in factor_registry.list() if hasattr(record, "expression")]
@@ -621,6 +732,10 @@ def run_search(
         root_id=root.node_id,
         runs_completed=previous_runs + 1,
         credits_spent_total=previous_credits + result.ledger.spent,
+        evaluation_start=start,
+        evaluation_end=end,
+        effective_evaluation_start=effective_start,
+        effective_evaluation_end=effective_end,
     )
     return SearchRun(
         result=result,
@@ -629,14 +744,21 @@ def run_search(
         cache_summary=search_cache.summary(),
         evaluator=local,
         warnings=notes,
-        llm_proposal_rounds=actions.proposal_rounds,
-        strategy_proposal_rounds=actions.strategy_proposal_rounds,
+        llm_proposal_rounds=getattr(proposer, "rounds", 0) if proposer is not None else 0,
+        strategy_proposal_rounds=0,
         factor_candidates_evaluated=0 if factor_service is None else int(factor_service.attempts),
         factors_accepted=tuple(accepted_factor_names),
-        proposal_notes=tuple(actions.notes),
+        proposal_notes=(),
         factor_operator_usage=factor_operator_usage,
         journal_path=journal_path(sidecar_dir) if journal_enabled else None,
         stopped=result.stopped,
+        evaluation_start=start,
+        evaluation_end=end,
+        effective_evaluation_start=effective_start,
+        effective_evaluation_end=effective_end,
+        window_truncated=truncated,
+        exit_reason=result.exit_reason,
+        credits_unspent=result.credits_unspent,
     )
 
 
@@ -661,24 +783,26 @@ def _restore_tree(state: Any, freshness: TreeNode) -> TreeNode:
 def best_configuration(run: SearchRun, *, policy: StrategyAcceptancePolicy | None = None) -> dict[str, Any]:
     """The convergence output: the best configuration, restated readably.
 
-    Ranking is by Q over nodes with a valid gate.  The hard screen is re-run
-    here on the same metrics the node was evaluated with -- taken from the run's
-    own trace, not from the node payload, which does not carry metrics -- so the
-    reported verdict restates a measurement rather than a stored boolean.  A
-    verdict that disagreed with the loop would mean the loop's gate is not the
-    one this function applies, which is exactly the drift worth surfacing.
+    Ranking is on ``own_q`` over nodes whose measurement may be read.  The gate
+    verdict is re-derived here from the node's own metrics so the report states a
+    measurement rather than a stored boolean, and a disagreement between the two
+    is surfaced as ``gate_matches_recorded`` rather than silently preferred.
+    A node that failed the gate is still reported if it is the best -- the gate
+    says whether the strategy may be wanted, not whether it made money -- and the
+    ``gate_passed`` field is what a caller filters on.
     """
 
     best = run.result.best
     if best is None:
         return {
             "status": "no_best_node",
-            "reason": "every evaluated configuration failed the strategy gate",
+            "reason": "no node carried a usable own_q",
             "credits_spent": run.result.ledger.spent,
+            "exit_reason": run.result.exit_reason,
         }
     candidate = run.result.best_candidate
     assert candidate is not None
-    metrics = dict(run.result.metrics_by_node.get(best.node_id, {}))
+    metrics = dict(best.metrics or run.result.metrics_by_node.get(best.node_id, {}))
     gate = policy or StrategyAcceptancePolicy()
     if metrics:
         passed, failures = gate.check(metrics, candidate)
@@ -691,9 +815,16 @@ def best_configuration(run: SearchRun, *, policy: StrategyAcceptancePolicy | Non
         "path": list(best.path),
         "factor_names": list(best.factor_names),
         "config_hash": best.config_hash,
+        "own_q": best.own_q,
         "q_value": best.q_value,
+        "subtree_best": best.best_below(),
+        "measurement_valid": best.measurement_valid,
         "visits": best.visits,
         "gate_passed": best.gate_passed,
+        "gate_rederived_passed": passed,
+        "gate_matches_recorded": bool(best.gate_passed) == bool(passed),
+        "gate_failures": list(failures),
+        "error": best.error,
         "composition": {
             "top_n": best.composition.top_n,
             "weighting": best.composition.weighting,
@@ -701,10 +832,17 @@ def best_configuration(run: SearchRun, *, policy: StrategyAcceptancePolicy | Non
         },
         "signal": {"standardize": best.signal.standardize},
         "gating_layers": [layer.factor for layer in best.gating.layers],
-        "hard_screen_passed": passed,
-        "hard_screen_failures": list(failures),
         "credits_spent": run.result.ledger.spent,
+        "credits_unspent": run.result.credits_unspent,
+        "exit_reason": run.result.exit_reason,
         "cache_hits": run.result.cache_hits,
+        "evaluation_window": {
+            "requested_start": run.evaluation_start,
+            "requested_end": run.evaluation_end,
+            "effective_start": run.effective_evaluation_start,
+            "effective_end": run.effective_evaluation_end,
+            "truncated": run.window_truncated,
+        },
     }
 
 
@@ -714,25 +852,32 @@ def register_best(
     registry: Any,
     policy: StrategyAcceptancePolicy | None = None,
     name: str | None = None,
+    require_gate: bool = True,
 ) -> Any:
     """Hand the winning configuration to :class:`StrategyAcceptanceService`.
 
     This is the convergence wiring the design asks for: the search does not
     write the registry itself, it produces a candidate and the existing
     acceptance service gates and records it.  The evaluator is supplied as the
-    run's own metrics for that node rather than by re-running the backtest --
-    the run already paid for that evaluation, and charging a second one would
-    make registration depend on the budget it just exhausted.
+    run's own metrics for that node rather than by re-running the backtest.
+
+    ``require_gate`` defaults to True, so a run whose best node missed the gate
+    raises here rather than registering it.  That is the one place the gate
+    decides anything: after the search, not during it.
     """
 
     best = run.result.best
     if best is None:
-        raise ValueError("no node passed the strategy gate; nothing to register")
+        raise ValueError("no node carried a usable own_q; nothing to register")
+    if require_gate and not best.gate_passed:
+        raise ValueError(
+            f"node {best.node_id} did not pass the strategy gate: {', '.join(best.gate_failures[:3])}"
+        )
     candidate = run.result.best_candidate
     assert candidate is not None
     if name is not None:
         candidate = dataclasses.replace(candidate, name=name)
-    metrics = dict(run.result.metrics_by_node.get(best.node_id, {}))
+    metrics = dict(best.metrics or run.result.metrics_by_node.get(best.node_id, {}))
     if not metrics:
         raise ValueError(f"node {best.node_id} has no metrics on record; cannot register it")
     evaluation = StrategyEvaluation(

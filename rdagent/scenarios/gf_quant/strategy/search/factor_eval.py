@@ -54,8 +54,51 @@ _WORKER_MODULE_NAME = "gf_quant_remote_worker"
 # ``2020-01-01 .. 2023-12-31`` -- and that one is the sampling interval the
 # thresholds themselves were derived from, not the interval used here.  The two
 # are deliberately independent: changing this constant must not move a threshold.
-EVALUATION_WINDOW_START = "2022-01-01"
-EVALUATION_WINDOW_END = "2023-12-31"
+#
+# Since M1 the window is a run-level parameter: ``run_search`` passes its own
+# ``evaluation_start``/``evaluation_end`` and the same pair reaches the strategy
+# backtest, so the factor verdict and the strategy verdict describe one period
+# rather than two.  These constants are the defaults that parameter takes, and
+# they stay the single place a literal appears.
+#
+# The period is 2020-01-01 .. 2024-12-31.  A cache that does not cover it is not
+# an error -- the run is scored on the intersection of the requested window and
+# the dates the cache can serve, and that *effective* window is recorded beside
+# the request rather than silently substituted for it.  The production cache
+# currently starts its price history on 2020-09-18 and its financial tables end
+# in 2023q4, so a real run there reports a shorter effective window and says so
+# (plan M2 widens the data; M1 only has to stop pretending).
+EVALUATION_WINDOW_START = "2020-01-01"
+EVALUATION_WINDOW_END = "2024-12-31"
+
+DEFAULT_EVALUATION_WINDOW: tuple[str, str] = (EVALUATION_WINDOW_START, EVALUATION_WINDOW_END)
+
+
+def effective_window(
+    cache: SearchDataCache,
+    window: tuple[str, str] = DEFAULT_EVALUATION_WINDOW,
+) -> tuple[str, str]:
+    """The dates a run can actually be scored on: ``requested ∩ cache``.
+
+    Returns the requested pair unchanged when the cache covers it.  When it does
+    not, the intersection's own bounds come back, and the caller is expected to
+    record both pairs -- the request says what was intended, the effective
+    window says what the numbers describe.  The one case that raises is an empty
+    intersection, because there is nothing to score and a zero-width window would
+    turn into a division by zero somewhere downstream.
+    """
+
+    start, end = window
+    dates = pd.DatetimeIndex(cache.trading_dates())
+    if dates.empty:
+        raise ValueError("the search cache holds no trading dates")
+    inside = dates[(dates >= pd.Timestamp(start)) & (dates <= pd.Timestamp(end))]
+    if len(inside) == 0:
+        raise ValueError(
+            f"cache covers {dates.min().date()}..{dates.max().date()}, which has no overlap with the "
+            f"evaluation window {start}..{end}"
+        )
+    return inside[0].strftime("%Y-%m-%d"), inside[-1].strftime("%Y-%m-%d")
 
 
 def window_for_cache(
@@ -272,17 +315,23 @@ def settings_for_cache(
     trailing_trim_days: int = 10,
     minimum_calendar_years: int | None = None,
     minimum_observations: int | None = None,
-    window: tuple[str, str] | None = (EVALUATION_WINDOW_START, EVALUATION_WINDOW_END),
+    window: tuple[str, str] | None = DEFAULT_EVALUATION_WINDOW,
 ) -> LocalFactorEvaluationSettings:
     """Derive an evaluation window that the cache can actually serve.
 
-    ``window`` (the default) pins the interval to
-    ``EVALUATION_WINDOW_START .. EVALUATION_WINDOW_END`` intersected with the
-    cached calendar.  A fixed interval is what makes two runs comparable and lets
-    a gate verdict be attributed to the factor rather than to how far the cached
+    ``window`` pins the interval to the run's ``evaluation_start .. evaluation_end``
+    (the default is ``DEFAULT_EVALUATION_WINDOW``) intersected with the cached
+    calendar.  A fixed interval is what makes two runs comparable and lets a gate
+    verdict be attributed to the factor rather than to how far the cached
     calendar happened to reach.  Passing ``None`` restores the previous
     behaviour of walking back from the trimmed cache end until the window covers
     ``minimum_calendar_years`` years.
+
+    The caller that matters is ``run_search``: it passes the same pair it hands
+    the backtest, so the factor verdict and the strategy verdict describe one
+    period.  A gate calibrated on a different period is still applied as it
+    stands -- the thresholds do not move with the window -- and that mismatch is
+    a fact about the calibration, not something this function may paper over.
 
     ``minimum_calendar_years``, when given explicitly, widens the fixed window
     backwards rather than being silently violated: the annual gate needs a finite

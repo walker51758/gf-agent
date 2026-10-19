@@ -39,7 +39,8 @@ from rdagent.scenarios.gf_quant.strategy.search.journal import (
 )
 from rdagent.scenarios.gf_quant.strategy.search.runner import run_search
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import load_state, sidecar_path
-from rdagent.scenarios.gf_quant.strategy.search.tree import Action, root_node
+from rdagent.scenarios.gf_quant.strategy.search.engine import Proposition
+from rdagent.scenarios.gf_quant.strategy.search.tree import root_node
 
 import pandas as pd
 
@@ -55,40 +56,64 @@ class _SlowEvaluator:
     def __call__(self, candidate):
         time.sleep(self.delay)
         return SearchEvaluation(
-            q_value=0.2,
-            valid_q=True,
+            own_q=0.2,
+            measurement_valid=True,
+            gate_passed=True,
             gate_failures=(),
-            metrics={"excess_annualized_return": 0.2},
+            metrics={"excess_annualized_return": 0.2, "observations": 400, "avg_holdings": 8.0},
         )
 
 
-class _OfferActions:
+class _OfferProposals:
+    """Two seeds, and every leaf is offered two more factors."""
+
     NAMES = ("alpha", "beta", "gamma", "delta")
 
-    def actions_for(self, node):
+    @staticmethod
+    def _specs():
         from rdagent.scenarios.gf_quant.strategy.candidate import (
             CompositionSpec,
             GatingSpec,
             SignalSpec,
         )
 
-        signal, gating, composition = SignalSpec(), GatingSpec(), CompositionSpec(top_n=8)
+        return SignalSpec(), GatingSpec(), CompositionSpec(top_n=8)
+
+    def seed_roots(self, count):
+        signal, gating, composition = self._specs()
         return [
-            Action(
-                kind="add_factor",
-                label=f"add_factor:{name}",
-                factor_names=tuple([*node.factor_names, name]),
+            Proposition(
+                kind="seed",
+                label=f"seed:{name}",
+                factor_names=(name,),
                 signal=signal,
                 gating=gating,
                 composition=composition,
-                detail=f"append accepted factor {name}",
+                detail=f"seed {name}",
             )
-            for name in self.NAMES
-            if name not in node.factor_names
+            for name in self.NAMES[:2]
         ]
 
-    def accepted_factor_names(self):
-        return []
+    def expand(self, node, k):
+        signal, gating, composition = self._specs()
+        proposals = []
+        for name in self.NAMES:
+            if len(proposals) >= k:
+                break
+            if name in node.factor_names:
+                continue
+            proposals.append(
+                Proposition(
+                    kind="factor_edit",
+                    label=f"factor_edit:{node.node_id}:{name}",
+                    factor_names=tuple([*node.factor_names, name]),
+                    signal=signal,
+                    gating=gating,
+                    composition=composition,
+                    detail=f"append accepted factor {name}",
+                )
+            )
+        return proposals
 
 
 # ---- reading the file ------------------------------------------------------
@@ -191,7 +216,7 @@ def test_stop_before_the_first_iteration_ends_the_run_immediately(tmp_path: Path
     journal = EventJournal(journal_path(tmp_path), run_id="search_a")
     engine = SearchEngine(
         evaluate=_SlowEvaluator(),
-        actions=_OfferActions(),
+        proposals=_OfferProposals(),
         total_credits=12,
         journal=journal,
         control=ControlChannel(control_path(tmp_path)),
@@ -225,7 +250,7 @@ def test_pause_holds_the_run_and_resume_lets_it_finish(tmp_path: Path) -> None:
     def _run() -> None:
         engine = SearchEngine(
             evaluate=_SlowEvaluator(delay=0.02),
-            actions=_OfferActions(),
+            proposals=_OfferProposals(),
             total_credits=40,
             journal=journal,
             control=ControlChannel(target, poll_seconds=0.01),

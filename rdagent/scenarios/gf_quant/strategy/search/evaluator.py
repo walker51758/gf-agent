@@ -15,10 +15,17 @@ The local path reads Q from the engine's own excess-return block
 the existing boolean strategy gate through the unchanged
 ``StrategyAcceptancePolicy``.  That split is the design's: Q measures *how much
 better*, the gate decides *whether it may be wanted at all*.
+
+Q and the gate are reported side by side and never multiplied together.  Every
+successful backtest yields an ``own_q``; a failed gate is a label on that number,
+not a reason to erase it.  What can withhold a number from selection is
+``measurement_valid`` -- too few observations or too thin a book to annualise --
+which is a property of the sample, not of the policy.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
@@ -29,6 +36,7 @@ from rdagent.scenarios.gf_quant.strategy.candidate import BacktestSpec, Strategy
 from rdagent.scenarios.gf_quant.strategy.composition import build_target_weights
 from rdagent.scenarios.gf_quant.strategy.gating import build_gated_factor_score
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import SearchDataCache
+from rdagent.scenarios.gf_quant.strategy.search.tree import measurement_valid_for
 from rdagent.scenarios.gf_quant.strategy.service import (
     StrategyAcceptancePolicy,
     StrategyEvaluation,
@@ -37,22 +45,61 @@ from rdagent.scenarios.gf_quant.strategy.service import (
 LOCAL_BACKEND = "local"
 REMOTE_BACKEND = "remote"
 
+# The annualised excess return a node is scored on.  Named once because three
+# places read it: the evaluator that produces it, the tree that stores it as
+# ``own_q`` and the report that explains what a node was ranked by.
+OWN_Q_METRIC = "excess_annualized_return"
+
 
 @dataclass(frozen=True)
 class SearchEvaluation:
     """One candidate's outcome: a scalar Q, a gate verdict, and the trace.
 
-    ``valid_q`` is ``False`` when the node failed the boolean gate.  The node's
-    Q must then not enter any mean or ranking, which is enforced by the tree's
-    ``has_valid_q`` rather than by leaving the value out -- a missing value
-    would be indistinguishable from an unvisited node.
+    ``own_q`` is the node's own backtest scalar and is ``None`` only when no
+    number could be produced at all (the configuration was refused before or
+    during the backtest).  ``measurement_valid`` is the *sample sufficiency*
+    flag, and it is what selection reads; ``gate_passed`` is a report label.
+    ``error`` carries the exception a backtest raised, so a node that failed for
+    a reason other than the gate can say so.
+
+    ``q_value`` and ``valid_q`` are the pre-M1 names and stay as compatibility
+    properties: every existing reader (the journal, the viewer, the older
+    tests) keeps working, and the two spellings can never drift because one is
+    defined in terms of the other.
     """
 
-    q_value: float
-    valid_q: bool
+    own_q: float | None
+    measurement_valid: bool
+    gate_passed: bool
     gate_failures: tuple[str, ...]
     metrics: Mapping[str, Any]
     cached: bool = False
+    error: str | None = None
+
+    @property
+    def q_value(self) -> float:
+        """The scalar, or 0.0 where an older reader expects a float."""
+
+        return 0.0 if self.own_q is None else float(self.own_q)
+
+    @property
+    def valid_q(self) -> bool:
+        """Whether this measurement may enter a ranking (not: whether it gated)."""
+
+        return self.measurement_valid and self.own_q is not None
+
+    def with_cached(self, cached: bool) -> "SearchEvaluation":
+        """This outcome, flagged as a cache hit or a fresh run."""
+
+        return SearchEvaluation(
+            own_q=self.own_q,
+            measurement_valid=self.measurement_valid,
+            gate_passed=self.gate_passed,
+            gate_failures=self.gate_failures,
+            metrics=self.metrics,
+            cached=cached,
+            error=self.error,
+        )
 
 
 class LocalBacktestEvaluator:
@@ -87,6 +134,14 @@ class LocalBacktestEvaluator:
         self.rebalance_frequency = rebalance_frequency
         self.policy = policy or StrategyAcceptancePolicy()
         close = self.cache.close_wide()
+        # The close series over the *whole* cache, kept so a caller can compute
+        # factor panels without losing warm-up.  A rolling 60-day panel
+        # evaluated on a two-year window needs prices from before the window;
+        # computing it on the sliced returns would leave the first two months
+        # empty and make the window look worse than it is.  The panels are
+        # therefore built from ``full_close`` and only their *rows* are later
+        # restricted to the evaluation window by ``register_factor``.
+        self.full_close = close
         window = self._window(close)
         self.returns = close.loc[window].pct_change(fill_method=None).iloc[1:]
         self.benchmark = self.returns.mean(axis=1, skipna=True)
@@ -193,6 +248,32 @@ class LocalBacktestEvaluator:
 
         return self._panel_errors.get(name)
 
+    def build_panels(self, builder: Callable[[pd.DataFrame], dict[str, pd.DataFrame]]) -> dict[str, pd.DataFrame]:
+        """Compute factor panels from the *full* cached history, then hand them back.
+
+        This is the warm-up contract from plan 5.4.  The backtest is scored on
+        ``evaluation_start .. evaluation_end``, but a 60-day factor must be
+        computed from prices *before* the window opens or its first valid
+        cross-section lands a quarter into the evaluation and the node is judged
+        on two years minus a warm-up that has nothing to do with it.
+
+        So the caller's builder receives the full close series (``full_close``),
+        and the panels it returns are meant to be registered through
+        :meth:`register_factor`, which cuts their rows to the decision calendar
+        without touching their values.  Doing it the other way round -- slicing
+        first -- is the defect this method exists to make impossible.
+        """
+
+        return builder(self.full_close)
+
+    def window_dates(self) -> tuple[str, str]:
+        """The evaluation window this evaluator scores on, as it reads it."""
+
+        return (
+            self.returns.index.min().strftime("%Y-%m-%d"),
+            self.returns.index.max().strftime("%Y-%m-%d"),
+        )
+
     def register_factor(self, name: str, panel: pd.DataFrame, direction: int) -> None:
         """Make one factor panel available to the engine.
 
@@ -263,12 +344,14 @@ class LocalBacktestEvaluator:
         return StrategyEvaluation.from_result(result, metrics=metrics)
 
 
-def _invalid(reason: str) -> SearchEvaluation:
+def _invalid(reason: str, *, metrics: Mapping[str, Any] | None = None) -> SearchEvaluation:
     return SearchEvaluation(
-        q_value=0.0,
-        valid_q=False,
+        own_q=None,
+        measurement_valid=False,
+        gate_passed=False,
         gate_failures=(reason,),
-        metrics={},
+        metrics=dict(metrics or {}),
+        error=reason,
     )
 
 
@@ -278,41 +361,69 @@ def evaluate_candidate(
     evaluator: LocalBacktestEvaluator,
     policy: StrategyAcceptancePolicy,
 ) -> SearchEvaluation:
-    """Evaluate one candidate, converting any engine refusal into an invalid Q.
+    """Evaluate one candidate, turning any failure into a recorded outcome.
 
-    A configuration the engine refuses is not a crash: it is a node whose gate
-    failed, and the design is explicit that such a node stays counted and
-    expandable.  The refusal reason is preserved verbatim as the gate failure so
-    the reason a branch died is visible in the sidecar rather than lost.
+    Three outcomes, and the difference between them is the point:
+
+    * **a number and a gate verdict** -- the backtest ran.  ``own_q`` is the
+      annualised excess return whether or not the gate passed; a failed gate is
+      recorded in ``gate_failures`` and does not remove the number.
+    * **a number that cannot be trusted** -- the backtest ran but the sample is
+      too short or the book too thin.  ``own_q`` is still recorded, and
+      ``measurement_valid`` is False so selection ignores it.
+    * **no number** -- the engine refused the configuration or raised.  The
+      reason goes into ``error`` and into ``gate_failures`` so the node can
+      still explain itself, and the loop continues: a backtest that explodes on
+      one candidate must not end a run that has credits left.
+
+    The exception handler is deliberately broad.  The old one caught three
+    types and let everything else escape, which meant one malformed panel ended
+    the whole search; the plan asks for isolation (plan 5.4, "回测异常要隔离"),
+    and a raised ``AssertionError`` from deeper in the engine is exactly the
+    case that used to lose a run.
     """
 
     try:
         evaluation = evaluator(candidate)
-    except (ValueError, KeyError, ZeroDivisionError) as error:
+    except Exception as error:  # noqa: BLE001 - isolation is the contract
         return _invalid(f"{type(error).__name__}: {error}")
-    passed, failures = policy.check(dict(evaluation.metrics), candidate)
-    q = evaluation.metrics.get("excess_annualized_return")
+    metrics = dict(evaluation.metrics)
     try:
-        q_value = float(q)
+        passed, failures = policy.check(metrics, candidate)
+    except Exception as error:  # noqa: BLE001 - a gate bug is not a run-ending event
+        return _invalid(f"gate_error:{type(error).__name__}: {error}", metrics=metrics)
+    failures = tuple(failures)
+    valid = measurement_valid_for(metrics)
+    raw = metrics.get(OWN_Q_METRIC)
+    try:
+        own_q = float(raw)
     except (TypeError, ValueError):
+        # A backtest that completed but produced no scalar is not a measurement.
+        # It is reported as a missing number rather than as a zero, because a
+        # zero is a value the search would then rank on.
         return SearchEvaluation(
-            q_value=0.0,
-            valid_q=False,
-            gate_failures=tuple(failures) + ("excess_annualized_return_missing",),
-            metrics=dict(evaluation.metrics),
+            own_q=None,
+            measurement_valid=False,
+            gate_passed=passed,
+            gate_failures=failures + (f"{OWN_Q_METRIC}_missing",),
+            metrics=metrics,
+            error=f"{OWN_Q_METRIC}_missing",
         )
-    if not passed:
+    if not math.isfinite(own_q):
         return SearchEvaluation(
-            q_value=q_value,
-            valid_q=False,
-            gate_failures=tuple(failures),
-            metrics=dict(evaluation.metrics),
+            own_q=None,
+            measurement_valid=False,
+            gate_passed=passed,
+            gate_failures=failures + (f"{OWN_Q_METRIC}_not_finite",),
+            metrics=metrics,
+            error=f"{OWN_Q_METRIC}_not_finite",
         )
     return SearchEvaluation(
-        q_value=q_value,
-        valid_q=True,
-        gate_failures=(),
-        metrics=dict(evaluation.metrics),
+        own_q=own_q,
+        measurement_valid=valid,
+        gate_passed=bool(passed),
+        gate_failures=failures,
+        metrics=metrics,
     )
 
 

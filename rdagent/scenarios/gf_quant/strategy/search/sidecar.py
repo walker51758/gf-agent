@@ -10,6 +10,21 @@ The file is a single JSON object with a version tag.  A version the loader does
 not recognise is refused rather than half-read: a silently mis-parsed tree would
 show up as a search that mysteriously re-evaluates everything, which is the
 kind of failure that looks like a working run.
+
+**Version 2** adds the per-node readings the report and the viewer need: the
+node's own Q, whether that measurement is usable, its subtree best, the full
+metric and gate records, factor statistics, provenance, intuition, rebalance
+frequency, error and terminal flag.  Every one of them is optional on read, so a
+version-1 file still loads: :func:`tree_node_from_payload` rebuilds ``own_q``
+from the legacy mean and takes ``measurement_valid`` from ``q_valid``, which is
+exactly what the old files meant.  Writing is always version 2, even to a
+directory that holds a version-1 file, because a continuation is a new run and
+its record should say what it could measure.
+
+Version 2 also records the run's ``evaluation`` block: the window that was
+requested and the window the cache could actually serve.  Every number in the
+file describes the effective window, so a sidecar that only named the request
+would overstate what its Qs cover.
 """
 
 from __future__ import annotations
@@ -21,7 +36,8 @@ from typing import Any, Mapping
 
 from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode, tree_node_from_payload
 
-SIDECAR_VERSION = 1
+SIDECAR_VERSION = 2
+SIDECAR_READABLE_VERSIONS = (1, 2)
 
 SIDECAR_FILENAME = "mcts_tree.json"
 
@@ -36,6 +52,16 @@ class SidecarState:
     root_id: str
     runs_completed: int
     credits_spent_total: int
+    # The window the run was *asked* for and the window it was actually scored
+    # on.  They differ whenever the cache does not cover the request, and the
+    # difference is the first thing to know about any number in the file: a Q
+    # computed on 2020-09..2023-12 is not a Q for 2020-01..2024-12.  Version 1
+    # had neither, so the loader returns empty strings for an old file rather
+    # than inventing a period.
+    evaluation_start: str = ""
+    evaluation_end: str = ""
+    effective_evaluation_start: str = ""
+    effective_evaluation_end: str = ""
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -44,6 +70,20 @@ class SidecarState:
             "root_id": self.root_id,
             "runs_completed": self.runs_completed,
             "credits_spent_total": self.credits_spent_total,
+            "evaluation": {
+                "start": self.evaluation_start,
+                "end": self.evaluation_end,
+                "effective_start": self.effective_evaluation_start,
+                "effective_end": self.effective_evaluation_end,
+                "truncated": bool(
+                    self.evaluation_start
+                    and self.effective_evaluation_start
+                    and (
+                        self.evaluation_start != self.effective_evaluation_start
+                        or self.evaluation_end != self.effective_evaluation_end
+                    )
+                ),
+            },
             "nodes": [node.as_payload() for node in self.nodes.values()],
         }
 
@@ -53,7 +93,12 @@ def sidecar_path(directory: str | Path) -> Path:
 
 
 def load_state(path: str | Path) -> SidecarState | None:
-    """Read a sidecar, or ``None`` when there is nothing to continue from."""
+    """Read a sidecar, or ``None`` when there is nothing to continue from.
+
+    Both versions load.  The version stays in the returned state so a caller can
+    tell a continued old tree from a fresh one; nothing downstream branches on
+    it, because the node payload's defaults already express the difference.
+    """
 
     target = Path(path)
     if not target.exists():
@@ -62,9 +107,10 @@ def load_state(path: str | Path) -> SidecarState | None:
     if not isinstance(payload, Mapping):
         raise ValueError("search sidecar must be a JSON object")
     version = int(payload.get("version", 0))
-    if version != SIDECAR_VERSION:
+    if version not in SIDECAR_READABLE_VERSIONS:
         raise ValueError(
-            f"unsupported search sidecar version {version}; this build reads version {SIDECAR_VERSION}"
+            f"unsupported search sidecar version {version}; this build reads version "
+            f"{' and '.join(str(item) for item in SIDECAR_READABLE_VERSIONS)}"
         )
     nodes = {
         str(item["node_id"]): tree_node_from_payload(item)
@@ -72,6 +118,8 @@ def load_state(path: str | Path) -> SidecarState | None:
     }
     if not nodes:
         raise ValueError("search sidecar carries no nodes")
+    evaluation = payload.get("evaluation")
+    evaluation = evaluation if isinstance(evaluation, Mapping) else {}
     return SidecarState(
         version=version,
         run_id=str(payload.get("run_id", "")),
@@ -79,6 +127,10 @@ def load_state(path: str | Path) -> SidecarState | None:
         root_id=str(payload.get("root_id", "root")),
         runs_completed=int(payload.get("runs_completed", 0)),
         credits_spent_total=int(payload.get("credits_spent_total", 0)),
+        evaluation_start=str(evaluation.get("start", "")),
+        evaluation_end=str(evaluation.get("end", "")),
+        effective_evaluation_start=str(evaluation.get("effective_start", "")),
+        effective_evaluation_end=str(evaluation.get("effective_end", "")),
     )
 
 
@@ -90,12 +142,22 @@ def write_state(
     root_id: str,
     runs_completed: int,
     credits_spent_total: int,
+    evaluation_start: str = "",
+    evaluation_end: str = "",
+    effective_evaluation_start: str = "",
+    effective_evaluation_end: str = "",
 ) -> Path:
     """Write the whole tree atomically enough for a search to resume from it.
 
     The file is written to a temporary name and then replaced, so an interrupted
     write leaves the previous sidecar intact instead of a truncated one that
     would fail to parse on the next run.
+
+    The four window fields are optional so a caller that only wants to persist a
+    tree (a test, or an old script) need not invent a period.  When they are
+    given, they go into the file: the effective window is not derivable later --
+    the cache can be re-pulled, the request can be forgotten -- and every Q in the
+    file is a statement about that window.
     """
 
     target = Path(path)
@@ -107,6 +169,10 @@ def write_state(
         root_id=root_id,
         runs_completed=runs_completed,
         credits_spent_total=credits_spent_total,
+        evaluation_start=evaluation_start,
+        evaluation_end=evaluation_end,
+        effective_evaluation_start=effective_evaluation_start,
+        effective_evaluation_end=effective_evaluation_end,
     )
     temporary = target.with_suffix(".json.tmp")
     temporary.write_text(

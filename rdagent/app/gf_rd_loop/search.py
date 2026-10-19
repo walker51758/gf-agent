@@ -8,7 +8,11 @@ would mean a dispatcher whose branches have nothing in common.
 
 One command, end to end::
 
-    python -m rdagent.app.gf_rd_loop.search --credits 24 --refresh-data
+    python -m rdagent.app.gf_rd_loop.search --credits 72 --refresh-data
+
+The default budget is 72 (the plan's default and formal-run setting); a smoke
+run passes ``--credits 20`` explicitly.  ``--eval-start``/``--eval-end`` set the
+one window both the factor evaluation and the backtest are scored on.
 
 The old collaboration layer is untouched and remains available as the control
 path; nothing here imports or modifies it.
@@ -29,6 +33,10 @@ from rdagent.scenarios.gf_quant.strategy.search.data_cache import (
     DEFAULT_YEARS,
     SearchDataCache,
     update_cache,
+)
+from rdagent.scenarios.gf_quant.strategy.search.factor_eval import (
+    EVALUATION_WINDOW_END,
+    EVALUATION_WINDOW_START,
 )
 from rdagent.scenarios.gf_quant.strategy.search.isolation import (
     SearchPaths,
@@ -75,6 +83,18 @@ def main(
         "same route and a defect stays reproducible.",
     ),
     report: Path | None = typer.Option(None, help="Write a JSON run report to this path."),
+    eval_start: str = typer.Option(
+        EVALUATION_WINDOW_START,
+        help=(
+            "First day of the one window both halves are scored on.  The factor "
+            "evaluation and the strategy backtest use the same period, so a factor "
+            "verdict and a strategy verdict describe one stretch of time."
+        ),
+    ),
+    eval_end: str = typer.Option(
+        EVALUATION_WINDOW_END,
+        help="Last day of the evaluation window (inclusive).",
+    ),
     no_journal: bool = typer.Option(
         False,
         help=(
@@ -140,6 +160,8 @@ def main(
         cache=cache,
         sidecar_dir=paths.sidecar,
         total_credits=credits,
+        evaluation_start=eval_start,
+        evaluation_end=eval_end,
         rebalance_frequency=rebalance_frequency,
         continue_existing=not fresh_tree,
         auto_wire_proposals=not no_proposals,
@@ -157,6 +179,15 @@ def main(
         "sidecar_bytes": run.sidecar.stat().st_size if run.sidecar.exists() else 0,
         "journal": str(run.journal_path) if run.journal_path is not None else None,
         "stopped": run.stopped,
+        "exit_reason": run.exit_reason,
+        "credits_unspent": run.credits_unspent,
+        "evaluation_window": {
+            "requested_start": run.evaluation_start,
+            "requested_end": run.evaluation_end,
+            "effective_start": run.effective_evaluation_start,
+            "effective_end": run.effective_evaluation_end,
+            "truncated": run.window_truncated,
+        },
         "llm_proposal_rounds": run.llm_proposal_rounds,
         "strategy_proposal_rounds": run.strategy_proposal_rounds,
         "factors_accepted": list(run.factors_accepted),
@@ -183,7 +214,19 @@ def main(
     })
     _emit("run summary", {
         key: summary[key]
-        for key in ("run_id", "paths", "nodes", "sidecar_bytes", "cache_hits", "stopped", "journal", "notes")
+        for key in (
+            "run_id",
+            "paths",
+            "nodes",
+            "sidecar_bytes",
+            "cache_hits",
+            "stopped",
+            "exit_reason",
+            "credits_unspent",
+            "evaluation_window",
+            "journal",
+            "notes",
+        )
     })
     if report is not None:
         report.parent.mkdir(parents=True, exist_ok=True)

@@ -1764,9 +1764,9 @@ function renderOfferedActions(view, node) {
 }
 
 // The most recent select event this node appeared in, with every sibling that
-// was scored alongside it.  Seeing the four exploration terms side by side is the
-// only way to tell a node that lost on a cold Q from one that lost on a bonus it
-// could never catch up on.
+// was scored alongside it.  own q, the normalised q and the prior-scaled bonus
+// side by side are what separates "lost on a worse backtest" from "lost on an
+// exploration term it could not catch up on".
 function renderSelectionBreakdown(view, node) {
   const body = el('div');
   const event = view.selectByChild.get(str(node.node_id));
@@ -1792,10 +1792,10 @@ function renderSelectionBreakdown(view, node) {
       cls: isWinner ? 'is-winner' : 'is-not-taken',
       cells: [
         { text: isWinner ? `${truncate(label, 26)} \u2605` : truncate(label, 26), title: label },
-        { text: fmtQ(candidate.q), numeric: true },
+        { text: fmtQ(candidate.own_q), numeric: true },
+        { text: fmtQ(candidate.q_norm), numeric: true },
+        { text: fmtQ(candidate.prior), numeric: true },
         { text: fmtQ(candidate.bonus), numeric: true },
-        { text: fmtQ(candidate.depth_correction), numeric: true },
-        { text: fmtQ(candidate.floor_discount), numeric: true },
         { text: fmtQ(candidate.score), numeric: true },
       ],
     };
@@ -1803,10 +1803,10 @@ function renderSelectionBreakdown(view, node) {
   body.appendChild(dataTable(
     [
       { label: 'action' },
-      { label: 'q', numeric: true },
+      { label: 'own q', numeric: true },
+      { label: 'q norm', numeric: true },
+      { label: 'prior', numeric: true },
       { label: 'bonus', numeric: true },
-      { label: 'depth corr.', numeric: true },
-      { label: 'floor disc.', numeric: true },
       { label: 'score', numeric: true },
     ],
     rows,

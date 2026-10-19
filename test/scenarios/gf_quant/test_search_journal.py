@@ -39,7 +39,8 @@ from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
     sidecar_path,
     write_state,
 )
-from rdagent.scenarios.gf_quant.strategy.search.tree import Action, root_node
+from rdagent.scenarios.gf_quant.strategy.search.engine import Proposition
+from rdagent.scenarios.gf_quant.strategy.search.tree import root_node
 
 SYMBOLS = tuple(f"S{index:03d}.XSHE" for index in range(12))
 DATES = pd.bdate_range("2023-01-02", "2024-12-31")
@@ -52,19 +53,24 @@ class _ScriptedEvaluator:
 
     def __call__(self, candidate):
         return SearchEvaluation(
-            q_value=self.q,
-            valid_q=self.gate_ok,
+            own_q=self.q,
+            measurement_valid=True,
+            gate_passed=self.gate_ok,
             gate_failures=() if self.gate_ok else ("strategy_holdings",),
-            metrics={"excess_annualized_return": self.q},
+            metrics={
+                "excess_annualized_return": self.q,
+                "observations": 400,
+                "avg_holdings": 8.0,
+            },
         )
 
 
-class _OfferActions:
-    """Three factor moves, so most of them are always left untaken."""
+class _OfferProposals:
+    """Three factor moves at every leaf, so an expansion always has alternatives."""
 
     NAMES = ("alpha", "beta", "gamma", "delta")
 
-    def actions_for(self, node):
+    def seed_roots(self, count):
         from rdagent.scenarios.gf_quant.strategy.candidate import (
             CompositionSpec,
             GatingSpec,
@@ -72,14 +78,37 @@ class _OfferActions:
         )
 
         signal, gating, composition = SignalSpec(), GatingSpec(), CompositionSpec(top_n=8)
-        actions = []
+        return [
+            Proposition(
+                kind="seed",
+                label=f"seed:{name}",
+                factor_names=(name,),
+                signal=signal,
+                gating=gating,
+                composition=composition,
+                detail=f"seed {name}",
+            )
+            for name in self.NAMES[:1]
+        ]
+
+    def expand(self, node, k):
+        from rdagent.scenarios.gf_quant.strategy.candidate import (
+            CompositionSpec,
+            GatingSpec,
+            SignalSpec,
+        )
+
+        signal, gating, composition = SignalSpec(), GatingSpec(), CompositionSpec(top_n=8)
+        proposals = []
         for name in self.NAMES:
+            if len(proposals) >= k:
+                break
             if name in node.factor_names:
                 continue
-            actions.append(
-                Action(
-                    kind="add_factor",
-                    label=f"add_factor:{name}",
+            proposals.append(
+                Proposition(
+                    kind="factor_edit",
+                    label=f"factor_edit:{node.node_id}:{name}",
                     factor_names=tuple([*node.factor_names, name]),
                     signal=signal,
                     gating=gating,
@@ -87,10 +116,7 @@ class _OfferActions:
                     detail=f"append accepted factor {name}",
                 )
             )
-        return actions
-
-    def accepted_factor_names(self):
-        return []
+        return proposals
 
 
 class _PausingControl(NullControl):
@@ -111,11 +137,12 @@ class _PausingControl(NullControl):
 def _run(tmp_path: Path, *, journal, control=None, credits: int = 8, seed: int = 7):
     engine = SearchEngine(
         evaluate=_ScriptedEvaluator(),
-        actions=_OfferActions(),
+        proposals=_OfferProposals(),
         total_credits=credits,
         seed=seed,
         journal=journal,
         control=control,
+        root_count=1,
     )
     return engine.run(root_node())
 
@@ -198,7 +225,12 @@ def test_every_evaluation_is_followed_by_its_propagation(tmp_path: Path) -> None
 
 
 def test_expansion_records_the_actions_it_walked_over(tmp_path: Path) -> None:
-    """The offer list is the only surviving evidence of a rejected move."""
+    """The offer list is the only surviving evidence of a rejected move.
+
+    The seed events come first and offer one proposal each (that is what
+    ``root_count=1`` asks for), so the assertion is on the first *expansion*
+    below the root, which is the batch the walk actually weighed.
+    """
 
     journal = EventJournal(journal_path(tmp_path), run_id="search_a")
     _run(tmp_path, journal=journal, credits=4)
@@ -206,9 +238,12 @@ def test_expansion_records_the_actions_it_walked_over(tmp_path: Path) -> None:
 
     expands = [e for e in read_events(journal.path) if e["event"] == EVENT_EXPAND]
     assert expands
-    first = expands[0]
-    assert first["taken"]["label"] in {item["label"] for item in first["offered"]}
-    assert len(first["offered"]) > 1, "every expansion here had three moves to choose from"
+    for event in expands:
+        assert event["taken"]["label"] in {item["label"] for item in event["offered"]}
+    batches = [event for event in expands if event["parent_id"] != "root"]
+    assert batches, "the run never expanded a leaf"
+    first = batches[0]
+    assert len(first["offered"]) > 1, "the first leaf expansion had several moves to choose from"
 
 
 def test_selection_events_carry_the_scores_they_chose_on(tmp_path: Path) -> None:
@@ -219,15 +254,22 @@ def test_selection_events_carry_the_scores_they_chose_on(tmp_path: Path) -> None
     selects = [e for e in read_events(journal.path) if e["event"] == EVENT_SELECT]
     assert selects, "the walk descended at least once"
     candidate = selects[0]["candidates"][0]
+    # The plan's decomposition (M1): own_q, q_norm, prior, bonus and score, plus
+    # the chosen entry and the margin over the runner-up so a downstream Q
+    # decision rate can be computed from the journal alone.
     assert set(candidate) >= {
         "child_id",
         "label",
-        "q",
+        "depth",
+        "own_q",
+        "q_norm",
+        "prior",
         "bonus",
-        "depth_correction",
-        "floor_discount",
         "score",
+        "terminal",
     }
+    assert "chosen" in selects[0] and "margin" in selects[0]
+    assert selects[0]["chosen"]["child_id"] == selects[0]["candidates"][0]["child_id"]
 
 
 # ---- reading ---------------------------------------------------------------
@@ -295,20 +337,13 @@ def test_a_sidecar_without_a_journal_still_gets_a_chronology(tmp_path: Path) -> 
     assert all(event["parent_id"] for event in expands)
 
 
-def test_the_seeded_branch_roots_are_recorded(tmp_path: Path) -> None:
-    """The root's two branch children come from seeding, not from an iteration.
+def test_the_seeded_roots_are_recorded(tmp_path: Path) -> None:
+    """The root's seeded children come from seeding, not from an iteration.
 
-    Nothing else records them, so without these two events a reader rebuilding
-    the tree from the journal alone finds a root with no children -- an isolated
-    root that makes a working search look like it did nothing.
-
-    The filter is on the branch edges rather than on the root's expand events as
-    a whole.  The root takes one offered action and keeps it -- the fallback still
-    offers it one factor to add, and the walk takes that one once -- so a count of
-    every ``parent_id == "root"`` event would be a count of the seed plus that one
-    expansion, and would move again the next time the root's offer changes.  What
-    this test is about is that the two seeded edges are recorded at all, which is
-    a question about ``taken["kind"] == "branch"`` alone.
+    Nothing else records them, so without these events a reader rebuilding the
+    tree from the journal alone finds a root with no children -- an isolated
+    root that makes a working search look like it did nothing.  M1 seeds one
+    proposal here (``root_count=1``), whose kind is ``seed``.
     """
 
     journal = EventJournal(journal_path(tmp_path), run_id="search_a")
@@ -320,10 +355,10 @@ def test_the_seeded_branch_roots_are_recorded(tmp_path: Path) -> None:
         for event in read_events(journal.path)
         if event["event"] == EVENT_EXPAND
         and event["parent_id"] == "root"
-        and event["taken"]["kind"] == "branch"
+        and event["taken"]["kind"] == "seed"
     ]
-    assert len(from_root) == 2, "both seeded branch roots must be recorded"
-    assert {event["node_id"] for event in from_root} == {"n0001", "n0002"}
+    assert len(from_root) == 1, "the seeded root must be recorded"
+    assert {event["node_id"] for event in from_root} == {"n0001"}
 
 
 def test_every_node_the_journal_records_is_reachable_from_the_root(tmp_path: Path) -> None:

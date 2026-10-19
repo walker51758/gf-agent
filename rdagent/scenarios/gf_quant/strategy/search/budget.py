@@ -8,10 +8,9 @@ actually spent, but the counter already charges all three so nothing has to
 change when the other two come back.
 
 φ = 1 - used / total is a *continuous signal*, not a stop flag: it is read by the
-selection bonus, by the depth correction and by the expansion motivation, and it
-falls from 1 to 0 as the budget drains.  The counter is per-run: a second run
-starts at φ = 1 again, and continuity across runs is carried by the tree's
-accumulated statistics instead.
+selection score and by nothing else, and it falls from 1 to 0 as the budget
+drains.  The counter is per-run: a second run starts at φ = 1 again, and
+continuity across runs is carried by the tree's accumulated statistics instead.
 """
 
 from __future__ import annotations
@@ -23,7 +22,13 @@ from typing import Any
 # ``φ = 1 - spent / total``, so a larger total makes φ decay more slowly and the
 # exploration term stays alive longer; the single source of truth is this
 # constant, and every entry point reads it.
-DEFAULT_TOTAL_CREDITS = 24
+#
+# 72 is the plan's default and the formal-run setting (plan 6.4): five roots
+# take five credits, and the remaining 67 cover 33 two-proposal expansions or 22
+# three-proposal ones -- enough for two branches with depth.  A 20-credit smoke
+# run checks the chain and nothing else, so it is passed explicitly rather than
+# by default.
+DEFAULT_TOTAL_CREDITS = 72
 
 BACKTEST_CREDIT = 1
 FACTOR_EVALUATION_CREDIT = 1

@@ -49,9 +49,9 @@ from rdagent.scenarios.gf_quant.strategy.operator_usage import (
     unreachable_operators,
 )
 from rdagent.scenarios.gf_quant.strategy.operators import OPERATORS as STRATEGY_OPERATORS
-from rdagent.scenarios.gf_quant.strategy.search.engine import SearchEngine
+from rdagent.scenarios.gf_quant.strategy.search.engine import Proposition, SearchEngine
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import SearchEvaluation
-from rdagent.scenarios.gf_quant.strategy.search.tree import Action, root_node
+from rdagent.scenarios.gf_quant.strategy.search.tree import EDGE_SEED, root_node
 
 # --------------------------------------------------------------------------- #
 # Factor side.
@@ -274,48 +274,52 @@ def test_strategy_unused_operators_are_strategy_operators() -> None:
 class _Evaluator:
     def __call__(self, candidate: StrategyCandidate) -> SearchEvaluation:
         return SearchEvaluation(
-            q_value=0.1,
-            valid_q=True,
+            own_q=0.1,
+            measurement_valid=True,
+            gate_passed=True,
             gate_failures=(),
             metrics={"observations": 10},
         )
 
 
-class _Actions:
-    def __init__(self, actions: list[Action]) -> None:
-        self._actions = actions
+class _TwoCompositions:
+    """Two proposals over the same factors, differing only in composition.
 
-    def actions_for(self, _node):
-        return list(self._actions)
+    That pair is the shape the accounting is about: an operator set is a
+    property of the *configuration*, so a weight cap must produce its own unit
+    even when the factor names are identical.  Under M1 a proposal source is the
+    only route into the tree, so the pair is offered as seeds.
+    """
 
-    def accepted_factor_names(self):
+    def __init__(self) -> None:
+        self._proposals = (
+            Proposition(
+                kind=EDGE_SEED,
+                label="seed:plain",
+                factor_names=("a", "b"),
+                signal=SignalSpec(),
+                gating=GatingSpec(),
+                composition=CompositionSpec(top_n=20),
+            ),
+            Proposition(
+                kind=EDGE_SEED,
+                label="seed:capped",
+                factor_names=("a", "b"),
+                signal=SignalSpec(),
+                gating=GatingSpec(),
+                composition=CompositionSpec(top_n=20, weight_cap=0.04),
+            ),
+        )
+
+    def seed_roots(self, count: int):
+        return list(self._proposals[:count])
+
+    def expand(self, _node, _k):
         return []
 
 
 def test_the_engine_counts_one_operator_set_per_evaluated_configuration() -> None:
-    plain = CompositionSpec(top_n=20)
-    capped = CompositionSpec(top_n=20, weight_cap=0.04)
-    actions = _Actions(
-        [
-            Action(
-                kind="add_factor",
-                label="add_factor:plain",
-                factor_names=("a", "b"),
-                signal=SignalSpec(),
-                gating=GatingSpec(),
-                composition=plain,
-            ),
-            Action(
-                kind="add_factor",
-                label="add_factor:capped",
-                factor_names=("a", "b"),
-                signal=SignalSpec(),
-                gating=GatingSpec(),
-                composition=capped,
-            ),
-        ]
-    )
-    engine = SearchEngine(evaluate=_Evaluator(), actions=actions, total_credits=2)
+    engine = SearchEngine(evaluate=_Evaluator(), proposals=_TwoCompositions(), total_credits=2)
 
     result = engine.run(root_node(), max_nodes=200)
 

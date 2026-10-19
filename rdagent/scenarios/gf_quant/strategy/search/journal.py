@@ -76,6 +76,9 @@ MAX_CANDIDATES = 64
 SKIP_NO_FACTORS = "no_factors"
 SKIP_NO_EXPANSION = "no_expansion"
 SKIP_STALLED = "stalled"
+# A leaf that has exhausted its proposals, or been marked terminal after
+# ``terminal_after_failures`` failed attempts.
+SKIP_TERMINAL = "terminal"
 
 
 def journal_path(directory: str | Path) -> Path:
@@ -131,13 +134,23 @@ class EventJournal:
         parent_id: str,
         chosen_label: str,
         candidates: Sequence[Mapping[str, Any]],
+        chosen: Mapping[str, Any] | None = None,
+        margin: float | None = None,
     ) -> int:
         """One descent hop, with every sibling's score broken out.
 
         ``candidates`` is what the engine scored, in the order it scored them.
-        Keeping the components rather than only the total is what lets a reader
-        see which term made one branch win -- an exploration bonus carrying an
-        otherwise mediocre branch is a different finding from a Q value doing it.
+        Each entry carries the decomposition the plan asks for (5.3, M1):
+        ``own_q``, ``q_norm``, ``prior``, ``bonus`` and ``score``, plus
+        ``terminal``.  Keeping the components rather than only the total is what
+        lets a reader see which term made one branch win -- an exploration bonus
+        carrying an otherwise mediocre branch is a different finding from a Q
+        value doing it -- and it is also what the Q-decision-rate metric is
+        computed from downstream.
+
+        ``margin`` is the winning score minus the best non-terminal sibling's,
+        and ``chosen`` is the winning entry itself.  Both are ``None`` when no
+        sibling could be taken, which is a fact the event has to be able to say.
         """
 
         clipped = list(candidates)[:MAX_CANDIDATES]
@@ -147,6 +160,8 @@ class EventJournal:
             chosen_label=chosen_label,
             candidates=clipped,
             candidates_truncated=len(candidates) > len(clipped),
+            chosen=None if chosen is None else dict(chosen),
+            margin=margin,
         )
 
     def emit_expand(
@@ -322,18 +337,28 @@ def synthesize_from_sidecar(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
         if not node.get("evaluated"):
             continue
         q_valid = int(node.get("q_valid", 0))
+        own_q = node.get("own_q")
+        if own_q is None and q_valid:
+            own_q = float(node.get("q_sum", 0.0)) / q_valid
         events.append(
             {
                 **base,
                 "event": EVENT_EVALUATE,
                 "node_id": node_id,
-                "q": (float(node.get("q_sum", 0.0)) / q_valid) if q_valid else 0.0,
-                "valid_q": bool(node.get("gate_passed", False)) and q_valid > 0,
+                "q": 0.0 if own_q is None else float(own_q),
+                "own_q": None if own_q is None else float(own_q),
+                # A version-1 record has no ``measurement_valid``; its only
+                # reading of "usable" was the gate, which is what is restored.
+                "measurement_valid": bool(node.get("measurement_valid", node.get("gate_passed", False))),
+                "gate_passed": bool(node.get("gate_passed", False)),
+                "valid_q": bool(node.get("measurement_valid", node.get("gate_passed", False))) and q_valid > 0,
+                "gate": node.get("gate") or {"passed": bool(node.get("gate_passed", False)), "failures": []},
                 "gate_failures": list(node.get("gate_failures", ())),
+                "error": node.get("error"),
                 "cached": False,
                 "credits_spent": -1,
                 "phi": -1.0,
-                "metrics": {},
+                "metrics": dict(node.get("metrics") or {}),
             }
         )
     return events

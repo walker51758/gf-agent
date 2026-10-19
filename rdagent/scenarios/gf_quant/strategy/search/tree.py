@@ -13,12 +13,28 @@ Two identities travel together and mean different things:
 * **configuration hash** is the canonical payload hash of the configuration
   itself, reusing the existing ``strategy_id`` mechanism.  It keys the
   evaluation cache, so re-reaching a configuration costs no budget.
+
+Two numbers about value live on a node and must not be confused (plan 6.1):
+
+* ``own_q`` is this node's *own* backtest scalar -- the annualised excess return
+  of its one configuration.  Selection reads it, through ``tanh(own_q / s)``.
+* ``subtree_best`` is the best ``own_q`` anywhere below this node.  It feeds
+  reports only; a root's subtree best is not the root's value, and ranking a
+  branch by it would mix a deep winner with every mediocre sibling above it.
+
+Whether a measurement may be read at all is a separate question from whether the
+strategy cleared its acceptance gate.  ``measurement_valid`` answers "are there
+enough observations and holdings for this number to mean anything"; ``gate``
+records the gate verdict for the report.  Coupling the two is what used to zero
+every Q in a run whose strategies all missed the gate, which left the search
+with nothing but its exploration term to steer by.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
@@ -41,6 +57,47 @@ MAX_FACTORS = 6
 # Strategy actions carried in the root configuration's summary so the demo can
 # show what was searched without re-reading every node.
 DEFAULT_UNIVERSE = "csi_all"
+
+# ---- measurement validity (plan 6.1) -------------------------------------------
+
+# A number computed from fewer than this many daily observations, or from a book
+# holding fewer than this many names on average, is not a measurement of a
+# strategy: one is too short a sample to annualise, the other is too few names
+# to be a cross-section.  Such a node keeps its ``own_q`` on record but never
+# feeds it into selection.
+MIN_MEASUREMENT_OBSERVATIONS = 60
+MIN_MEASUREMENT_HOLDINGS = 3.0
+
+# ---- edge kinds (plan 4.2) -----------------------------------------------------
+
+# What an edge means.  The first four are the plan's production edges; ``branch``
+# and ``seed`` are the two shapes the M1 engine still creates itself (a seeded
+# root and the first expansion of a fresh leaf), and ``manual`` covers a node
+# assembled by hand in a test or a migrated sidecar.  ``joint_edit`` is reserved
+# now and produced in M3, when the critique layer can fill both directive boxes.
+EDGE_INTUITION_ROOT = "intuition_root"
+EDGE_FACTOR_EDIT = "factor_edit"
+EDGE_STRATEGY_EDIT = "strategy_edit"
+EDGE_JOINT_EDIT = "joint_edit"
+EDGE_BRANCH = "branch"
+EDGE_SEED = "seed"
+EDGE_MANUAL = "manual"
+
+EDGE_KINDS = (
+    EDGE_INTUITION_ROOT,
+    EDGE_FACTOR_EDIT,
+    EDGE_STRATEGY_EDIT,
+    EDGE_JOINT_EDIT,
+    EDGE_BRANCH,
+    EDGE_SEED,
+    EDGE_MANUAL,
+)
+
+# Node programs the production layer can emit (plan 4.3's ``kind``).  Nothing in
+# M1 produces one of these -- the field is carried so a sidecar written by M2+
+# loads into this build, and so the report can say what a node *is* rather than
+# only what it holds.
+NODE_KINDS = (EDGE_INTUITION_ROOT, EDGE_FACTOR_EDIT, EDGE_STRATEGY_EDIT, EDGE_JOINT_EDIT)
 
 
 def configuration_hash(
@@ -103,12 +160,17 @@ class Action:
 class TreeNode:
     """One configuration plus its accumulated statistics.
 
-    ``q_value`` is the *mean* of every valid Q that ever flowed back through
-    this node, and ``q_valid`` counts those updates.  A node whose gate failed
-    has ``gate_passed=False`` and therefore a ``q_value`` that no selection or
-    ranking step may read -- but its ``visits`` and ``children`` keep working,
-    because the design keeps such a node expandable: one more action can replace
-    the factor that caused the failure.
+    ``own_q`` is the scalar this node's own backtest produced; ``None`` means the
+    node has not been measured, or was measured and the engine refused the
+    configuration.  ``measurement_valid`` says whether that scalar may be read by
+    selection, and ``gate`` holds the acceptance verdict for the report.
+
+    The legacy trio (``q_sum`` / ``q_sq_sum`` / ``q_valid``, read through
+    ``q_value``) is kept because three existing consumers still rank on it: the
+    engine's ``best_node``, the journal's sidecar reconstruction and the viewer.
+    It is written in the same step as ``own_q`` so the two can never disagree,
+    and ``has_valid_q`` now means "this node has a reading worth ranking", which
+    is ``measurement_valid`` -- not "this node cleared the gate".
     """
 
     node_id: str
@@ -133,6 +195,30 @@ class TreeNode:
     children: dict[str, str] = field(default_factory=dict)
     child_labels: dict[str, str] = field(default_factory=dict)
 
+    # ---- value (plan 4.3 / 6.1) ------------------------------------------------
+    own_q: float | None = None
+    measurement_valid: bool = False
+    # Best ``own_q`` in this node's subtree, this node included.  A node that has
+    # never been measured initialises it to ``-inf`` so ``max`` over it is
+    # meaningful; the payload writes ``null`` for "nothing measured below here".
+    subtree_best: float = field(default_factory=lambda: -math.inf)
+    metrics: dict[str, Any] = field(default_factory=dict)
+    gate: dict[str, Any] = field(default_factory=dict)
+    factor_stats: dict[str, Any] = field(default_factory=dict)
+    provenance: dict[str, Any] = field(default_factory=dict)
+    intuition: dict[str, Any] | None = None
+    # ``None`` means "as the run configured it"; a proposer that chooses a
+    # frequency per strategy (M2) fills it in.
+    rebalance_frequency: str | None = None
+    # The reason a backtest raised, or the reason a proposal was refused.  A
+    # node with an error stays in the tree and stays readable.
+    error: str | None = None
+    terminal: bool = False
+    # ``True`` once the node has been expanded by the engine.  An internal node
+    # never expands again (plan 5.2): every later visit selects through it.
+    expanded: bool = False
+    node_kind: str = EDGE_MANUAL
+
     @property
     def q_value(self) -> float:
         """Mean valid Q, or 0.0 when the node has no valid Q yet.
@@ -146,15 +232,35 @@ class TreeNode:
 
     @property
     def has_valid_q(self) -> bool:
-        return self.q_valid > 0 and self.gate_passed
+        """Whether a ranking step may read this node's value.
+
+        This used to require ``gate_passed``, which made a run in which every
+        strategy missed the gate a tree of zeros.  The gate now only labels the
+        node for the report; the reading is withheld when the *measurement* is
+        too thin to trust (``measurement_valid``), which is a property of the
+        backtest rather than of the acceptance policy.
+        """
+
+        return self.q_valid > 0 and self.measurement_valid
+
+    def best_below(self) -> float | None:
+        """``subtree_best`` as a payload-safe number (``None`` for nothing measured)."""
+
+        return None if self.subtree_best == -math.inf else float(self.subtree_best)
 
     def q_variance(self) -> float:
-        """Running variance proxy used by the expansion-motivation term.
+        """Spread of this node's own Q across the paths that measured it.
+
+        A reporting number only.  The pre-M1 engine fed it to an
+        expansion-motivation term that decided whether to branch at all; that
+        term is gone (plan 6.2), and nothing in the score or the walk reads this.
+        It stays because the sidecar already carries the second moment
+        (``q_sq_sum``) and because "the two paths that reached this
+        configuration disagree" is a fact worth being able to read.
 
         The tree stores the sum and the count rather than every draw, so the
         spread is estimated from the second moment.  With fewer than two draws
-        the spread is unknown and reported as zero, which switches the
-        exploration half of ``E_gen`` off for that parent.
+        it is unknown and reported as zero.
         """
 
         if self.q_valid < 2:
@@ -186,7 +292,25 @@ class TreeNode:
             "evaluated": self.evaluated,
             "children": dict(self.children),
             "child_labels": dict(self.child_labels),
+            # ---- version 2 fields ---------------------------------------------
+            "own_q": self.own_q,
+            "measurement_valid": self.measurement_valid,
+            "subtree_best": self.best_below(),
+            "metrics": dict(self.metrics),
+            "gate": dict(self.gate),
+            "factor_stats": dict(self.factor_stats),
+            "provenance": dict(self.provenance),
+            "intuition": None if self.intuition is None else dict(self.intuition),
+            "rebalance_frequency": self.rebalance_frequency,
+            "error": self.error,
+            "terminal": self.terminal,
+            "expanded": self.expanded,
+            "kind": self.node_kind,
         }
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return dict(value) if isinstance(value, Mapping) else {}
 
 
 def tree_node_from_payload(payload: Mapping[str, Any]) -> TreeNode:
@@ -194,9 +318,27 @@ def tree_node_from_payload(payload: Mapping[str, Any]) -> TreeNode:
 
     Disabled sections restore to their default objects through the specs' own
     ``from_payload`` contract, so a sidecar written before a new operator
-    existed still loads.
+    existed still loads.  Every version-2 field is read with a default: a
+    version-1 sidecar has no ``own_q`` and no ``measurement_valid``, and the
+    legacy statistics it does carry are enough to rebuild ``own_q`` and the
+    validity flag -- dropping them would make every restored node unrankable and
+    the continuation would restart the search from nothing.
     """
 
+    payload_own_q = payload.get("own_q")
+    q_valid = int(payload.get("q_valid", 0))
+    own_q = None if payload_own_q is None else float(payload_own_q)
+    if own_q is None and q_valid > 0:
+        # Version 1 carried only the mean; with one measurement per node that
+        # mean *is* the node's own Q.
+        own_q = float(payload.get("q_sum", 0.0)) / q_valid
+    if "measurement_valid" in payload:
+        measurement_valid = bool(payload["measurement_valid"])
+    else:
+        measurement_valid = q_valid > 0
+    subtree_best = payload.get("subtree_best")
+    gate_passed = bool(payload.get("gate_passed", False))
+    gate = _mapping(payload.get("gate"))
     node = TreeNode(
         node_id=str(payload["node_id"]),
         path=tuple(str(value) for value in payload["path"]),
@@ -208,16 +350,47 @@ def tree_node_from_payload(payload: Mapping[str, Any]) -> TreeNode:
         depth=int(payload.get("depth", 0)),
         visits=int(payload.get("visits", 0)),
         q_sum=float(payload.get("q_sum", 0.0)),
-        q_valid=int(payload.get("q_valid", 0)),
-        gate_passed=bool(payload.get("gate_passed", False)),
+        q_valid=q_valid,
+        gate_passed=gate_passed,
         gate_failures=tuple(str(value) for value in payload.get("gate_failures", ())),
         evaluated=bool(payload.get("evaluated", False)),
         parent=None if payload.get("parent") is None else str(payload["parent"]),
         children={str(key): str(value) for key, value in (payload.get("children") or {}).items()},
         child_labels={str(key): str(value) for key, value in (payload.get("child_labels") or {}).items()},
+        own_q=own_q,
+        measurement_valid=measurement_valid,
+        subtree_best=-math.inf if subtree_best is None else float(subtree_best),
+        metrics=_mapping(payload.get("metrics")),
+        gate=gate or ({"passed": gate_passed, "failures": list(payload.get("gate_failures", ())), "skipped": []}),
+        factor_stats=_mapping(payload.get("factor_stats")),
+        provenance=_mapping(payload.get("provenance")),
+        intuition=None if payload.get("intuition") is None else _mapping(payload["intuition"]),
+        rebalance_frequency=payload.get("rebalance_frequency"),
+        error=None if payload.get("error") is None else str(payload["error"]),
+        terminal=bool(payload.get("terminal", False)),
+        expanded=bool(payload.get("expanded", False)),
+        node_kind=str(payload.get("kind", EDGE_MANUAL)),
     )
     node._q_sq_sum = float(payload.get("q_sq_sum", 0.0))
     return node
+
+
+def measurement_valid_for(metrics: Mapping[str, Any]) -> bool:
+    """Whether a metric set is a measurement or only a number (plan 6.1).
+
+    Two conditions, both about the sample rather than about performance: an
+    annualised figure computed from a shorter history than
+    ``MIN_MEASUREMENT_OBSERVATIONS`` days, or from a book thinner than
+    ``MIN_MEASUREMENT_HOLDINGS`` names, is not a reading of a strategy.  A
+    missing field fails closed -- "not reported" is not evidence of sufficiency.
+    """
+
+    try:
+        observations = float(metrics["observations"])
+        holdings = float(metrics["avg_holdings"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return observations >= MIN_MEASUREMENT_OBSERVATIONS and holdings >= MIN_MEASUREMENT_HOLDINGS
 
 
 # The root's selection size.  The design says "empty factor set + default
@@ -245,6 +418,7 @@ def root_node() -> TreeNode:
         composition=composition,
         config_hash=configuration_hash((), signal=signal, gating=gating, composition=composition),
         depth=0,
+        node_kind=EDGE_BRANCH,
     )
 
 
@@ -272,4 +446,5 @@ def branch_root_node(node_id: str) -> TreeNode:
         composition=composition,
         config_hash=configuration_hash((), signal=signal, gating=gating, composition=composition),
         depth=1,
+        node_kind=EDGE_BRANCH,
     )

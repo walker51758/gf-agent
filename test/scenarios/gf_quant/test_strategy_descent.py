@@ -5,12 +5,16 @@ strategy proposal -- a model has nothing to copy from an empty node -- so it is
 offered no placeholder and no call is made; a node holding one factor can, and
 is refused at materialisation rather than at the offer if the model answers with
 too few names.  A node holding at least one factor is offered a placeholder for
-free, and the model is asked only when the engine decides to take it.  And the
-walk must reach such a node inside a small budget, which is what keeps the
-proposal arm reachable at all when credits are limited.
+free, and the model is asked only when the engine decides to take it.  The
+walk itself is guarded twice: its child score is ``tanh(own_q / s)`` plus the
+exploration term with no factor-count and no depth term, and a small budget must
+be enough to open a leaf rather than only to pay for the seeds -- including when
+every measurement in the tree is negative.
 """
 
 from __future__ import annotations
+
+import math
 
 import pytest
 
@@ -24,7 +28,11 @@ from rdagent.scenarios.gf_quant.strategy.search.actions import (
     STRATEGY_PROPOSAL_LABEL,
     ActionGenerator,
 )
-from rdagent.scenarios.gf_quant.strategy.search.engine import SearchEngine
+from rdagent.scenarios.gf_quant.strategy.search.engine import (
+    DEFAULT_Q_SCALE,
+    SearchEngine,
+    SyntheticProposalSource,
+)
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import SearchEvaluation
 from rdagent.scenarios.gf_quant.strategy.search.tree import (
     TreeNode,
@@ -181,151 +189,143 @@ class _UnusedEvaluator:
         raise AssertionError("selection must not evaluate anything")
 
 
-class _NoActions:
-    def actions_for(self, _node):
+class _NoProposals:
+    def seed_roots(self, _count):
         return []
 
-    def accepted_factor_names(self):
+    def expand(self, _node, _k):
         return []
 
 
-def _scored(node: TreeNode, q: float) -> TreeNode:
+def _scored(node: TreeNode, own_q: float, *, valid: bool = True) -> TreeNode:
     node.visits = 1
-    node.gate_passed = True
-    node.q_valid = 1
-    node.q_sum = q
+    node.own_q = own_q
+    node.measurement_valid = valid
     return node
 
 
-def test_selection_ranks_by_q_once_the_floor_discount_is_gone() -> None:
-    """No factor-count term survives in the child score.
+def test_selection_ranks_by_q_and_carries_neither_a_factor_count_nor_a_depth_term() -> None:
+    """The child score is ``q_norm + bonus`` and nothing else.
 
-    The score used to charge a child for every factor it was short of the floor,
-    which steered the walk away from short stops regardless of what they had
-    measured.  With the floor gone the ranking is Q plus the exploration term
-    plus the depth correction, so a one-factor child with the better Q wins and
-    the record says the discount term is inert rather than merely small.
+    Two terms used to sit in it: a discount charging a child for every factor it
+    was short of a floor, and a depth correction.  Both are gone, so the terms
+    have to be re-derived here rather than read back.  With the budget spent the
+    exploration bonus is silent (``phi = 0``), which leaves ``tanh(own_q / s)``
+    alone -- and then a deeper child with the same own Q must score exactly the
+    same as a shallow one, and a one-factor child with the better Q must win.
+
+    There is no ``floor_discount`` and no ``depth_correction`` column in the
+    scored record: re-emitting a deleted term as a diagnostic would leave a
+    reader unable to tell whether it is still being added.
     """
 
-    engine = SearchEngine(evaluate=_UnusedEvaluator(), actions=_NoActions(), total_credits=24)
-    # φ = 0: the exploration term and the depth correction are both silent, so
-    # Q alone decides.
+    engine = SearchEngine(evaluate=_UnusedEvaluator(), proposals=_NoProposals(), total_credits=24)
+    # φ = 0: the exploration term is silent, so Q alone decides.
     engine.ledger.spend("backtest", 24)
 
     parent = root_node()
     parent.visits = 3
     short = _scored(_node("n0001", ("a",), depth=1), 0.03)
     two = _scored(_node("n0002", ("a", "b"), depth=1), 0.01)
-    engine.nodes = {parent.node_id: parent, short.node_id: short, two.node_id: two}
-    parent.children = {"add_factor:a": "n0001", "add_factor:b": "n0002"}
+    deep = _scored(_node("n0003", ("a",), depth=4), 0.03)
+    engine.nodes = {parent.node_id: parent, short.node_id: short, two.node_id: two, deep.node_id: deep}
+    parent.children = {"factor_edit:a": "n0001", "factor_edit:b": "n0002", "factor_edit:c": "n0003"}
 
     scored = {entry["child_id"]: entry for entry in engine._score_children(parent)}
 
-    assert scored["n0001"]["floor_discount"] == 0.0
-    assert scored["n0002"]["floor_discount"] == 0.0
     for child_id, entry in scored.items():
-        assert entry["score"] == entry["q"] + entry["depth_correction"] + entry["bonus"], child_id
+        assert set(entry) == {
+            "child_id",
+            "label",
+            "depth",
+            "own_q",
+            "q_norm",
+            "prior",
+            "bonus",
+            "score",
+            "terminal",
+        }, child_id
+        assert entry["bonus"] == pytest.approx(0.0, abs=1e-12), child_id
+        assert entry["score"] == pytest.approx(entry["q_norm"] + entry["bonus"]), child_id
+
+    assert scored["n0001"]["q_norm"] == pytest.approx(math.tanh(0.03 / DEFAULT_Q_SCALE))
+    # Depth is inert: same own Q, depths 1 and 4, the same score.
+    assert scored["n0003"]["score"] == pytest.approx(scored["n0001"]["score"])
+    # And the ranking is reproduced by the terms alone: the short stop's Q is
+    # the only thing separating it from the two-factor child.
+    assert scored["n0001"]["score"] > scored["n0002"]["score"]
 
     chosen, label = engine.select_child(parent)
     assert chosen.node_id == "n0001", label
-
-    # And the ranking is reproduced by the terms alone: the short stop's Q is
-    # the only thing separating the two, so nothing else can be carrying it.
-    assert scored["n0001"]["score"] - scored["n0002"]["score"] == pytest.approx(0.02)
-
-
-class _AcceptedRegistry:
-    """The accepted side of a factor registry, without a database."""
-
-    class _Record:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-    def __init__(self, names: tuple[str, ...]) -> None:
-        self._records = [self._Record(name) for name in names]
-
-    def list(self, status: str | None = None):
-        return list(self._records)
 
 
 class _FlatEvaluator:
     def __call__(self, _candidate) -> SearchEvaluation:
         return SearchEvaluation(
-            q_value=0.05,
-            valid_q=True,
-            gate_failures=(),
-            metrics={"observations": 10},
+            own_q=0.05,
+            measurement_valid=True,
+            gate_passed=False,
+            gate_failures=("return_threshold",),
+            metrics={"observations": 120},
         )
 
 
-def test_a_small_budget_reaches_a_node_the_proposal_arm_can_use() -> None:
-    """Eight credits must be enough to stand on a node a proposal could be made on.
+def test_a_small_budget_reaches_nodes_beyond_the_seeds() -> None:
+    """Eight credits must be enough to open a leaf, not only to pay for seeds.
 
-    Every node here evaluates to the same Q, so nothing but the walk's ordering
-    decides which nodes get opened; the assertion is that the ordering reaches a
-    node carrying at least one factor, which is now the only requirement the
-    proposal arm has.
+    Every configuration here evaluates to the same Q and fails the gate, so
+    nothing but the walk's own ordering decides which nodes get opened: the
+    assertion is that the run leaves depth 1, that the ledger moves, and that no
+    node it materialises is factorless -- a proposal without factors has no
+    signal to compute and nothing downstream could register it, so the engine
+    refuses to build one at all.
     """
 
-    generator = ActionGenerator(factor_registry=_AcceptedRegistry(("a", "b", "c", "d")))
-    engine = SearchEngine(evaluate=_FlatEvaluator(), actions=generator, total_credits=8)
+    source = SyntheticProposalSource(pool=("a", "b", "c", "d", "e", "f"), factors_per_seed=2, seed=42)
+    engine = SearchEngine(evaluate=_FlatEvaluator(), proposals=source, total_credits=8)
 
     result = engine.run(root_node(), max_nodes=60)
 
-    reached = [node for node in result.nodes if node.factor_names]
-    assert reached, sorted((node.node_id, node.factor_names) for node in result.nodes)
     assert result.ledger.spent > 0
+    assert max(node.depth for node in result.nodes) >= 2, [node.depth for node in result.nodes]
+    materialised = [node for node in result.nodes if node.parent is not None]
+    assert materialised
+    assert all(node.factor_names for node in materialised), [node.node_id for node in materialised if not node.factor_names]
+    # The gate failed on every one of them and they were still opened: reach is a
+    # property of the walk, and the gate only labels a node for the report.
+    assert any(not node.gate_passed for node in materialised if node.evaluated)
 
 
 class _NegativeEvaluator:
     def __call__(self, _candidate) -> SearchEvaluation:
         return SearchEvaluation(
-            q_value=-0.02,
-            valid_q=True,
-            gate_failures=(),
-            metrics={"observations": 10},
+            own_q=-0.02,
+            measurement_valid=True,
+            gate_passed=False,
+            gate_failures=("return_threshold",),
+            metrics={"observations": 120},
         )
 
 
-def test_the_proposal_arm_is_still_reached_when_the_numbers_are_negative() -> None:
-    """A negative-Q branch may not hide the nodes a proposal could be made on.
+def test_a_negative_q_branch_does_not_stall_the_walk() -> None:
+    """All-negative measurements must not end the run at the seeds.
 
-    Every configuration here evaluates negative, so the expansion motivation
-    falls below zero as soon as the root's first evaluated child is
-    propagated.  The root is then walked with a negative E_gen on every later
-    visit -- the condition the deleted floor guard used to exempt it from.
-
-    What the walk does in that state is: it keeps expanding the root while the
-    root has untaken actions -- which, since a factorless node offers one move
-    and withdraws it after the first child, means the seeded branch roots and
-    nothing more -- and it stops at the root once they are exhausted.
-    It does not descend into the children it has already opened, because the
-    stall guard in ``run`` would otherwise spin on a root that returns without
-    expanding and without changing its counters.
-
-    That is a real limitation of removing the floor, and it is recorded here as
-    the expected behaviour rather than smoothed over: the budget is not spent,
-    and the proposal arm is never reached.  A later change that makes the walk
-    descend in this state should turn this test red, which is the point.
+    The pre-M1 engine carried an expansion-motivation signal that went negative
+    as soon as a negative child was propagated, and the walk then stopped at the
+    root, leaving the budget unspent.  Selection is now on ``tanh(own_q / s)``
+    plus the exploration term, both comparable across siblings whatever their
+    sign, so a uniformly negative tree is walked the same way a positive one is:
+    the credits are spent and the tree grows past depth 1.
     """
 
-    proposal = _RecordingProposalEngine(("a", "b"))
-    generator = ActionGenerator(
-        factor_registry=_AcceptedRegistry(("a", "b", "c", "d")),
-        strategy_engine=proposal,
-        strategy_context_factory=lambda node: node,
-    )
-    engine = SearchEngine(evaluate=_NegativeEvaluator(), actions=generator, total_credits=10)
+    source = SyntheticProposalSource(pool=("a", "b", "c", "d", "e", "f"), factors_per_seed=2, seed=7)
+    engine = SearchEngine(evaluate=_NegativeEvaluator(), proposals=source, total_credits=10)
 
     result = engine.run(root_node(), max_nodes=80)
 
-    assert any(node.factor_names for node in result.nodes)
-    # The root keeps exactly its two seeded branch roots: a factorless node takes
-    # one action and then descends through it, so the breadth the deleted floor
-    # guard used to produce at the root is gone by design.  What this test still
-    # records is that no proposal is ever reached, because the walk stops at the
-    # branch roots for the reason described above.
-    root = next(node for node in result.nodes if node.node_id == "root")
-    assert sorted(root.children) == ["branch:factor_first", "branch:strategy_first"], sorted(root.children)
-    assert result.ledger.spent < 10
-    assert proposal.calls == 0
+    assert result.ledger.spent == 10
+    assert result.credits_unspent == 0
+    assert max(node.depth for node in result.nodes) >= 2, [node.depth for node in result.nodes]
+    evaluated = [node for node in result.nodes if node.evaluated]
+    assert evaluated
+    assert all(node.own_q is None or node.own_q < 0 for node in evaluated)

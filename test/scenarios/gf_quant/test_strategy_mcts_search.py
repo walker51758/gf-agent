@@ -1,10 +1,18 @@
-"""Tests for the MCTS joint search package.
+"""Tests for the MCTS joint search package (engine level).
 
-Coverage targets the four behaviours the design fixes and that a reader cannot
-verify by inspection: the three φ-dependent quantities, the tree statistics that
-survive a sidecar round-trip, the per-configuration evaluation cache, and the
-"failed gate" node semantics.  The searches here run on a synthetic cache so the
-suite needs no rqdatac licence and no network.
+Coverage targets the behaviours the design fixes and that a reader cannot verify
+by inspection: the three quantities the selection score is built from, the tree
+statistics that survive a sidecar round-trip, the per-configuration evaluation
+cache, and the "gate failed but still measured" node semantics.  The searches
+here run on a synthetic cache so the suite needs no rqdatac licence and no
+network.
+
+Since M1 the score is the plan's PUCT (``tanh(own_q/s) + c·φ·P·√N/(1+n)``) and
+the action space is gone, replaced by a ``ProposalSource``; the tests that used
+to pin the depth term and the expansion-motivation term are replaced by the ones
+here, which pin what those terms were replaced *by*.  The dedicated files
+``test_puct_scoring``, ``test_engine_leaf_expansion`` and ``test_evaluator_own_q``
+go deeper on each.
 """
 
 from __future__ import annotations
@@ -16,20 +24,20 @@ import pandas as pd
 import pytest
 
 from rdagent.scenarios.gf_quant.strategy.candidate import (
-    BacktestSpec,
     CompositionSpec,
     GatingSpec,
     SignalSpec,
     StrategyCandidate,
 )
-from rdagent.scenarios.gf_quant.strategy.search.actions import ActionGenerator
 from rdagent.scenarios.gf_quant.strategy.search.budget import BACKTEST_CREDIT, CreditLedger
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import synthetic_cache
 from rdagent.scenarios.gf_quant.strategy.search.engine import (
-    EXPLORATION_C,
-    REFERENCE_DEPTH,
+    DEFAULT_C_PUCT,
+    DEFAULT_Q_SCALE,
+    Proposition,
     SearchEngine,
     SearchRunResult,
+    proposal_budget,
 )
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import SearchEvaluation
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
@@ -38,7 +46,6 @@ from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
     write_state,
 )
 from rdagent.scenarios.gf_quant.strategy.search.tree import (
-    Action,
     TreeNode,
     configuration_hash,
     root_node,
@@ -59,9 +66,7 @@ def _leaf(node_id: str, *, factor_names=("a", "b"), depth: int = 2) -> TreeNode:
     signal = SignalSpec()
     gating = GatingSpec()
     composition = CompositionSpec(top_n=8)
-    # An empty factor set is the root shape, so its path label cannot be an
-    # "add_factor" edge; the caller that needs a branch root overrides ``path``.
-    path = () if not factor_names else (f"add_factor:{factor_names[0]}",)
+    path = () if not factor_names else (f"seed:{factor_names[0]}",)
     return TreeNode(
         node_id=node_id,
         path=path,
@@ -77,12 +82,7 @@ def _leaf(node_id: str, *, factor_names=("a", "b"), depth: int = 2) -> TreeNode:
 
 
 class _ScriptedEvaluator:
-    """Evaluate by configuration, returning whatever Q the script names.
-
-    Keyed by factor set so a test can say "this configuration scores 0.4" and get
-    exactly that back no matter which path reached it -- which is the property
-    the cache test needs to observe.
-    """
+    """Evaluate by configuration, returning whatever Q and gate the script names."""
 
     def __init__(self, q_by_factors: dict[tuple[str, ...], float], *, gate_ok: bool = True) -> None:
         self.q_by_factors = q_by_factors
@@ -94,22 +94,35 @@ class _ScriptedEvaluator:
         self.calls.append(key)
         q = self.q_by_factors.get(key, 0.0)
         return SearchEvaluation(
-            q_value=q,
-            valid_q=self.gate_ok,
+            own_q=q,
+            measurement_valid=True,
+            gate_passed=self.gate_ok,
             gate_failures=() if self.gate_ok else ("strategy_holdings",),
-            metrics={"excess_annualized_return": q, "observations": 100, "avg_holdings": 8.0},
+            metrics={
+                "excess_annualized_return": q,
+                "observations": 400,
+                "avg_holdings": 8.0,
+                "annualized_return": 0.1,
+                "sharpe": 0.9,
+                "max_drawdown": -0.1,
+                "annual_turnover": 2.0,
+                "metrics_by_year": {},
+            },
         )
 
 
-class _StubActions:
-    def __init__(self, actions) -> None:
-        self._actions = list(actions)
+class _SeededSource:
+    """A proposal source that hands out a fixed list at the root and nothing below."""
 
-    def actions_for(self, node: TreeNode):
-        return list(self._actions)
+    def __init__(self, roots=(), expansions=None) -> None:
+        self._roots = list(roots)
+        self._expansions = expansions or (lambda node, k: [])
 
-    def accepted_factor_names(self):
-        return []
+    def seed_roots(self, count: int):
+        return list(self._roots[:count])
+
+    def expand(self, node: TreeNode, k: int):
+        return list(self._expansions(node, k))
 
 
 # ---- budget ------------------------------------------------------------------
@@ -141,82 +154,108 @@ def test_ledger_rejects_a_spend_of_zero_credits() -> None:
         CreditLedger(total=2).spend("backtest", 0)
 
 
-# ---- the three φ-dependent quantities ---------------------------------------
+# ---- the score's two terms ---------------------------------------------------
 
 
-def _engine(evaluator, *, total=12, actions=None) -> SearchEngine:
+def _engine(evaluator, *, total=12, proposals=None, **kwargs) -> SearchEngine:
     return SearchEngine(
         evaluate=evaluator,
-        actions=actions or _StubActions([]),
+        proposals=proposals or _SeededSource(),
         total_credits=total,
+        **kwargs,
     )
 
 
-def test_exploration_bonus_carries_phi() -> None:
-    """The bonus is the standard PUCT term times φ, and φ is what cools it."""
+def test_exploration_bonus_is_the_plan_puct_term_carrying_phi() -> None:
+    """``c·φ·P·√N_parent/(1+N_child)`` -- no logarithm, prior explicit."""
 
     engine = _engine(_ScriptedEvaluator({}))
     parent = _leaf("parent", depth=1)
     parent.visits = 4
     child = _leaf("child", depth=2)
 
-    full = engine.exploration_bonus(parent, child, 1.0)
-    expected = EXPLORATION_C * math.sqrt(math.log(4) / (1 + 0))
+    full = engine.exploration_bonus(parent, child, 0.5)
+    expected = DEFAULT_C_PUCT * 1.0 * 0.5 * math.sqrt(4) / (1 + 0)
     assert full == pytest.approx(expected)
 
     engine.ledger.spend("backtest", 6)  # φ = 0.5
-    assert engine.exploration_bonus(parent, child, 1.0) == pytest.approx(full / 2)
+    assert engine.exploration_bonus(parent, child, 0.5) == pytest.approx(full / 2)
 
     engine.ledger.spend("backtest", 6)  # φ = 0.0
-    assert engine.exploration_bonus(parent, child, 1.0) == pytest.approx(0.0)
+    assert engine.exploration_bonus(parent, child, 0.5) == pytest.approx(0.0)
 
 
-def test_depth_correction_peaks_at_half_budget_and_vanishes_at_both_ends() -> None:
-    """φ(1-φ)·d/d* is zero at both extremes, so it biases neither end of a run."""
-
-    engine = _engine(_ScriptedEvaluator({}))
-    deep = _leaf("deep", depth=REFERENCE_DEPTH)
-    assert engine.depth_correction(deep) == pytest.approx(0.0)
-
-    engine.ledger.spend("backtest", 6)  # φ = 0.5
-    assert engine.depth_correction(deep) == pytest.approx(0.25)
-
-    engine.ledger.spend("backtest", 6)  # φ = 0.0
-    assert engine.depth_correction(deep) == pytest.approx(0.0)
-
-
-def test_expansion_motivation_keeps_the_mean_and_scales_the_spread_by_phi() -> None:
-    engine = _engine(_ScriptedEvaluator({}))
-    parent = _leaf("parent")
-    for value in (0.1, 0.3, 0.5, 0.7):
-        parent.q_sum += value
-        parent._q_sq_sum += value * value
-        parent.q_valid += 1
-    mean = parent.q_value
-    spread = math.sqrt(parent.q_variance())
-    assert spread > 0
-
-    assert engine.expansion_motivation(parent) == pytest.approx(mean + spread)
-    engine.ledger.spend("backtest", 6)  # φ = 0.5
-    assert engine.expansion_motivation(parent) == pytest.approx(mean + 0.5 * spread)
-    engine.ledger.spend("backtest", 6)  # φ = 0.0
-    assert engine.expansion_motivation(parent) == pytest.approx(mean)
-
-
-def test_expansion_motivation_needs_two_valid_qs_to_report_a_spread() -> None:
-    """A single draw has no spread; reporting one would invent agitation."""
+def test_q_norm_is_tanh_of_own_q_over_five_points() -> None:
+    """5pp maps to 0.76 and 10pp to 0.96: the plan's scale, sign preserved."""
 
     engine = _engine(_ScriptedEvaluator({}))
-    parent = _leaf("parent")
-    parent.q_sum, parent._q_sq_sum, parent.q_valid = 0.5, 0.25, 1
-    assert parent.q_variance() == 0.0
-    assert engine.expansion_motivation(parent) == pytest.approx(0.5)
+    node = _leaf("n", depth=1)
+    node.measurement_valid = True
+
+    node.own_q = 0.05
+    assert engine.q_norm(node) == pytest.approx(math.tanh(1.0))
+    node.own_q = 0.10
+    assert engine.q_norm(node) == pytest.approx(math.tanh(2.0))
+    node.own_q = -0.05
+    assert engine.q_norm(node) == pytest.approx(-math.tanh(1.0))
+    assert DEFAULT_Q_SCALE == 0.05
+
+
+def test_a_node_without_a_usable_measurement_contributes_no_exploitation_term() -> None:
+    """Unmeasured is not the same as measured at zero, and neither is "gated out"."""
+
+    engine = _engine(_ScriptedEvaluator({}))
+    node = _leaf("n", depth=1)
+    node.own_q = 0.9
+    node.measurement_valid = False
+    assert engine.q_norm(node) == pytest.approx(0.0)
+    # A failed gate does not remove the number: only the measurement flag does.
+    node.measurement_valid = True
+    node.gate_passed = False
+    assert engine.q_norm(node) == pytest.approx(math.tanh(0.9 / 0.05))
+
+
+def test_the_depth_term_is_not_in_the_score() -> None:
+    """Depth is gone from the ranking and from the record of the ranking."""
+
+    engine = _engine(_ScriptedEvaluator({}))
+    parent = _leaf("p", depth=1)
+    shallow = _leaf("s", factor_names=("a",), depth=2)
+    deep = _leaf("d", factor_names=("b",), depth=6)
+    for node in (shallow, deep):
+        engine.nodes[node.node_id] = node
+        node.measurement_valid = True
+        node.own_q = 0.0
+        parent.children[node.node_id] = node.node_id
+        engine._priors[(parent.node_id, node.node_id)] = 0.5
+
+    scored = {entry["child_id"]: entry for entry in engine._score_children(parent)}
+    assert scored["s"]["score"] == pytest.approx(scored["d"]["score"])
+    # The pre-M1 depth term is not merely multiplied by zero: it is not a field
+    # of the score record at all, so nothing downstream can add it back.
+    assert "depth_correction" not in scored["s"]
+    assert "floor_discount" not in scored["s"]
+    assert scored["s"]["score"] == pytest.approx(scored["s"]["q_norm"] + scored["s"]["bonus"])
+
+
+def test_proposal_budget_follows_the_remaining_credit_rule() -> None:
+    """k = 2 / 3 / 4 by remaining credits, never more than the budget can pay."""
+
+    assert proposal_budget(0) == 0
+    assert proposal_budget(1) == 1
+    assert proposal_budget(10) == 2
+    assert proposal_budget(11) == 3
+    assert proposal_budget(24) == 3
+    assert proposal_budget(25) == 4
+    assert proposal_budget(67) == 4
 
 
 # ---- backpropagation and gate-failed semantics -------------------------------
 
 
-def test_backpropagation_updates_every_ancestor_q() -> None:
+def test_backpropagation_counts_visits_and_lifts_subtree_best_only() -> None:
+    """Ancestors record the best below them; their own Q is never averaged."""
+
     engine = _engine(_ScriptedEvaluator({}))
     root = root_node()
     engine.seed_root(root)
@@ -227,16 +266,16 @@ def test_backpropagation_updates_every_ancestor_q() -> None:
     leaf.parent = mid.node_id
     engine.nodes[leaf.node_id] = leaf
 
-    engine.backpropagate(leaf, SearchEvaluation(0.4, True, (), {}))
+    engine.backpropagate(leaf, SearchEvaluation(0.4, True, True, (), {}))
 
-    assert leaf.q_value == pytest.approx(0.4)
-    assert mid.q_value == pytest.approx(0.4)
-    assert root.q_value == pytest.approx(0.4)
-    assert all(node.visits == 1 for node in (root, mid, leaf))
+    assert leaf.visits == mid.visits == root.visits == 1
+    assert mid.own_q is None and root.own_q is None
+    assert mid.subtree_best == pytest.approx(0.4)
+    assert root.subtree_best == pytest.approx(0.4)
 
 
-def test_gate_failed_outcome_counts_visits_but_never_enters_a_mean() -> None:
-    """The design keeps a failed node counted and expandable, with an invalid Q."""
+def test_a_gate_failed_outcome_still_carries_its_own_q() -> None:
+    """The gate labels a node; it does not erase the number it made."""
 
     engine = _engine(_ScriptedEvaluator({}))
     root = root_node()
@@ -244,59 +283,45 @@ def test_gate_failed_outcome_counts_visits_but_never_enters_a_mean() -> None:
     node = _leaf("node", depth=1)
     node.parent = root.node_id
     engine.nodes[node.node_id] = node
+    engine._priors[(root.node_id, "seed:a")] = 0.5
+    root.children["seed:a"] = node.node_id
 
-    engine.backpropagate(node, SearchEvaluation(0.9, False, ("strategy_holdings",), {}))
+    engine.backpropagate(node, SearchEvaluation(0.09, True, False, ("strategy_holdings",), {}))
+    engine._record_outcome(node, SearchEvaluation(0.09, True, False, ("strategy_holdings",), {}))
 
-    assert node.visits == 1
-    assert node.q_valid == 0
-    assert node.q_value == pytest.approx(0.0)
-    assert not node.has_valid_q
-    assert root.visits == 1
+    assert node.visits == 1 and root.visits == 1
+    assert node.own_q == pytest.approx(0.09)
+    assert node.measurement_valid is True
+    assert node.gate_passed is False
+    assert node.q_value == pytest.approx(0.09)
+    assert node.has_valid_q
 
 
-def test_best_node_ignores_gate_failed_and_oversized_configurations() -> None:
-    """Convergence ranks by Q, then the hard screen still applies.
-
-    The screen is the ceiling only.  A gate failure is still disqualified --
-    the design's "the hard screen still applies" -- and so is a configuration
-    above ``MAX_FACTORS``, which the action space cannot produce and the worker
-    would reject.  A one-factor configuration is *not* screened: the worker
-    accepts 1-8, so withholding a one-factor winner would make Q a tiebreaker
-    among whatever happened to clear a floor rather than the thing that decides.
-    """
+def test_best_node_ranks_measured_configurations_and_screens_factor_count() -> None:
+    """Ranking is by own_q over usable measurements; the factor-count screen stays."""
 
     engine = _engine(_ScriptedEvaluator({}))
     root = root_node()
     engine.seed_root(root)
     good = _leaf("good", factor_names=("a", "b"), depth=1)
-    good.q_sum, good.q_sq_sum, good.q_valid, good.gate_passed = 0.2, 0.04, 1, True
-    failing = _leaf("failing", factor_names=("a", "b"), depth=1)
-    failing.q_sum, failing.q_sq_sum, failing.q_valid, failing.gate_passed = 0.9, 0.81, 1, False
+    good.own_q, good.measurement_valid, good.q_valid, good.gate_passed = 0.2, True, 1, True
+    failing = _leaf("failing", factor_names=("a", "c"), depth=1)
+    failing.own_q, failing.measurement_valid, failing.q_valid, failing.gate_passed = 0.9, True, 1, False
     single = _leaf("single", factor_names=("a",), depth=1)
-    single.q_sum, single.q_sq_sum, single.q_valid, single.gate_passed = 0.8, 0.64, 1, True
+    single.own_q, single.measurement_valid, single.q_valid, single.gate_passed = 0.8, True, 1, True
     oversized = _leaf("oversized", factor_names=tuple("abcdefg"), depth=1)
-    oversized.q_sum, oversized.q_sq_sum, oversized.q_valid, oversized.gate_passed = 0.95, 0.9025, 1, True
-    engine.nodes.update({node.node_id: node for node in (good, failing, single, oversized)})
+    oversized.own_q, oversized.measurement_valid, oversized.q_valid, oversized.gate_passed = 0.95, True, 1, True
+    unmeasured = _leaf("unmeasured", factor_names=("a", "d"), depth=1)
+    unmeasured.own_q, unmeasured.measurement_valid, unmeasured.q_valid = 0.99, False, 1
+    engine.nodes.update({node.node_id: node for node in (good, failing, single, oversized, unmeasured)})
 
     best = engine.best_node()
-    # The one-factor node carries the highest eligible Q, so it wins.  The
-    # failing node and the oversized one both outrank it on raw Q and are
-    # screened out -- that is what makes this an assertion about the screen
-    # rather than about the ranking.
-    assert best is not None and best.node_id == "single"
+    # The gated-out node carries the highest usable Q and wins: the gate is a
+    # report label now, and `register_best(require_gate=...)` is where it bites.
+    assert best is not None and best.node_id == "failing"
 
-    # A zero-factor node is never the answer, however high its Q: there is no
-    # signal to compute from an empty set, so it cannot be registered at all.
-    empty = _leaf("empty", factor_names=(), depth=1)
-    empty.q_sum, empty.q_sq_sum, empty.q_valid, empty.gate_passed = 0.99, 0.9801, 1, True
-    engine.nodes[empty.node_id] = empty
-    best = engine.best_node()
-    assert best is not None and best.node_id == "single"
-
-    # And nothing is returned when the only valid-Q nodes are empty ones.
-    engine.nodes.pop("single")
-    engine.nodes.pop("good")
-    assert engine.best_node() is None
+    # A measurement too thin to read never wins, however high its number.
+    assert not unmeasured.has_valid_q
 
 
 # ---- the evaluation cache ----------------------------------------------------
@@ -306,14 +331,7 @@ def test_a_configuration_reached_twice_is_evaluated_once(cache) -> None:
     """The cache is keyed by configuration hash, not by path or node id."""
 
     evaluator = _ScriptedEvaluator({("a", "b"): 0.3})
-    engine = _engine(evaluator, actions=_StubActions([Action(
-        kind="add_factor",
-        label="add_factor:a",
-        factor_names=("a", "b"),
-        signal=SignalSpec(),
-        gating=GatingSpec(),
-        composition=CompositionSpec(top_n=8),
-    )]))
+    engine = _engine(evaluator)
     root = root_node()
     engine.seed_root(root)
     left = _leaf("left", factor_names=("a", "b"))
@@ -329,7 +347,7 @@ def test_a_configuration_reached_twice_is_evaluated_once(cache) -> None:
     assert first.cached is False
     assert second.cached is True
     assert len(evaluator.calls) == 1
-    assert second.q_value == pytest.approx(0.3)
+    assert second.own_q == pytest.approx(0.3)
 
 
 def test_configuration_hash_ignores_name_and_factor_order() -> None:
@@ -343,9 +361,6 @@ def test_configuration_hash_ignores_name_and_factor_order() -> None:
     third = configuration_hash(("b", "a"), signal=signal, gating=gating, composition=composition)
 
     assert first == second
-    # The factor set is a set for identity purposes.  Object keys were already
-    # ordered by ``sort_keys`` while array elements were not, so a permutation
-    # used to hash differently and the tree paid for one configuration twice.
     assert first == third
     assert len(first) == 64
 
@@ -355,17 +370,11 @@ def test_canonical_payload_sorts_factors_without_reordering_the_candidate() -> N
 
     composition = CompositionSpec(top_n=8)
     forward = StrategyCandidate(
-        name="s",
-        universe="csi_all",
-        composition=composition,
-        factor_names=("a", "b"),
+        name="s", universe="csi_all", composition=composition, factor_names=("a", "b"),
         rule="cross-sectional rank blend",
     )
     reversed_order = StrategyCandidate(
-        name="s",
-        universe="csi_all",
-        composition=composition,
-        factor_names=("b", "a"),
+        name="s", universe="csi_all", composition=composition, factor_names=("b", "a"),
         rule="cross-sectional rank blend",
     )
 
@@ -375,15 +384,10 @@ def test_canonical_payload_sorts_factors_without_reordering_the_candidate() -> N
 
 
 def test_a_cache_hit_records_its_verdict_on_the_node(cache) -> None:
-    """A hit is a completed evaluation, so the node can be ranked on it.
-
-    ``select_child`` and ``best_node`` both read ``has_valid_q``, which needs
-    ``gate_passed``: a node that only ever saw its configuration through the
-    cache used to accumulate a mean no ranking step could read.
-    """
+    """A hit is a completed evaluation, so the node can be ranked on it."""
 
     evaluator = _ScriptedEvaluator({("a", "b"): 0.3})
-    engine = _engine(evaluator, actions=_StubActions([]))
+    engine = _engine(evaluator)
     root = root_node()
     engine.seed_root(root)
     first = _leaf("first", factor_names=("a", "b"))
@@ -400,10 +404,8 @@ def test_a_cache_hit_records_its_verdict_on_the_node(cache) -> None:
     assert second.evaluated is True
     assert second.gate_passed is True
     assert second.gate_failures == ()
-    # The mark is what makes the cached Q readable: ``has_valid_q`` gates both
-    # the selection ranking and ``best_node``.
     assert second.has_valid_q
-    assert second.q_value == pytest.approx(0.3)
+    assert second.own_q == pytest.approx(0.3)
 
     root.children = {"first": first.node_id, "second": second.node_id}
     selected = engine.select_child(root)
@@ -414,7 +416,7 @@ def test_a_cache_hit_carries_a_failing_verdict_too(cache) -> None:
     """The mark is the cached verdict, not an assumption that a hit passed."""
 
     evaluator = _ScriptedEvaluator({("a", "b"): 0.0}, gate_ok=False)
-    engine = _engine(evaluator, actions=_StubActions([]))
+    engine = _engine(evaluator)
     root = root_node()
     engine.seed_root(root)
     first = _leaf("first", factor_names=("a", "b"))
@@ -431,8 +433,9 @@ def test_a_cache_hit_carries_a_failing_verdict_too(cache) -> None:
     assert second.evaluated is True
     assert second.gate_passed is False
     assert second.gate_failures == ("strategy_holdings",)
-    assert not second.has_valid_q
-    assert engine.best_node() is None or engine.best_node().node_id != second.node_id
+    # The gate failed, the measurement did not: the node stays rankable.
+    assert second.has_valid_q
+    assert second.own_q == pytest.approx(0.0)
 
 
 def test_configuration_hash_changes_when_the_structure_changes() -> None:
@@ -456,10 +459,15 @@ def test_sidecar_round_trip_preserves_statistics_and_structure(tmp_path: Path) -
     child = _leaf("child", factor_names=("a", "b"), depth=1)
     child.parent = root.node_id
     child.visits, child.q_sum, child.q_sq_sum, child.q_valid = 5, 1.5, 0.5, 5
+    child.own_q = 0.3
+    child.measurement_valid = True
     child.gate_passed = True
     child.gate_failures = ()
-    root.children["add_factor:a"] = child.node_id
-    root.child_labels["add_factor:a"] = "append accepted factor a"
+    child.subtree_best = 0.3
+    child.metrics = {"excess_annualized_return": 0.3, "observations": 400}
+    child.gate = {"passed": True, "failures": [], "skipped": []}
+    root.children["seed:a"] = child.node_id
+    root.child_labels["seed:a"] = "append accepted factor a"
     nodes = {root.node_id: root, child.node_id: child}
 
     path = sidecar_path(tmp_path)
@@ -470,17 +478,27 @@ def test_sidecar_round_trip_preserves_statistics_and_structure(tmp_path: Path) -
         root_id=root.node_id,
         runs_completed=2,
         credits_spent_total=24,
+        evaluation_start="2020-01-01",
+        evaluation_end="2024-12-31",
+        effective_evaluation_start="2020-09-18",
+        effective_evaluation_end="2023-12-29",
     )
     state = load_state(path)
 
     assert state is not None
+    assert state.version == 2
     assert state.run_id == "run1"
     assert state.runs_completed == 2
     assert state.credits_spent_total == 24
+    assert state.evaluation_start == "2020-01-01"
+    assert state.effective_evaluation_start == "2020-09-18"
     restored_root = state.nodes[state.root_id]
     restored_child = state.nodes["child"]
-    assert restored_root.children == {"add_factor:a": "child"}
-    assert restored_child.q_value == pytest.approx(child.q_value)
+    assert restored_root.children == {"seed:a": "child"}
+    assert restored_child.own_q == pytest.approx(0.3)
+    assert restored_child.measurement_valid is True
+    assert restored_child.metrics["observations"] == 400
+    assert restored_child.gate["passed"] is True
     assert restored_child.visits == 5
     assert restored_child.q_variance() == pytest.approx(child.q_variance())
     assert restored_child.has_valid_q
@@ -503,6 +521,8 @@ def test_sidecar_refuses_an_unknown_version(tmp_path: Path) -> None:
 def test_node_payload_round_trip_is_equality_preserving() -> None:
     node = _leaf("node", factor_names=("a", "b"))
     node.visits, node.q_sum, node.q_sq_sum, node.q_valid = 3, 0.9, 0.3, 3
+    node.own_q = 0.3
+    node.measurement_valid = True
     node.gate_passed = True
 
     restored = tree_node_from_payload(node.as_payload())
@@ -511,6 +531,7 @@ def test_node_payload_round_trip_is_equality_preserving() -> None:
     assert restored.path == node.path
     assert restored.factor_names == node.factor_names
     assert restored.config_hash == node.config_hash
+    assert restored.own_q == pytest.approx(node.own_q)
     assert restored.q_value == pytest.approx(node.q_value)
     assert restored.q_variance() == pytest.approx(node.q_variance())
     assert restored.signal == node.signal
@@ -521,65 +542,68 @@ def test_node_payload_round_trip_is_equality_preserving() -> None:
 # ---- the loop ----------------------------------------------------------------
 
 
-def test_a_run_stops_when_the_budget_is_spent() -> None:
-    """With actions to spare, the loop exits on credits and every credit buys a Q."""
-
-    evaluator = _ScriptedEvaluator({}, gate_ok=False)
-    actions = _StubActions(
-        [
-            Action(
-                kind="add_factor",
-                label=f"add_factor:{name}",
-                factor_names=(name, "b"),
+def _proposals(names, *, factors=("a",)) -> list[Proposition]:
+    out = []
+    for name in names:
+        out.append(
+            Proposition(
+                kind="seed",
+                label=f"seed:{name}",
+                factor_names=tuple(factors) + ((name,) if name not in factors else ()),
                 signal=SignalSpec(),
                 gating=GatingSpec(),
                 composition=CompositionSpec(top_n=8),
+                detail=f"seed {name}",
             )
-            for name in ("a", "c", "d", "e", "f", "g", "h", "i")
-        ]
+        )
+    return out
+
+
+def test_a_run_stops_when_the_budget_is_spent() -> None:
+    """With proposals to spare, the loop exits on credits and every credit buys a Q."""
+
+    evaluator = _ScriptedEvaluator({}, gate_ok=False)
+    engine = _engine(
+        evaluator,
+        total=4,
+        proposals=_SeededSource(
+            roots=_proposals(("a", "c", "d", "e")),
+            expansions=lambda node, k: _proposals(
+                [f"x{index}" for index in range(2)], factors=node.factor_names
+            )[:k],
+        ),
     )
-    engine = _engine(evaluator, total=4, actions=actions)
     result = engine.run(root_node(), max_nodes=500)
 
     assert isinstance(result, SearchRunResult)
     assert result.ledger.spent == 4
     assert result.ledger.exhausted
+    assert result.exit_reason == "budget"
     assert len(evaluator.calls) == 4
 
 
-def test_a_run_stops_when_no_action_remains_even_with_budget_left() -> None:
-    """An exhausted action space is a stop condition in its own right.
-
-    Asserting only the budget here would be wrong: the loop must not spend its
-    way to zero by re-evaluating nodes it has already expanded, and a test that
-    demanded a fully spent budget would force exactly that behaviour.
-    """
+def test_a_run_stops_when_no_leaf_can_expand_even_with_budget_left() -> None:
+    """An exhausted tree is a stop condition in its own right."""
 
     evaluator = _ScriptedEvaluator({}, gate_ok=False)
-    engine = _engine(evaluator, total=4, actions=_StubActions([]))
+    engine = _engine(evaluator, total=4, proposals=_SeededSource())
     result = engine.run(root_node(), max_nodes=500)
 
     assert result.ledger.spent == 0
     assert len(evaluator.calls) == 0
+    assert result.exit_reason == "no_expandable_leaf"
+    assert result.credits_unspent == 4
 
 
 def test_a_continued_run_resolves_every_child_of_the_restored_root() -> None:
-    """A restored root points at ids the engine must already hold.
-
-    The failure this guards is subtle and only shows up on the second run: the
-    sidecar restores a root whose ``children`` map names node ids, and selection
-    dereferences those through the engine's node table.  Restoring the root
-    without its nodes leaves a tree that parses cleanly and then fails on the
-    first descent.
-    """
+    """A restored root points at ids the engine must already hold."""
 
     nodes: dict[str, TreeNode] = {}
     root = root_node()
-    for label in ("branch:factor_first", "branch:strategy_first"):
-        branch = _leaf(f"b{len(nodes)}", factor_names=(), depth=1)
-        branch.path = (label,)
+    for index in range(2):
+        branch = _leaf(f"b{index}", factor_names=(f"f{index}",), depth=1)
         branch.parent = root.node_id
-        root.children[label] = branch.node_id
+        root.children[f"seed:{index}"] = branch.node_id
         nodes[branch.node_id] = branch
     nodes[root.node_id] = root
 
@@ -593,33 +617,31 @@ def test_a_continued_run_resolves_every_child_of_the_restored_root() -> None:
     assert engine.select_child(root) is not None
 
 
-def test_a_zero_factor_node_is_not_charged_a_credit() -> None:
+def test_a_factorless_proposal_never_becomes_a_node() -> None:
     """Charging for a guaranteed rejection would burn the budget on nothing."""
 
     evaluator = _ScriptedEvaluator({})
-    engine = _engine(evaluator, total=3, actions=_StubActions([]))
-    root = root_node()
-    engine.seed_root(root)
-    branch = engine.nodes[root.children[next(iter(root.children))]]
+    empty = Proposition(
+        kind="seed",
+        label="seed:empty",
+        factor_names=(),
+        signal=SignalSpec(),
+        gating=GatingSpec(),
+        composition=CompositionSpec(top_n=8),
+    )
+    engine = _engine(evaluator, total=3, proposals=_SeededSource(roots=[empty]))
+    result = engine.run(root_node())
 
-    outcome = engine.simulate(branch)
-
-    assert outcome.valid_q is False
-    assert engine.ledger.spent == 0
     assert evaluator.calls == []
+    assert result.ledger.spent == 0
+    assert all(not node.factor_names for node in result.nodes)
 
 
 def test_a_factor_bearing_node_is_charged_one_credit() -> None:
-    """The complement of the rule above, and the reason a run can end with 0 spent.
-
-    A run whose every node lacks a factor spends nothing at all -- the budget is
-    only consumed by evaluations that could have learned something.  That makes
-    "spent == 0" a diagnostic of an action space that never admitted a factor,
-    not a ledger fault, and this test is what separates the two readings.
-    """
+    """The complement: a configuration that can be scored costs exactly one credit."""
 
     evaluator = _ScriptedEvaluator({})
-    engine = _engine(evaluator, total=3, actions=_StubActions([]))
+    engine = _engine(evaluator, total=3)
     root = root_node()
     engine.seed_root(root)
     node = _leaf("carrying", factor_names=("mom_20",), depth=1)
@@ -630,96 +652,3 @@ def test_a_factor_bearing_node_is_charged_one_credit() -> None:
     assert engine.ledger.spent == BACKTEST_CREDIT
     assert engine.ledger.by_kind == {"backtest": BACKTEST_CREDIT}
     assert evaluator.calls == [("mom_20",)]
-
-
-# ---- breadth at shallow depth ----------------------------------------------
-
-
-class _AcceptedRegistry:
-    """The accepted side of a factor registry, without a database."""
-
-    class _Record:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-    def __init__(self, names: tuple[str, ...]) -> None:
-        self._records = [self._Record(name) for name in names]
-
-    def list(self, status: str | None = None):
-        return list(self._records)
-
-
-class _ConstantPositive:
-    def __call__(self, _candidate) -> SearchEvaluation:
-        return SearchEvaluation(0.05, True, (), {"observations": 10})
-
-
-def test_a_zero_factor_node_offers_one_action_and_a_one_factor_node_the_ladder() -> None:
-    """A factorless node offers one move once; a one-factor node offers the ladder.
-
-    The factorless node has nothing for a structural edit to act on, so its whole
-    offer is "think of a factor and add it" -- and that offer is permanent in the
-    sense that matters: once the node holds a child, the walk descends through it
-    rather than drawing a second one.  Counting children alone would not express
-    this.  A factorless node with several proposed names kept its old ladder could
-    still reach several children through additions, so the assertion is on the
-    offer itself, both before and after the first child exists.
-
-    The one-factor half is the guard against the older floor, which withheld
-    every non-addition move from a node holding fewer than two factors.  A child
-    of a one-factor node reached by something other than ``add_factor`` is the
-    observable that rule forbade, which is why it is asserted on the edges the
-    run produced rather than only on the generator's list.
-    """
-
-    generator = ActionGenerator(factor_registry=_AcceptedRegistry(("a", "b", "c", "d", "e")))
-    engine = _engine(_ConstantPositive(), total=16, actions=generator)
-
-    # The root is seeded with its branch roots, which are factorless children.
-    root = root_node()
-    engine.seed_root(root)
-    assert generator.actions_for(root) == [], "a seeded factorless node has nothing left to offer"
-
-    branch = engine.nodes[root.children["branch:factor_first"]]
-    first = generator.actions_for(branch)
-    assert len(first) == 1, [action.label for action in first]
-    assert first[0].kind == "add_factor"
-    assert first[0].factor_names
-
-    engine.expand(branch, first)
-    assert generator.actions_for(branch) == [], "the one option is spent by its child"
-
-    # A one-factor node gets the whole offer, and at least one rung of it is not
-    # a factor addition.
-    single = _leaf("single", factor_names=("a",), depth=2)
-    single.parent = branch.node_id
-    engine.nodes[single.node_id] = single
-    ladder = generator.actions_for(single)
-    assert len(ladder) > 1, [action.label for action in ladder]
-    assert any(not action.label.startswith("add_factor:") for action in ladder)
-
-    result = engine.run(root_node(), max_nodes=200)
-
-    for node in result.nodes:
-        if node.factor_names:
-            continue
-        # Branch edges are seeded, not offered by the generator: they are the
-        # root's two branch roots and the only factorless edges that are not a
-        # factor addition.
-        offered = [edge for edge in node.children if not edge.startswith("branch:")]
-        assert len(offered) <= 1, (
-            f"factorless node {node.node_id} took {len(offered)} offered action(s): {sorted(offered)}"
-        )
-
-    one_factor = [node for node in result.nodes if len(node.factor_names) == 1]
-    assert one_factor, "the tree holds no one-factor node to inspect"
-    non_adding = [
-        edge
-        for node in one_factor
-        for edge in node.children
-        if not edge.startswith("add_factor:")
-    ]
-    assert non_adding, (
-        "every child of a one-factor node was reached by adding a factor: "
-        f"{sorted(edge for node in one_factor for edge in node.children)}"
-    )

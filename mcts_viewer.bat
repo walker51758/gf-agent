@@ -32,8 +32,8 @@ echo    gf-agent    MCTS search  +  tree viewer
 echo  ===============================================================
 echo.
 echo    [1] Viewer only
-echo    [2] Viewer + new search     full   (LLM proposal rounds)
-echo    [3] Viewer + new search     fast   (registry only, offline)
+echo    [2] Viewer + new search     full   (LLM proposal rounds, 72 credits)
+echo    [3] Viewer + new search     smoke  (20 credits, chain check only)
 echo    [Q] Quit
 echo.
 choice /c 123Q /n /m " Choose: "
@@ -44,14 +44,19 @@ if errorlevel 2 goto :full
 goto :viewer_only
 
 rem ---------------------------------------------------------------------
+rem   Credits: 72 is the plan's default and formal-run setting; 20 is the
+rem   smoke run, which only checks that the chain works end to end.
+set "CREDITS=72"
+set "SMOKE_CREDITS=20"
+rem ---------------------------------------------------------------------
 :full
 call :start_viewer
-call :start_search ""
+call :start_search "" %CREDITS%
 goto :end
 
 :fast
 call :start_viewer
-call :start_search "--no-proposals"
+call :start_search "--no-proposals" %SMOKE_CREDITS%
 goto :end
 
 :viewer_only
@@ -84,12 +89,15 @@ echo.
 set "RUNNAME=viewer_run"
 set /p "RUNNAME=Run name  [Enter = %RUNNAME%]: "
 if "%RUNNAME%"=="" set "RUNNAME=viewer_run"
+set "RUNCREDITS=%~2"
+if "%RUNCREDITS%"=="" set "RUNCREDITS=%CREDITS%"
 echo.
-echo  Starting a new tree  ->  %RUNNAME%
+echo  Starting a new tree  ->  %RUNNAME%   (%RUNCREDITS% credits)
 echo  cache   %CACHE%
+echo  window  2020-01-01 .. 2024-12-31 (the effective window is printed after the run)
 echo  journal on, so the page can replay the run afterwards
 echo.
-"%PY%" -m rdagent.app.gf_rd_loop.search --data-root test --run-name "%RUNNAME%" --fresh-tree --credits 20 --cache-root "%CACHE%" --no-pull %~1
+"%PY%" -m rdagent.app.gf_rd_loop.search --data-root test --run-name "%RUNNAME%" --fresh-tree --credits %RUNCREDITS% --eval-start 2020-01-01 --eval-end 2024-12-31 --cache-root "%CACHE%" --no-pull %~1
 echo.
 echo  Search finished.  Pick %RUNNAME% in the page to replay it.
 exit /b 0
