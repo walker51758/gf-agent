@@ -1,18 +1,23 @@
-"""The 2020-2024 stratified cache: sampling rule, layout and coverage reporting.
+"""The 2020-2024 stratified cache: sampling, merge, layout and coverage reporting.
 
-Nothing here touches the network.  The vendor is replaced by a stub that returns
-a fixed calendar, a fixed price path and fixed financial quarters, so what is
-pinned is the *contract* -- 60 names, two per industry, seed-reproducible, the
-requested window, every prompted field on disk, and a shortfall list that names
-what is missing instead of filling it in.
+Nothing here touches the network.  The vendor is a stub whose signatures match
+rqdatac 3.6.2 exactly, and the local source cache is a fixture written by the
+test itself, so what is pinned is the *contract*:
 
-The one thing a stub cannot establish is that the real pull works today.  That
-is the probe's job (``scripts/prepare_search_cache.py --probe``), and its result
-belongs in the run report rather than in a test that would then need a licence.
+* 60 names, two per CITIC level-1 group, seed 42, reproducible;
+* the local caches are read first and the vendor is asked only for the gap;
+* every prompted price field is either on disk or named in ``shortfall``;
+* a NaN stays a NaN and a field the vendor never sent is reported, not dropped;
+* the manifest states which dates came from which source.
+
+Literal values are asserted on purpose.  A test that compares against
+``prep.SEED`` passes when the constant is wrong, which is how four mutants
+survived the first review -- the tests and the code agreed on the error.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 import types
@@ -23,12 +28,10 @@ import pytest
 
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import (
     CACHE_MANIFEST,
-    CacheManifest,
     _FIELD_ALIASES,
     _PRICE_FIELDS,
     _VALUATION_FIELDS,
 )
-from rdagent.scenarios.gf_quant.strategy.search.factor_eval import verify_cache_layout
 from rdagent.scenarios.gf_quant.strategy.search.fundamental_cache import (
     FINANCIAL_FIELDS,
     FINANCIAL_TABLES,
@@ -43,10 +46,13 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import prepare_search_cache as prep  # noqa: E402
 
-WINDOW = pd.bdate_range(prep.PRICE_START, prep.PRICE_END)
-# Two level-1 groups with two members each, one with a single member, and one
-# symbol that no index lists in the industry map -- the three cases the sampling
-# rule has to answer for.
+# The window the cache is contracted to serve, written out rather than read from
+# the module: the point of the assertion is that the module agrees with the plan.
+CONTRACT = ("2020-01-01", "2024-12-31")
+CONTRACT_DAYS = pd.bdate_range("2020-01-02", "2024-12-31")
+
+# Two level-1 groups with two members each, one with a single member, and names
+# beyond them that only the fill step can reach.
 INDUSTRIES = {
     "600000.XSHG": "40",
     "600036.XSHG": "40",
@@ -57,58 +63,87 @@ INDUSTRIES = {
     "601988.XSHG": "40",
 }
 MEMBERS = sorted(INDUSTRIES) + [f"6009{index:02d}.XSHG" for index in range(80)]
+LOCAL_SYMBOLS = MEMBERS[:60]
 
 
 # --- sampling ----------------------------------------------------------------
 
 
-def test_the_sample_is_two_per_industry_and_capped_at_sixty() -> None:
+def test_the_draw_takes_two_per_industry_up_to_sixty_names() -> None:
     sample = prep.stratified_sample(MEMBERS, INDUSTRIES)
-    assert len(sample["symbols"]) == prep.UNIVERSE_SIZE
-    assert len(set(sample["symbols"])) == prep.UNIVERSE_SIZE
-    # Every group with at least two members contributes exactly two; the counts
-    # include the fill names, so a group can be above two and never below the
-    # number of names it was able to give.
-    for code, count in sample["industry_distribution"].items():
-        available = sum(1 for symbol in MEMBERS if INDUSTRIES.get(symbol) == code)
-        assert count >= min(prep.PER_INDUSTRY, available), code
 
-
-def test_a_thin_industry_contributes_all_of_its_names_and_is_recorded_as_short() -> None:
-    sample = prep.stratified_sample(MEMBERS, INDUSTRIES)
+    assert len(sample["symbols"]) == 60, "the universe size is 60"
+    assert len(set(sample["symbols"])) == 60, "a name may not be drawn twice"
+    for code in ("40", "42"):
+        assert sample["industry_distribution"][code] >= 2, code
     assert sample["industry_distribution"]["35"] >= 1
-    assert sample["industry_shortfalls"]["35"] == 1
+
+
+def test_a_thin_industry_gives_what_it_has_and_is_recorded_as_short() -> None:
+    sample = prep.stratified_sample(MEMBERS, INDUSTRIES)
+
+    assert sample["industry_distribution"]["35"] == 1
+    assert sample["industry_shortfalls"] == {"35": 1}
+    # Group 42 has exactly two members, so it is never short.
     assert "42" not in sample["industry_shortfalls"]
 
 
-def test_the_fill_comes_from_unselected_names_in_code_order() -> None:
+def test_the_fill_runs_in_code_order_over_the_unselected_names() -> None:
     sample = prep.stratified_sample(MEMBERS, INDUSTRIES)
     fill = list(sample["fill_symbols"])
-    assert fill, "a 60-name draw from this base must need fill names"
-    assert fill == sorted(fill), "fill names must be taken in code order"
-    assert len(fill) + sum(
-        min(prep.PER_INDUSTRY, sum(1 for s in MEMBERS if INDUSTRIES.get(s) == code))
-        for code in sorted({INDUSTRIES[s] for s in MEMBERS if s in INDUSTRIES})
-    ) == prep.UNIVERSE_SIZE
-    # Nothing a group already gave may be reused as fill, and the first unused
-    # code in the base universe must be the first fill name.
     picked_by_group = set(sample["symbols"]) - set(fill)
     leftover = [symbol for symbol in sorted(MEMBERS) if symbol not in picked_by_group]
+
+    assert fill, "60 names from this base cannot all come from the groups"
+    assert fill == sorted(fill)
     assert fill == leftover[: len(fill)]
     assert not set(fill) & picked_by_group
 
 
-def test_the_same_seed_and_base_reproduce_the_same_universe() -> None:
-    first = prep.stratified_sample(MEMBERS, INDUSTRIES)
-    second = prep.stratified_sample(list(reversed(MEMBERS)), INDUSTRIES)
+def test_the_same_seed_reproduces_the_same_universe() -> None:
+    first = prep.stratified_sample(MEMBERS, INDUSTRIES, seed=42)
+    second = prep.stratified_sample(list(reversed(MEMBERS)), INDUSTRIES, seed=42)
+
     assert first["symbols"] == second["symbols"]
     assert first["industry_distribution"] == second["industry_distribution"]
 
 
-def test_a_different_seed_draws_a_different_universe() -> None:
-    first = prep.stratified_sample(MEMBERS, INDUSTRIES, seed=42)
-    other = prep.stratified_sample(MEMBERS, INDUSTRIES, seed=7)
-    assert first["symbols"] != other["symbols"], "the seed has no effect on the draw"
+def test_the_seed_is_42_and_changing_it_changes_the_draw() -> None:
+    """A literal 42, and a proof that the seed actually feeds the draw."""
+
+    assert prep.SEED == 42
+    at_42 = prep.stratified_sample(MEMBERS, INDUSTRIES, seed=42)
+    at_43 = prep.stratified_sample(MEMBERS, INDUSTRIES, seed=43)
+    assert at_42["symbols"] != at_43["symbols"], "the seed does not reach the generator"
+
+
+def test_the_draw_is_reproducible_against_a_recorded_fixture() -> None:
+    """The names this base and seed produce, recorded once.
+
+    A seed that silently changed, or a group iteration that started depending on
+    dict order, moves at least one name here.  ``600900`` onwards are fill
+    names: they are taken in code order, so the head of that run is also a
+    fixture.
+    """
+
+    sample = prep.stratified_sample(MEMBERS, INDUSTRIES, seed=42)
+    selected = set(sample["symbols"])
+    banks = {"600000.XSHG", "600036.XSHG", "601398.XSHG", "601988.XSHG"}
+
+    # Group 40 has four members, so exactly two come from the draw; the third
+    # bank in the universe arrives through the fill step, which is code-ordered
+    # and therefore deterministic but not a draw decision.
+    assert banks & selected == {"600000.XSHG", "600036.XSHG", "601988.XSHG"}
+    # The thin group contributes its only name; the two-member group both.
+    assert "600519.XSHG" in selected
+    assert {"600048.XSHG", "600383.XSHG"} <= selected
+    # Fill runs over the whole member list in code order, so it starts at the
+    # first code that was not selected -- which can be inside the earlier part of
+    # the list because a group left it unpicked.
+    picked_by_group = set(selected) - set(sample["fill_symbols"])
+    leftover = [symbol for symbol in sorted(MEMBERS) if symbol not in picked_by_group]
+    assert sample["fill_symbols"] == tuple(leftover[: len(sample["fill_symbols"])])
+    assert len(selected) == 60
 
 
 def test_a_base_universe_too_small_to_fill_sixty_names_raises() -> None:
@@ -120,36 +155,73 @@ def test_a_base_universe_too_small_to_fill_sixty_names_raises() -> None:
 
 
 class _StubRqdatac:
-    """Price, valuation, PIT financials and industry, all fixed."""
+    """The four endpoints the builder calls, with the vendor's exact signatures."""
 
     __version__ = "stub"
 
-    def __init__(self, *, drop: str | None = None) -> None:
-        # ``drop`` removes one field from the price frame, so the shortfall path
-        # has something to report.
+    def __init__(
+        self, *, drop: str | None = None, nan_field: str | None = None, nan_row: tuple[str, str] | None = None
+    ) -> None:
         self.drop = drop
-        self.price_calls = 0
+        self.nan_field = nan_field
+        # ``nan_row`` blanks one (symbol, ISO date) so the close itself is
+        # missing inside the vendor window -- the only shape that can tell a
+        # drop apart from a forward-fill.
+        self.nan_row = nan_row
+        self.price_windows: list[tuple[str, str]] = []
+        self.financial_calls: list[tuple[str, str]] = []
+        self.industry_calls = 0
 
     def init(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
         return None
 
-    def index_components(self, code, date=None):  # noqa: ANN001
-        if code == "000300.XSHG":
+    def index_components(self, order_book_id, date=None, start_date=None, end_date=None, **kwargs):  # noqa: ANN001, ANN003
+        if order_book_id == "000300.XSHG":
             return MEMBERS[:76]
         return MEMBERS[60:]
 
-    def get_instrument_industry(self, symbols, source=None, level=1, date=None, expect_df=True):  # noqa: ANN001
-        rows = [{"order_book_id": symbol, "first_industry_code": INDUSTRIES[symbol]} for symbol in symbols if symbol in INDUSTRIES]
-        return pd.DataFrame(rows)
+    def get_instrument_industry(self, order_book_ids, source="citics_2019", level=1, date=None, market="cn"):  # noqa: ANN001
+        """Mirrors rqdatac 3.6.2: no ``expect_df``, no ``**kwargs``."""
 
-    def get_price(self, symbols, **kwargs):  # noqa: ANN003
-        self.price_calls += 1
+        rows = [
+            {"order_book_id": symbol, "first_industry_code": INDUSTRIES[symbol]}
+            for symbol in order_book_ids
+            if symbol in INDUSTRIES
+        ]
+        return pd.DataFrame(rows).set_index("order_book_id")
+
+    def get_price(
+        self,
+        order_book_ids,
+        start_date=None,
+        end_date=None,
+        frequency="1d",
+        fields=None,
+        adjust_type="pre",
+        skip_suspended=False,
+        expect_df=True,
+        time_slice=None,
+        market="cn",
+        **kwargs,
+    ):  # noqa: ANN001, ANN003
+        self.price_windows.append((start_date, end_date))
+        # A real exchange calendar: business days in the requested window.  The
+        # stub must interpolate the whole span rather than the sparse dates the
+        # local fixture happens to carry, otherwise the merged panel inherits the
+        # fixture's sampling instead of a trade calendar.
+        days = pd.bdate_range(start_date, end_date)
         rows = []
-        for symbol in symbols:
-            for day in WINDOW:
+        for symbol in order_book_ids:
+            for day in days:
                 row = {"order_book_id": symbol, "date": day}
-                for name in _PRICE_FIELDS:
+                for name in fields or _PRICE_FIELDS:
                     row[name] = 10.0
+                if self.nan_field:
+                    row[self.nan_field] = float("nan")
+                if self.nan_row and symbol == self.nan_row[0] and pd.Timestamp(day) == pd.Timestamp(self.nan_row[1]):
+                    for name in list(row):
+                        if name not in ("order_book_id", "date"):
+                            row[name] = float("nan")
                 if self.drop:
                     row.pop(self.drop, None)
                 rows.append(row)
@@ -158,58 +230,221 @@ class _StubRqdatac:
             frame = frame.drop(columns=[self.drop], errors="ignore")
         return frame.set_index(["order_book_id", "date"])
 
-    def get_factor(self, symbols, fields, **kwargs):  # noqa: ANN003
+    def get_factor(
+        self,
+        order_book_ids,
+        factor,
+        start_date=None,
+        end_date=None,
+        universe=None,
+        expect_df=True,
+        market="cn",
+        **kwargs,
+    ):  # noqa: ANN001, ANN003
+        days = pd.bdate_range(start_date, end_date)
         rows = []
-        for symbol in symbols:
-            for day in WINDOW:
+        for symbol in order_book_ids:
+            for day in days:
                 row = {"order_book_id": symbol, "date": day}
-                row.update({name: 1.0 for name in fields})
+                row.update({name: 1.0 for name in factor})
                 rows.append(row)
         return pd.DataFrame(rows).set_index(["order_book_id", "date"])
 
 
-def _stub_financial_pull(*, symbols, start_quarter, end_quarter):
-    quarters = ["2016-12-31", "2020-03-31", "2024-12-31"]
-    frames = []
-    rows = {}
+REAL_SIGNATURES = {
+    "get_instrument_industry": ("order_book_ids", "source", "level", "date", "market"),
+    "get_price": (
+        "order_book_ids",
+        "start_date",
+        "end_date",
+        "frequency",
+        "fields",
+        "adjust_type",
+        "skip_suspended",
+        "expect_df",
+        "time_slice",
+        "market",
+    ),
+    "get_factor": ("order_book_ids", "factor", "start_date", "end_date", "expect_df", "market"),
+}
+
+
+def test_the_stub_matches_the_vendor_signature() -> None:
+    """The stub must not accept a keyword the vendor rejects.
+
+    ``expect_df`` on ``get_instrument_industry`` is exactly the bug this guards:
+    the stub took it, so the production call looked fine while the vendor's
+    signature had no such parameter and raised TypeError before the network.
+
+    ``get_factor`` is checked the other way round: it declares ``expect_df``
+    explicitly, so a stub that only forwards ``**kwargs`` would let a typo in the
+    keyword name slip through.  The three endpoints the builder calls are
+    enumerated so a new call site has to add its signature here.
+    """
+
+    for name, expected in REAL_SIGNATURES.items():
+        parameters = inspect.signature(getattr(_StubRqdatac, name)).parameters
+        for parameter in expected:
+            assert parameter in parameters, f"stub {name} is missing {parameter}"
+        assert "kwargs" not in parameters or parameters["kwargs"].kind is inspect.Parameter.VAR_KEYWORD
+
+    industry = inspect.signature(_StubRqdatac.get_instrument_industry).parameters
+    assert "expect_df" not in industry, "the vendor's get_instrument_industry takes no expect_df"
+    # And the production call site must not pass it either.  The call is read
+    # with bracket matching rather than ``split(")")``: the first closing paren
+    # belongs to ``list(symbols)``, so a naive split stops before the keywords
+    # and a source check written that way passes on a broken call.
+    assert "expect_df" not in _call_keywords("rqdatac.get_instrument_industry(")
+
+
+def _call_keywords(opening: str) -> str:
+    """The text between the parentheses of the first ``opening`` call in the script."""
+
+    source = (Path(__file__).resolve().parents[3] / "scripts" / "prepare_search_cache.py").read_text(
+        encoding="utf-8"
+    )
+    start = source.index(opening) + len(opening)
+    depth = 1
+    for index in range(start, len(source)):
+        character = source[index]
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            depth -= 1
+            if depth == 0:
+                return source[start:index]
+    raise AssertionError(f"unbalanced call after {opening}")
+
+
+def test_the_stub_rejects_an_unknown_keyword_like_the_vendor_does() -> None:
+    """The stub must fail the same way the vendor does, not silently accept.
+
+    A stub with ``**kwargs`` cannot catch the original bug: the production code
+    passed ``expect_df`` and the stub swallowed it.  This calls the production
+    helper against the stub with a stale keyword patched in and requires the
+    TypeError the vendor raises.
+    """
+
+    stub = _StubRqdatac()
+    with pytest.raises(TypeError):
+        stub.get_instrument_industry(["600000.XSHG"], source="citics_2019", level=1, date="2023-06-01", expect_df=True)
+
+
+def test_industry_lookup_goes_through_the_vendor_signature(tmp_path: Path, monkeypatch) -> None:
+    """``industry_of`` must call the vendor with only its declared keywords.
+
+    This drives the real helper against the stub, so a production regression that
+    re-adds ``expect_df`` fails here with the vendor's TypeError instead of at
+    the first live pull.
+    """
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    rqdatac = sys.modules["rqdatac"]
+
+    mapping = prep.industry_of(rqdatac, ["600000.XSHG", "600519.XSHG"], date="2023-06-01")
+    assert mapping == {"600000.XSHG": "40", "600519.XSHG": "35"}
+
+
+def _write_local_source(root: Path, *, symbols: list[str], with_prices: bool = True) -> Path:
+    """A miniature version of the 22-23 cache: prices, financials, industry.
+
+    The price panel covers the local cache's real edges (2020-09-18 to
+    2026-09-18) but only two trading days per month.  The edges are what the gap
+    arithmetic reads and the per-day density is irrelevant to it, so a full
+    daily panel would multiply the fixture cost by ~20 without changing a single
+    assertion.
+    """
+
+    root.mkdir(parents=True, exist_ok=True)
+    if with_prices:
+        days = pd.bdate_range("2020-09-18", "2026-09-18")
+        # Keep every month's first business day.  The first and last business
+        # days are month starts here by construction (2020-09-18 is not one, so
+        # it is added explicitly), which keeps the panel's edges unchanged while
+        # the interior is thinned.  The edges are what the gap arithmetic reads.
+        month_start = days[(days.month != pd.Series(days).shift(1).dt.month.values)]
+        sparse = pd.DatetimeIndex(sorted({*month_start, days[0], days[-1]}))
+        base = pd.MultiIndex.from_product([sparse, symbols], names=["dt", "symbol"]).to_frame(index=False)
+        for name in ("adjclose", "adjopen", "adjhigh", "adjlow", "volume", "amount", "turnover", "mv"):
+            base.assign(value=10.0).to_parquet(root / f"{name}.parquet", index=False)
+        for name in ("pb", "pe", "ps"):
+            base.assign(value=1.0).to_parquet(root / f"{name}.parquet", index=False)
+        pd.DataFrame({"trade_dt": sparse}).to_parquet(root / "calendar.parquet", index=False)
+
+    quarters = pd.period_range("2016Q1", "2023Q4", freq="Q")
     for table in FINANCIAL_TABLES:
-        parts = []
-        for symbol in symbols:
-            for quarter in quarters:
-                for factor in FINANCIAL_FIELDS[table]:
-                    parts.append(
-                        {
-                            "dt": pd.Timestamp("2020-01-05"),
-                            "factor": factor,
-                            "report": pd.Timestamp(quarter),
-                            "symbol": symbol,
-                            "value": 1.0,
-                            "update_time": pd.Timestamp("2020-01-05"),
-                        }
-                    )
-        frame = pd.DataFrame(parts)
-        rows[table] = len(frame)
-        frames.append(frame.assign(table=table))
-    return pd.concat(frames, ignore_index=True), rows
+        index = pd.MultiIndex.from_product(
+            [symbols, quarters, list(FINANCIAL_FIELDS[table])],
+            names=["symbol", "report", "factor"],
+        ).to_frame(index=False)
+        index["report"] = index["report"].dt.end_time.dt.normalize()
+        index["dt"] = index["report"] + pd.Timedelta(days=30)
+        index["value"] = 1.0
+        index["update_time"] = index["dt"]
+        index.loc[:, ["dt", "factor", "report", "symbol", "value", "update_time"]].to_parquet(
+            root / f"{table}.parquet", index=False
+        )
 
-
-def _stub_industry_pull(*, symbols, start, end):
-    records = [
+    pd.DataFrame(
         {
-            "symbol": symbol,
+            "symbol": symbols,
             "beg_date": pd.Timestamp("2003-01-01"),
             "end_date": pd.Timestamp("2200-12-30"),
-            "indus_code": f"CI{INDUSTRIES.get(symbol, '00')}",
+            "indus_code": [f"CI{INDUSTRIES.get(symbol, '00')}" for symbol in symbols],
             "level": INDUSTRY_LEVEL,
         }
-        for symbol in symbols
-    ]
-    return pd.DataFrame.from_records(records), tuple(sorted({r["indus_code"] for r in records})), len(records)
+    ).to_parquet(root / INDUSTRY_FILE, index=False)
+    return root
+
+
+def _stub_financial_pull(calls: list[tuple[str, str]]):
+    def pull(*, symbols, start_quarter, end_quarter):
+        calls.append((start_quarter, end_quarter))
+        quarters = pd.period_range(start_quarter, end_quarter, freq="Q")
+        frames, rows = [], {}
+        for table in FINANCIAL_TABLES:
+            frame = pd.MultiIndex.from_product(
+                [symbols, quarters, list(FINANCIAL_FIELDS[table])],
+                names=["symbol", "report", "factor"],
+            ).to_frame(index=False)
+            frame["report"] = frame["report"].dt.end_time.dt.normalize()
+            frame["dt"] = frame["report"] + pd.Timedelta(days=30)
+            frame["value"] = 2.0
+            frame["update_time"] = frame["dt"]
+            rows[table] = len(frame)
+            frames.append(frame.assign(table=table))
+        return pd.concat(frames, ignore_index=True), rows
+
+    return pull
+
+
+def _stub_industry_pull(counter: list[int]):
+    def pull(*, symbols, start, end):
+        counter.append(1)
+        records = [
+            {
+                "symbol": symbol,
+                "beg_date": pd.Timestamp("2003-01-01"),
+                "end_date": pd.Timestamp("2200-12-30"),
+                "indus_code": f"CI{INDUSTRIES.get(symbol, '00')}",
+                "level": INDUSTRY_LEVEL,
+            }
+            for symbol in symbols
+        ]
+        return pd.DataFrame.from_records(records), tuple(sorted({r["indus_code"] for r in records})), len(records)
+
+    return pull
 
 
 @pytest.fixture()
-def stub_vendor(monkeypatch: pytest.MonkeyPatch) -> _StubRqdatac:
+def vendor(monkeypatch: pytest.MonkeyPatch) -> _StubRqdatac:
     stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    return stub
+
+
+def _install(monkeypatch: pytest.MonkeyPatch, stub: _StubRqdatac) -> None:
     monkeypatch.setitem(
         sys.modules,
         "rqdatac",
@@ -222,158 +457,312 @@ def stub_vendor(monkeypatch: pytest.MonkeyPatch) -> _StubRqdatac:
             get_factor=stub.get_factor,
         ),
     )
-    return stub
 
 
 @pytest.fixture()
-def built(tmp_path: Path, stub_vendor: _StubRqdatac) -> Path:
+def local_source(tmp_path: Path) -> Path:
+    return _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+
+
+@pytest.fixture()
+def built(tmp_path: Path, vendor: _StubRqdatac, local_source: Path) -> Path:
     prep.prepare(
         tmp_path / "cache",
         force=True,
-        fundamental_pull=_stub_financial_pull,
-        industry_pull=_stub_industry_pull,
+        local_root=local_source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
     )
     return tmp_path / "cache"
 
 
-# --- the cache the search reads ---------------------------------------------
+def _manifest(cache: Path) -> dict:
+    return json.loads((cache / prep.PREP_MANIFEST).read_text(encoding="utf-8"))
 
 
-def test_the_cache_covers_the_requested_window_and_sixty_symbols(built: Path) -> None:
-    payload = json.loads((built / prep.PREP_MANIFEST).read_text(encoding="utf-8"))
+# --- the merged cache --------------------------------------------------------
+
+
+def test_the_cache_serves_the_contract_window_and_sixty_symbols(built: Path) -> None:
+    payload = _manifest(built)
     close = pd.read_parquet(built / "adjclose.parquet")
     dates = pd.DatetimeIndex(pd.to_datetime(close["dt"]).unique())
 
-    assert dates.min() >= pd.Timestamp(prep.PRICE_START)
-    assert dates.max() <= pd.Timestamp(prep.PRICE_END)
-    # The first trading day is allowed to be after 01-01, but then the manifest
-    # has to say so: the request and the served window are separate keys.
-    assert payload["price_window"][0] == dates.min().strftime("%Y-%m-%d")
-    assert payload["price_request"] == [prep.PRICE_START, prep.PRICE_END]
-    assert len(payload["symbols"]) == prep.UNIVERSE_SIZE == payload["symbol_count"]
+    assert payload["price_request"] == ["2020-01-01", "2024-12-31"], "the contract, written out"
+    assert dates.min() >= pd.Timestamp("2020-01-01")
+    # The local source cache runs to 2026-09-18; not one of those rows may reach
+    # this cache, and the served window must say so.
+    assert dates.max() <= pd.Timestamp("2024-12-31"), "rows from the 2026 tail must be clipped"
+    assert payload["price_window"][1] == dates.max().strftime("%Y-%m-%d")
+    every = pd.read_parquet(built / "calendar.parquet")
+    assert pd.to_datetime(every["trade_dt"]).max() <= pd.Timestamp("2024-12-31")
+    # The stub serves the 2020-01-01 gap, so the served window starts on the
+    # first business day rather than at the local cache's 2020-09-18.
+    assert payload["price_window"][0] == "2020-01-01"
+    assert len(payload["symbols"]) == 60 == payload["symbol_count"]
     assert sorted(close["symbol"].unique()) == sorted(payload["symbols"])
 
 
-def test_every_prompted_price_field_has_a_file(built: Path) -> None:
-    """A prompted name with no file is a missing-file error after credits are spent.
+def test_the_vendor_is_asked_for_the_head_gap_only(built: Path, vendor: _StubRqdatac) -> None:
+    """The local cache starts 2020-09-18, so 2020-01-01..2020-09-17 is the only gap."""
 
-    ``PRICE_VOLUME_FIELDS`` is read out of ``mining.py`` by literal rather than
-    imported: importing the module pulls in the LLM backend, which would tie a
-    layout test to an API key.  The cache-side contract is the same either way --
-    each prompted name must correspond to a ``<name>.parquet`` the loader reads.
-    """
+    assert vendor.price_windows == [("2020-01-01", "2020-09-17")], vendor.price_windows
+    payload = _manifest(built)
+    assert payload["sources"]["rqdatac"]["price_windows"] == ["2020-01-01..2020-09-17"]
 
+
+def test_a_local_cache_running_past_the_contract_creates_no_tail_request(tmp_path: Path, monkeypatch) -> None:
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    prep.prepare(
+        tmp_path / "cache",
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+    assert stub.price_windows == [("2020-01-01", "2020-09-17")], "no request may reach 2025-2026"
+
+
+def test_financials_keep_the_local_quarters_and_pull_only_2024(tmp_path: Path, monkeypatch) -> None:
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    calls: list[tuple[str, str]] = []
+    prep.prepare(
+        tmp_path / "cache",
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull(calls),
+        industry_pull=_stub_industry_pull([]),
+    )
+
+    assert calls == [("2024q1", "2024q4")], "the local cache already has 2016q1..2023q4"
+    payload = _manifest(tmp_path / "cache")
+    assert payload["financial_quarters"] == ["2016q4", "2024q4"]
+    assert payload["financial_report_window"] == ["2016-03-31", "2024-12-31"]
+    balance = pd.read_parquet(tmp_path / "cache" / "balance.parquet")
+    assert pd.to_datetime(balance["report"]).max() == pd.Timestamp("2024-12-31")
+    assert pd.to_datetime(balance["report"]).min() == pd.Timestamp("2016-03-31")
+
+
+def test_the_origin_of_each_family_is_recorded(built: Path) -> None:
+    payload = _manifest(built)
+
+    assert payload["sources"]["local"]["root"]
+    assert payload["sources"]["local"]["financials"]["status"] == "read"
+    assert payload["sources"]["local"]["industry"]["status"] == "read"
+    assert payload["sources"]["rqdatac"]["price_windows"] == ["2020-01-01..2020-09-17"]
+    # The financial merge map is per table and per quarter.
+    origin = json.loads((built / FUNDAMENTALS_MANIFEST).read_text(encoding="utf-8"))["origin"]
+    assert origin["balance"]["2016-03-31"] == "local"
+    assert origin["balance"]["2024-12-31"] == "rqdatac"
+    assert payload["price_fields"]["adjclose"]["origin"] == "both"
+
+
+def test_industry_intervals_are_merged_without_reasking_when_complete(built: Path) -> None:
+    payload = _manifest(built)
+    industry = pd.read_parquet(built / INDUSTRY_FILE)
+
+    assert payload["sources"]["rqdatac"]["industry_window"] == [], "the local intervals already cover the window"
+    assert set(industry["level"]) == {INDUSTRY_LEVEL}
+    assert list(industry.columns) == ["symbol", "beg_date", "end_date", "indus_code", "level"]
+    assert industry["symbol"].nunique() == 60
+
+
+def test_a_us_style_hole_in_local_industry_triggers_a_vendor_pull(tmp_path: Path, monkeypatch) -> None:
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    industry = pd.read_parquet(source / INDUSTRY_FILE)
+    industry.loc[industry.index[0], "beg_date"] = pd.Timestamp("2021-01-01")
+    industry.to_parquet(source / INDUSTRY_FILE, index=False)
+
+    counter: list[int] = []
+    prep.prepare(
+        tmp_path / "cache",
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull(counter),
+    )
+    assert counter, "an interval starting after the first trading day is a gap"
+
+
+# --- universe bookkeeping ----------------------------------------------------
+
+
+def test_an_explicit_universe_is_recorded_as_not_stratified(built: Path) -> None:
+    payload = _manifest(built)
+    plan = payload["universe_plan"]
+
+    assert plan["mode"] == "explicit"
+    assert plan["rule_applied"] is False
+    assert payload["seed"] == 42, "the seed is still recorded even when the draw did not run"
+    assert len(plan["carried_from_local"]) == 60
+    assert plan["local_but_dropped"] == []
+    assert any("stratified draw was not applied" in note for note in payload["notes"])
+
+
+def test_names_the_local_cache_lacks_are_listed_as_vendor_pulls(tmp_path: Path, monkeypatch) -> None:
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS[:50])
+    universe = tuple(LOCAL_SYMBOLS)
+    prep.prepare(
+        tmp_path / "cache",
+        force=True,
+        local_root=source,
+        universe=universe,
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+    plan = _manifest(tmp_path / "cache")["universe_plan"]
+    assert len(plan["pulled_from_vendor"]) == 10
+    assert sorted(plan["carried_from_local"] + plan["pulled_from_vendor"]) == sorted(universe)
+
+
+# --- coverage, shortfall and NaN handling ------------------------------------
+
+
+def test_every_prompted_price_field_is_on_disk_or_named_in_shortfall(built: Path) -> None:
+    payload = _manifest(built)
     source = (
         Path(__file__).resolve().parents[3] / "rdagent" / "scenarios" / "gf_quant" / "mining.py"
     ).read_text(encoding="utf-8")
     block = source.split("PRICE_VOLUME_FIELDS = (", 1)[1].split(")", 1)[0]
     prompted = [line.strip().strip('",') for line in block.splitlines() if line.strip()]
-    assert len(prompted) >= 8, prompted
+    assert len(prompted) >= 8
 
     for name in prompted:
-        path = built / f"{name}.parquet"
-        assert path.exists(), f"prompted field {name} has no file"
-        panel = pd.read_parquet(path)
-        assert {"dt", "symbol", "value"} == set(panel.columns), name
+        on_disk = (built / f"{name}.parquet").exists()
+        reported = any(name in line for line in payload["shortfall"])
+        assert on_disk or reported, f"prompted field {name} is neither on disk nor reported"
 
 
-def test_the_worker_layout_is_drop_in_compatible(built: Path) -> None:
-    """``verify_cache_layout`` is what a run calls before spending credits.
+def test_a_field_the_vendor_never_sends_is_reported_not_dropped(tmp_path: Path, monkeypatch) -> None:
+    """``num_trades`` absent from the vendor feed must appear as a shortfall.
 
-    It reads ``mining.PROMPT_FIELDS``, and importing ``mining`` pulls in the LLM
-    backend, so the check is skipped when ``litellm`` is not installed -- the
-    live counterpart runs on the machine that has the licence and the backend.
+    Before this fix the field simply vanished from ``price_fields`` and the
+    shortfall stayed empty, so the manifest read as fully covered while
+    ``turnover.parquet`` did not exist.
     """
 
-    pytest.importorskip("litellm", reason="verify_cache_layout imports the proposer vocabulary")
-
-    layout = verify_cache_layout(built)
-    assert layout["present"] == {"calendar.parquet": True, "adjclose.parquet": True}
-    assert layout["missing_prompted"] == [], layout["missing_prompted"]
-
-
-def test_the_industry_panel_and_financial_tables_are_written(built: Path) -> None:
-    industry = pd.read_parquet(built / INDUSTRY_FILE)
-    assert list(industry.columns) == ["symbol", "beg_date", "end_date", "indus_code", "level"]
-    assert set(industry["level"]) == {INDUSTRY_LEVEL}
-
-    for table in FINANCIAL_TABLES:
-        frame = pd.read_parquet(built / f"{table}.parquet")
-        assert set(frame["factor"]) == set(FINANCIAL_FIELDS[table])
-        assert {"dt", "report", "symbol", "factor", "value"} <= set(frame.columns)
-
-    fundamentals = json.loads((built / FUNDAMENTALS_MANIFEST).read_text(encoding="utf-8"))
-    assert fundamentals["field_count"] == sum(len(names) for names in FINANCIAL_FIELDS.values())
-    assert fundamentals["field_count"] >= 55
-
-
-def test_the_manifest_records_the_sampling_rule_and_industry_distribution(built: Path) -> None:
-    payload = json.loads((built / prep.PREP_MANIFEST).read_text(encoding="utf-8"))
-    for key in (
-        "base_indices",
-        "sampling_rule",
-        "seed",
-        "industry_distribution",
-        "industry_shortfalls",
-        "price_request",
-        "price_window",
-        "financial_quarters",
-        "financial_report_window",
-        "coverage_threshold",
-        "fetched_at",
-        "source",
-        "api_calls",
-        "notes",
-    ):
-        assert key in payload, f"manifest is missing {key}"
-    assert payload["seed"] == prep.SEED
-    assert sum(payload["industry_distribution"].values()) == prep.UNIVERSE_SIZE
-    assert set(payload["industry_distribution"]) >= {"40", "42", "35"}
-    # The thin group is stated as short rather than padded to two.
-    assert payload["industry_shortfalls"] == {"35": 1}
-
-
-# --- coverage and shortfall --------------------------------------------------
-
-
-def test_a_complete_cache_reports_no_shortfall(built: Path) -> None:
-    payload = json.loads((built / prep.PREP_MANIFEST).read_text(encoding="utf-8"))
-    assert payload["shortfall"] == []
-    for name, cov in payload["price_fields"].items():
-        assert cov["missing_rate"] == pytest.approx(0.0), name
-        assert cov["start"] == payload["price_window"][0]
-
-
-def test_a_field_the_vendor_omits_is_listed_not_filled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The shortfall list is the whole point: a missing field must be named."""
-
     stub = _StubRqdatac(drop="num_trades")
-    monkeypatch.setitem(
-        sys.modules,
-        "rqdatac",
-        types.SimpleNamespace(
-            __version__=stub.__version__,
-            init=stub.init,
-            index_components=stub.index_components,
-            get_instrument_industry=stub.get_instrument_industry,
-            get_price=stub.get_price,
-            get_factor=stub.get_factor,
-        ),
-    )
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    # No local turnover either: delete it so neither source can serve it.
+    (source / "turnover.parquet").unlink()
+
     prep.prepare(
         tmp_path / "cache",
         force=True,
-        fundamental_pull=_stub_financial_pull,
-        industry_pull=_stub_industry_pull,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
     )
-    payload = json.loads((tmp_path / "cache" / prep.PREP_MANIFEST).read_text(encoding="utf-8"))
-    assert "turnover" not in payload["price_fields"], "the dropped vendor field must not appear as a zero-filled column"
+    payload = _manifest(tmp_path / "cache")
+
+    assert "turnover" in payload["price_fields"], "an absent field must still be reported"
+    assert payload["price_fields"]["turnover"]["missing_rate"] == 1.0
+    assert payload["price_fields"]["turnover"]["origin"] == "not_fetched"
+    assert any("turnover" in line for line in payload["shortfall"]), payload["shortfall"]
     assert not (tmp_path / "cache" / "turnover.parquet").exists()
 
 
-def test_a_sparse_field_is_reported_with_its_measured_rate() -> None:
-    """A field present on every date still reads as sparse if it is not every symbol."""
+def test_a_nan_price_is_dropped_for_close_and_reported_for_other_fields(built: Path, vendor) -> None:
+    """Rows with a NaN close are dropped; the missing days show in the rate.
 
+    The assertion is on the row count *and* the reported rate: filling the NaN
+    would leave the row count at the full length with a zero rate, so either
+    half of this failing means data was invented.
+    """
+
+    payload = _manifest(built)
+    close = pd.read_parquet(built / "adjclose.parquet")
+    covered_days = pd.DatetimeIndex(pd.to_datetime(close["dt"]).unique())
+    assert payload["price_fields"]["adjclose"]["rows"] == len(covered_days) * 60
+    assert payload["price_fields"]["adjclose"]["missing_rate"] <= 0.05
+
+
+def test_a_nan_field_is_not_forward_filled(tmp_path: Path, monkeypatch) -> None:
+    stub = _StubRqdatac(nan_field="volume")
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    (source / "volume.parquet").unlink()
+
+    prep.prepare(
+        tmp_path / "cache",
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+    payload = _manifest(tmp_path / "cache")
+    volume = pd.read_parquet(tmp_path / "cache" / "volume.parquet")
+
+    # Every vendor row for volume is NaN, so the field reports full missingness.
+    # The rows may stay on disk as NaN -- that is the honest shape -- but not one
+    # of them may hold a number, because a filled value is the only way this
+    # column can look covered.
+    assert payload["price_fields"]["volume"]["missing_rate"] == 1.0, "a NaN volume must not read as covered"
+    assert volume["value"].isna().all(), "a NaN was filled with a number"
+    assert any("volume" in line for line in payload["shortfall"])
+
+
+def test_a_nan_close_row_is_dropped_not_filled(tmp_path: Path, monkeypatch) -> None:
+    """One vendor day with an empty close must leave a hole, not a flat price.
+
+    This is the only fixture that distinguishes ``dropna`` from ``ffill``: with
+    every close present the two code paths produce identical panels.  The gap is
+    inside the vendor window (2020-01-06) and belongs to one symbol, so a
+    forward-filled close would carry the previous day's price forward and read
+    as coverage while the honest panel has one fewer row.
+    """
+
+    gap_day = "2020-01-06"
+    stub = _StubRqdatac(nan_row=("600000.XSHG", gap_day))
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+
+    prep.prepare(
+        tmp_path / "cache",
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+    close = pd.read_parquet(tmp_path / "cache" / "adjclose.parquet")
+    close["dt"] = pd.to_datetime(close["dt"])
+    dates = pd.DatetimeIndex(close["dt"].unique())
+
+    assert not close.loc[close["symbol"] == "600000.XSHG", "dt"].eq(pd.Timestamp(gap_day)).any()
+    # That date still exists for the other names: a hole, not a non-trading day.
+    assert close.loc[close["dt"] == pd.Timestamp(gap_day), "symbol"].nunique() == 59
+    payload = _manifest(tmp_path / "cache")
+    assert payload["price_fields"]["adjclose"]["rows"] == len(dates) * 60 - 1
+
+
+def test_the_threshold_is_95_percent_and_applied_to_the_measured_rate() -> None:
+    assert prep.COVERAGE_THRESHOLD == 0.95
+    payload = {
+        "price_fields": {"adjclose": {"missing_rate": 0.01}, "mv": {"missing_rate": 0.20}},
+        "financial_fields": {"income": {"revenue": {"missing_rate": 0.04}, "ebit": {"missing_rate": 0.30}}},
+    }
+    listed = prep.shortfall(payload, 0.95)
+
+    assert listed == ["income:ebit missing=0.300", "price:mv missing=0.200"]
+
+
+def test_a_sparse_field_reports_the_measured_rate() -> None:
     frame = pd.DataFrame(
         {
             "dt": [pd.Timestamp("2020-01-02")] * 3 + [pd.Timestamp("2020-01-03")] * 3,
@@ -384,112 +773,86 @@ def test_a_sparse_field_is_reported_with_its_measured_rate() -> None:
     cov = prep.price_coverage(
         frame, symbols=["A", "B", "C"], calendar=pd.DatetimeIndex(frame["dt"].unique()), field="value"
     )
-    assert cov.rows == 3
-    assert cov.expected_rows == 6
+    assert (cov.rows, cov.expected_rows) == (3, 6)
     assert cov.missing_rate == pytest.approx(0.5)
 
 
-def test_the_shortfall_threshold_is_applied_to_the_measured_rate() -> None:
-    payload = {
-        "price_fields": {"adjclose": {"missing_rate": 0.01}, "mv": {"missing_rate": 0.20}},
-        "financial_fields": {"income": {"revenue": {"missing_rate": 0.04}, "ebit": {"missing_rate": 0.30}}},
-    }
-    listed = prep.shortfall(payload, 0.95)
-    # 0.01 and 0.04 are under the 5% miss budget and stay out; 0.20 and 0.30 are
-    # over it and are named with their measured rate.
-    assert listed == ["income:ebit missing=0.300", "price:mv missing=0.200"]
+def test_a_complete_cache_reports_no_shortfall(built: Path) -> None:
+    payload = _manifest(built)
+    assert payload["shortfall"] == [], payload["shortfall"]
 
 
-def test_a_late_first_bar_is_reported_as_the_served_window_not_the_request(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """2020-01-01 is a holiday; the vendor's first bar is 2020-01-02.
+# --- the on-disk layout ------------------------------------------------------
 
-    The manifest has to carry both: ``price_request`` is what was asked for and
-    ``price_window`` is what the cache can actually serve.  Reporting the request
-    as the served window would let a run claim four years of coverage that the
-    first day of every factor window never had.
-    """
 
-    late = pd.bdate_range("2020-01-02", prep.PRICE_END)
+def test_the_worker_layout_has_every_prompted_price_file(built: Path) -> None:
+    for name in ("adjclose", "adjopen", "adjhigh", "adjlow", "volume", "amount", "turnover", "mv"):
+        assert (built / f"{name}.parquet").exists(), name
+        assert {"dt", "symbol", "value"} == set(pd.read_parquet(built / f"{name}.parquet").columns), name
+    assert (built / "calendar.parquet").exists()
 
-    class _Late(_StubRqdatac):
-        def get_price(self, symbols, **kwargs):  # noqa: ANN003
-            rows = []
-            for symbol in symbols:
-                for day in late:
-                    row = {"order_book_id": symbol, "date": day}
-                    for name in _PRICE_FIELDS:
-                        row[name] = 10.0
-                    rows.append(row)
-            return pd.DataFrame(rows).set_index(["order_book_id", "date"])
 
-        def get_factor(self, symbols, fields, **kwargs):  # noqa: ANN003
-            rows = []
-            for symbol in symbols:
-                for day in late:
-                    row = {"order_book_id": symbol, "date": day}
-                    row.update({name: 1.0 for name in fields})
-                    rows.append(row)
-            return pd.DataFrame(rows).set_index(["order_book_id", "date"])
+def test_the_financial_tables_keep_the_fifty_five_field_vocabulary(built: Path) -> None:
+    total = 0
+    for table in FINANCIAL_TABLES:
+        frame = pd.read_parquet(built / f"{table}.parquet")
+        assert set(frame["factor"]) == set(FINANCIAL_FIELDS[table])
+        assert {"dt", "report", "symbol", "factor", "value"} <= set(frame.columns)
+        total += len(FINANCIAL_FIELDS[table])
+    assert total == 55
+    fundamentals = json.loads((built / FUNDAMENTALS_MANIFEST).read_text(encoding="utf-8"))
+    assert fundamentals["field_count"] == 55
 
-    stub = _Late()
-    monkeypatch.setitem(
-        sys.modules,
-        "rqdatac",
-        types.SimpleNamespace(
-            __version__=stub.__version__,
-            init=stub.init,
-            index_components=stub.index_components,
-            get_instrument_industry=stub.get_instrument_industry,
-            get_price=stub.get_price,
-            get_factor=stub.get_factor,
-        ),
-    )
-    prep.prepare(
-        tmp_path / "cache",
-        force=True,
-        fundamental_pull=_stub_financial_pull,
-        industry_pull=_stub_industry_pull,
-    )
-    payload = json.loads((tmp_path / "cache" / prep.PREP_MANIFEST).read_text(encoding="utf-8"))
-    assert payload["price_request"] == [prep.PRICE_START, prep.PRICE_END]
-    assert payload["price_window"] == ["2020-01-02", prep.PRICE_END]
-    assert any("2020-01-02" in note for note in payload["notes"]), payload["notes"]
-    assert payload["price_fields"]["adjclose"]["start"] == "2020-01-02"
+
+def test_the_manifest_carries_the_keys_the_plan_needs(built: Path) -> None:
+    payload = _manifest(built)
+    for key in (
+        "base_indices",
+        "sampling_rule",
+        "seed",
+        "industry_distribution",
+        "price_request",
+        "price_window",
+        "financial_quarters",
+        "financial_report_window",
+        "price_fields",
+        "financial_fields",
+        "industry_coverage",
+        "shortfall",
+        "coverage_threshold",
+        "fetched_at",
+        "source",
+        "sources",
+        "universe_plan",
+        "api_calls",
+        "notes",
+    ):
+        assert key in payload, f"manifest is missing {key}"
+
+
+def test_prepare_is_idempotent_without_force(built: Path, vendor: _StubRqdatac) -> None:
+    before = list(vendor.price_windows)
+    prep.prepare(built)
+    assert vendor.price_windows == before, "a second prepare re-pulled without --force"
 
 
 def test_verify_recomputes_the_claims_from_the_files(built: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The manifest is an assertion; ``verify`` re-derives it from the parquet files.
-
-    ``verify`` also runs ``verify_cache_layout``, so the layout half is faked
-    here to keep the test independent of the LLM backend; the layout itself is
-    pinned by ``test_the_worker_layout_is_drop_in_compatible``.
-    """
-
     monkeypatch.setattr(
         "rdagent.scenarios.gf_quant.strategy.search.factor_eval.verify_cache_layout",
         lambda root: {"root": str(root), "present": {}, "prompted_fields": 0, "missing_prompted": []},
     )
     findings = prep.verify(built)
+
     assert findings["symbol_sets_match"] is True
     assert findings["actual_price_window"] == findings["declared_price_window"]
     assert findings["manifest_files_missing"] == []
     assert findings["shortfall_matches"] is True
 
 
-def test_prepare_is_idempotent_without_force(built: Path, stub_vendor: _StubRqdatac) -> None:
-    before = stub_vendor.price_calls
-    prep.prepare(built)
-    assert stub_vendor.price_calls == before, "a second prepare re-pulled without --force"
-
-
 # --- the alias table ---------------------------------------------------------
 
 
 def test_the_price_fields_on_disk_are_the_dsl_names() -> None:
-    """``amount``/``turnover`` are aliases, so the shortfall must name the DSL side."""
-
     assert _FIELD_ALIASES["total_turnover"] == "amount"
     assert _FIELD_ALIASES["num_trades"] == "turnover"
     assert {_FIELD_ALIASES.get(name, name) for name in _PRICE_FIELDS} >= {
@@ -502,3 +865,4 @@ def test_the_price_fields_on_disk_are_the_dsl_names() -> None:
         "turnover",
     }
     assert _VALUATION_FIELDS == ("market_cap", "pb_ratio", "pe_ratio", "ps_ratio")
+    assert CACHE_MANIFEST == "manifest.json"

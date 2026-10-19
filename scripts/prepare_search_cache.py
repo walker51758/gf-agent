@@ -104,6 +104,10 @@ COVERAGE_THRESHOLD = 0.95
 PREP_MANIFEST = "prep_manifest.json"
 COVERAGE_FILE = "coverage_report.json"
 DEFAULT_OUTPUT = ROOT / "git_ignore_folder" / "gf_quant" / "search_cache_2020_2024"
+# The cache the plan names as the merge source: prices from 2020-09-18 and
+# financials/industry from 2016q1..2023q4 for the 60 names the production cache
+# carries.  Read, never written.
+LOCAL_SOURCE_CACHE = ROOT / "git_ignore_folder" / "gf_quant" / "search_test" / "round_2223_expanded" / "cache"
 
 # ``get_price`` returns the vendor's names; the dump carries the DSL's.  Kept so
 # the manifest can state which vendor field each on-disk name came from.
@@ -112,13 +116,20 @@ VENDOR_NAME_COMPANION: dict[str, str] = {v: k for k, v in _FIELD_ALIASES.items()
 
 @dataclass
 class Coverage:
-    """Per-field coverage, measured against the rows the window says should exist."""
+    """Per-field coverage, measured against the rows the window says should exist.
+
+    ``origin`` is where the rows came from (``local_cache``, ``rqdatac``,
+    ``both`` or ``not_fetched``); ``start``/``end`` are the observed dates of
+    that field, which for a merged cache can be narrower than the union of the
+    sources if one side had gaps.
+    """
 
     start: str
     end: str
     rows: int
     expected_rows: int
     missing_rate: float
+    origin: str = ""
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -127,6 +138,7 @@ class Coverage:
             "rows": self.rows,
             "expected_rows": self.expected_rows,
             "missing_rate": round(self.missing_rate, 6),
+            "origin": self.origin,
         }
 
 
@@ -154,6 +166,13 @@ class PrepManifest:
     fetched_at: str
     source: str
     notes: list[str] = field(default_factory=list)
+    # Where each family came from and which dates that source covered.  Separate
+    # from ``price_fields``/``financial_fields`` because provenance is per
+    # family and per pull, not per field.
+    sources: dict[str, Any] = field(default_factory=dict)
+    # Universe bookkeeping: which names the local caches already serve, which
+    # had to be pulled, and which local names were dropped.
+    universe_plan: dict[str, Any] = field(default_factory=dict)
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -182,6 +201,8 @@ class PrepManifest:
             "api_calls": self.api_calls,
             "fetched_at": self.fetched_at,
             "source": self.source,
+            "sources": self.sources,
+            "universe_plan": self.universe_plan,
             "notes": list(self.notes),
         }
 
@@ -212,9 +233,13 @@ def industry_of(rqdatac: Any, symbols: Sequence[str], date: str = PRICE_END) -> 
     stratification needs.
     """
 
-    frame = rqdatac.get_instrument_industry(
-        list(symbols), source=INDUSTRY_SOURCE, level=1, date=date, expect_df=True
-    )
+    # rqdatac 3.6.2 is
+    # ``get_instrument_industry(order_book_ids, source='citics_2019', level=1,
+    # date=None, market='cn')``: no ``expect_df`` and no ``**kwargs``, so passing
+    # one raises TypeError before any network call.  Only the four declared
+    # keywords are passed and ``test_the_stub_matches_the_vendor_signature``
+    # keeps the stub honest about the same signature.
+    frame = rqdatac.get_instrument_industry(list(symbols), source=INDUSTRY_SOURCE, level=1, date=date)
     if frame is None or getattr(frame, "empty", True):
         raise ValueError(f"rqdatac returned no {INDUSTRY_SOURCE} classification at {date}")
     flat = frame.reset_index() if "order_book_id" in getattr(frame, "index", pd.Index([])).names else frame
@@ -305,9 +330,17 @@ def price_coverage(
     calendar: pd.DatetimeIndex,
     field: str,
 ) -> Coverage:
-    """Rows present for ``field`` over rows the calendar says should exist."""
+    """Rows present for ``field`` over rows the calendar says should exist.
+
+    A field that is not in ``frame`` at all is *absent*, not complete: it reports
+    ``rows=0`` and ``missing_rate=1.0`` so the shortfall list names it.  Dropping
+    it from the report instead is the silent path -- the manifest then looks
+    fully covered while a prompted name has no file behind it.
+    """
 
     expected = len(calendar) * len(symbols)
+    if field not in frame.columns:
+        return Coverage(start="", end="", rows=0, expected_rows=expected, missing_rate=1.0)
     subset = frame.loc[:, ["dt", "symbol", field]].dropna(subset=[field])
     rows = int(len(subset))
     missing = 0.0 if expected == 0 else max(0.0, 1.0 - rows / expected)
@@ -318,6 +351,26 @@ def price_coverage(
         expected_rows=expected,
         missing_rate=missing,
     )
+
+
+def price_field_names(frame: pd.DataFrame) -> list[str]:
+    """Every price field the run is contracted to report, present or not.
+
+    The union of what was pulled and what the DSL is prompted with.  Both halves
+    matter: a delivered field the prompt cannot name is dead weight, and a
+    prompted field the vendor did not deliver must be reported rather than
+    dropped.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.data_cache import _PRICE_FIELDS
+
+    # Both halves are translated to the on-disk name: the valuation fields are
+    # pulled under their vendor names and written under the DSL's, so asking for
+    # ``market_cap`` would report a field that never exists on disk while
+    # ``mv`` goes unreported.
+    contracted = {_FIELD_ALIASES.get(name, name) for name in (*_PRICE_FIELDS, *_VALUATION_FIELDS)}
+    delivered = {name for name in frame.columns if name not in ("dt", "symbol")}
+    return sorted(contracted | delivered)
 
 
 def financial_coverage(frame: pd.DataFrame, *, symbols: Sequence[str], factor: str) -> Coverage:
@@ -343,6 +396,248 @@ def financial_coverage(frame: pd.DataFrame, *, symbols: Sequence[str], factor: s
         expected_rows=expected,
         missing_rate=max(0.0, min(1.0, missing)),
     )
+
+
+# --- incremental merge over an existing cache --------------------------------
+#
+# The plan asks for the 22-23 cache to be *merged* into the formal one, not
+# re-pulled: a re-pull of 2016q1..2024q4 is 36 quarters of PIT data, which the
+# monthly quota cannot carry, and the quarters that already exist on disk are
+# the same vendor fields anyway.  So the builder reads each family from disk
+# first, computes the gap against the requested window, and only asks the vendor
+# for the gap.  Every family is recorded with its own provenance and dates.
+
+NOT_FETCHED = "not_fetched"
+
+
+def _q_end(label: str) -> pd.Timestamp:
+    return pd.Period(str(label).lower(), freq="Q").end_time.normalize()
+
+
+def quarter_range(start_quarter: str, end_quarter: str) -> list[pd.Timestamp]:
+    """Every quarter end in ``start..end`` inclusive."""
+
+    periods = pd.period_range(pd.Period(start_quarter.lower(), freq="Q"), pd.Period(end_quarter.lower(), freq="Q"), freq="Q")
+    return [period.end_time.normalize() for period in periods]
+
+
+def load_local_financials(source_root: str | Path | None) -> tuple[pd.DataFrame | None, dict[str, Any]]:
+    """Read the three financial tables from an existing cache, or report why not.
+
+    Returns the concatenated long frame (with a ``table`` column) and a
+    provenance dict.  A missing directory is a recorded fact, not an exception:
+    with no local source the whole financial range becomes the gap.
+    """
+
+    provenance: dict[str, Any] = {"root": str(source_root) if source_root else None, "tables": {}}
+    if source_root is None:
+        provenance["status"] = "absent"
+        return None, provenance
+    root = Path(source_root)
+    frames: list[pd.DataFrame] = []
+    for table in FINANCIAL_TABLES:
+        path = root / f"{table}.parquet"
+        if not path.exists():
+            provenance["tables"][table] = {"status": "missing", "rows": 0}
+            continue
+        part = pd.read_parquet(path, engine="pyarrow")
+        part = part.loc[:, ["dt", "factor", "report", "symbol", "value", "update_time"]].copy()
+        part["report"] = pd.to_datetime(part["report"]).dt.normalize()
+        part["dt"] = pd.to_datetime(part["dt"]).dt.normalize()
+        provenance["tables"][table] = {
+            "status": "read",
+            "rows": int(len(part)),
+            "report_start": part["report"].min().strftime("%Y-%m-%d"),
+            "report_end": part["report"].max().strftime("%Y-%m-%d"),
+        }
+        frames.append(part.assign(table=table))
+    if not frames:
+        provenance["status"] = "empty"
+        return None, provenance
+    provenance["status"] = "read"
+    return pd.concat(frames, ignore_index=True), provenance
+
+
+def load_local_industry(source_root: str | Path | None) -> tuple[pd.DataFrame | None, dict[str, Any]]:
+    """Read ``industry_ci.parquet`` from an existing cache."""
+
+    if source_root is None:
+        return None, {"root": None, "status": "absent"}
+    path = Path(source_root) / INDUSTRY_FILE
+    if not path.exists():
+        return None, {"root": str(source_root), "status": "missing"}
+    frame = pd.read_parquet(path, engine="pyarrow")
+    frame["beg_date"] = pd.to_datetime(frame["beg_date"]).dt.normalize()
+    frame["end_date"] = pd.to_datetime(frame["end_date"]).dt.normalize()
+    return frame, {
+        "root": str(source_root),
+        "status": "read",
+        "rows": int(len(frame)),
+        "symbols": int(frame["symbol"].nunique()),
+        "beg_min": frame["beg_date"].min().strftime("%Y-%m-%d"),
+        "end_max": frame["end_date"].max().strftime("%Y-%m-%d"),
+    }
+
+
+def local_price_window(source_root: str | Path | None) -> tuple[str, str] | None:
+    """The close window an existing cache can serve, or ``None`` if it has none."""
+
+    if source_root is None:
+        return None
+    path = Path(source_root) / f"{WORKER_CLOSE_NAME}.parquet"
+    if not path.exists():
+        return None
+    panel = pd.read_parquet(path, engine="pyarrow", columns=["dt"])
+    dates = pd.DatetimeIndex(pd.to_datetime(panel["dt"]).unique())
+    if dates.empty:
+        return None
+    return dates.min().strftime("%Y-%m-%d"), dates.max().strftime("%Y-%m-%d")
+
+
+def price_request_windows(local: tuple[str, str] | None) -> dict[str, tuple[str, str] | None]:
+    """What to pull from the vendor given what the local cache already holds.
+
+    Returns ``{"before": (start, end), "after": (start, end)}``; either side is
+    ``None`` when the local cache already reaches that edge.  The requested span
+    is ``PRICE_START..PRICE_END`` and the local cache is authoritative inside
+    its own window, so only the head and the tail can be gaps.
+
+    Both edges are clipped to the contract: a local cache that runs past
+    ``PRICE_END`` (the 22-23 cache reaches 2026) produces no tail request at
+    all, and asking the vendor for 2025-2026 data would fetch days the cache is
+    not allowed to contain.
+    """
+
+    contract_start, contract_end = pd.Timestamp(PRICE_START), pd.Timestamp(PRICE_END)
+    if local is None:
+        return {"before": (PRICE_START, PRICE_END), "after": None}
+    local_start, local_end = pd.Timestamp(local[0]), pd.Timestamp(local[1])
+    before = None
+    if local_start > contract_start:
+        before = (contract_start.strftime("%Y-%m-%d"), (local_start - pd.Timedelta(days=1)).strftime("%Y-%m-%d"))
+    after = None
+    if local_end < contract_end:
+        after = ((local_end + pd.Timedelta(days=1)).strftime("%Y-%m-%d"), contract_end.strftime("%Y-%m-%d"))
+    return {"before": before, "after": after}
+
+
+def merge_price_frames(local: pd.DataFrame | None, pulled: pd.DataFrame | None) -> pd.DataFrame:
+    """Union of the local and vendor price frames, vendor winning on overlap.
+
+    Overlap is expected at the seams (the local cache's own first and last day
+    are re-requested only if the gap arithmetic is wrong), and where it happens
+    the vendor row is the fresher one.  A NaN inside a row is *not* filled from
+    the other source: the value columns are taken whole from whichever frame
+    supplied the row, so a NaN stays a NaN and shows up in its field's missing
+    rate.
+    """
+
+    frames = [frame for frame in (local, pulled) if frame is not None and not frame.empty]
+    if not frames:
+        raise ValueError("no price rows from either the local cache or the vendor")
+    if len(frames) == 1:
+        merged = frames[0].copy()
+    else:
+        # ``pulled`` is second, so ``keep="last"`` lets it win on an overlapping
+        # (dt, symbol).
+        merged = pd.concat(frames, ignore_index=True)
+        merged = merged.drop_duplicates(subset=["dt", "symbol"], keep="last")
+    merged["dt"] = pd.to_datetime(merged["dt"]).dt.normalize()
+    return merged.sort_values(["dt", "symbol"], kind="mergesort").reset_index(drop=True)
+
+
+def merge_financials(
+    local: pd.DataFrame | None, pulled: pd.DataFrame | None
+) -> tuple[pd.DataFrame, dict[str, dict[str, str]]]:
+    """Union of local and pulled financials, plus a per-(table, quarter) origin map.
+
+    The origin map is the thing that makes "which dates came from where" answerable:
+    for each table and report quarter it says ``local``, ``rqdatac`` or
+    ``both``.  Filling in the map after the fact from date ranges would be a
+    guess whenever the two sources overlap.
+    """
+
+    origin: dict[str, dict[str, str]] = {}
+    frames = []
+    for label, frame in (("local", local), ("rqdatac", pulled)):
+        if frame is None or frame.empty:
+            continue
+        frame = frame.loc[:, ["table", "dt", "factor", "report", "symbol", "value", "update_time"]].copy()
+        frame["report"] = pd.to_datetime(frame["report"]).dt.normalize()
+        frame["dt"] = pd.to_datetime(frame["dt"]).dt.normalize()
+        for table, part in frame.groupby("table"):
+            for quarter, stamp in part.groupby("report"):
+                key = pd.Timestamp(quarter).strftime("%Y-%m-%d")
+                bucket = origin.setdefault(str(table), {})
+                bucket[key] = label if key not in bucket else "both"
+        frames.append(frame)
+    if not frames:
+        raise ValueError("no financial rows from either the local cache or the vendor")
+    combined = pd.concat(frames, ignore_index=True)
+    # A local and a vendor row for the same (table, factor, report, symbol) are
+    # the same accounting fact; the vendor copy is kept so a corrected restatement
+    # wins, but only one row per key survives.
+    combined = combined.drop_duplicates(subset=["table", "factor", "report", "symbol"], keep="last")
+    combined = combined.sort_values(["dt", "report", "factor", "symbol"], kind="mergesort").reset_index(drop=True)
+    return combined, origin
+
+
+def merge_industry(
+    local: pd.DataFrame | None, pulled: pd.DataFrame | None, *, universe: Sequence[str]
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Union of industry intervals, local first, then the vendor's.
+
+    Intervals are kept rather than re-derived: a symbol that changed group inside
+    the window needs both intervals, and collapsing to one would silently
+    reassign the earlier days to the later group.  Exact duplicates (same symbol,
+    same window, same code) are dropped once.
+    """
+
+    frames = []
+    provenance: dict[str, Any] = {"local_rows": 0, "rqdatac_rows": 0}
+    for label, frame in (("local", local), ("rqdatac", pulled)):
+        if frame is None or frame.empty:
+            continue
+        part = frame.loc[:, ["symbol", "beg_date", "end_date", "indus_code", "level"]].copy()
+        part["beg_date"] = pd.to_datetime(part["beg_date"]).dt.normalize()
+        part["end_date"] = pd.to_datetime(part["end_date"]).dt.normalize()
+        provenance[f"{label}_rows"] = int(len(part))
+        frames.append(part)
+    if not frames:
+        raise ValueError("no industry intervals from either the local cache or the vendor")
+    combined = pd.concat(frames, ignore_index=True)
+    combined = combined.loc[combined["symbol"].astype(str).isin({str(s) for s in universe})]
+    combined = combined.drop_duplicates(subset=["symbol", "beg_date", "end_date", "indus_code", "level"])
+    combined = combined.sort_values(["symbol", "beg_date"], kind="mergesort").reset_index(drop=True)
+    provenance["rows"] = int(len(combined))
+    provenance["symbols"] = int(combined["symbol"].nunique())
+    return combined, provenance
+
+
+def gap_quarters(local: pd.DataFrame | None, *, start_quarter: str, end_quarter: str) -> tuple[str, str] | None:
+    """The quarter range the vendor still has to supply, or ``None`` if none is missing.
+
+    A gap is any requested quarter whose ``report`` is absent from the local
+    frame.  It is expressed as one contiguous range from the first missing
+    quarter to the last, because the vendor's endpoint takes a range rather than
+    a list; an interior hole is therefore re-pulled along with the rest, which is
+    the conservative choice -- re-pulling a quarter that already exists costs
+    bytes, while skipping a hole costs data.
+    """
+
+    requested = quarter_range(start_quarter, end_quarter)
+    if local is None or local.empty:
+        return start_quarter, end_quarter
+    have = set(pd.to_datetime(local["report"]).dt.normalize().unique())
+    missing = [quarter for quarter in requested if quarter not in have]
+    if not missing:
+        return None
+
+    def label(stamp: pd.Timestamp) -> str:
+        period = pd.Period(stamp, freq="Q")
+        return f"{period.year}q{period.quarter}"
+
+    return label(missing[0]), label(missing[-1])
 
 
 # --- orchestration ----------------------------------------------------------
@@ -400,30 +695,34 @@ def probe(*, symbol: str = "600000.XSHG", day: str = "2023-06-01") -> dict[str, 
     return result
 
 
-def pull_prices(rqdatac: Any, universe: Sequence[str]) -> tuple[pd.DataFrame, CacheManifest]:
-    """Price + valuation pull over the explicit window.
+def pull_prices(
+    rqdatac: Any, universe: Sequence[str], window: tuple[str, str] | None = None
+) -> tuple[pd.DataFrame, CacheManifest]:
+    """Price + valuation pull over ``window`` (default: the whole contract span).
 
     Shares ``_PRICE_FIELDS``/``_VALUATION_FIELDS``/``_FIELD_ALIASES`` with
     ``data_cache.fetch_panels`` but not its signature: ``fetch_panels`` derives
     the window from ``years`` back from ``end``, and this cache needs an
-    explicit start.  The aliasing, index normalisation and null-close drop are
-    copied verbatim, because a change in one place without the other shows up as
-    a manifest whose field list disagrees with the files.
+    explicit start plus an injectable window for the gap pulls.  The aliasing,
+    index normalisation and null-close drop are copied verbatim, because a change
+    in one place without the other shows up as a manifest whose field list
+    disagrees with the files.
     """
 
     from rdagent.scenarios.gf_quant.strategy.search.data_cache import _PRICE_FIELDS
 
+    start, end = window or (PRICE_START, PRICE_END)
     frame = rqdatac.get_price(
         list(universe),
-        start_date=PRICE_START,
-        end_date=PRICE_END,
+        start_date=start,
+        end_date=end,
         frequency="1d",
         fields=list(_PRICE_FIELDS),
         adjust_type="pre",
         expect_df=True,
     )
     if frame is None or frame.empty:
-        raise ValueError(f"rqdatac returned an empty price frame for {PRICE_START}..{PRICE_END}")
+        raise ValueError(f"rqdatac returned an empty price frame for {start}..{end}")
     frame = frame.reset_index().rename(columns={"order_book_id": "symbol", "date": "dt"})
     frame["dt"] = pd.to_datetime(frame["dt"]).dt.normalize()
     present = {name: _FIELD_ALIASES.get(name, name) for name in _PRICE_FIELDS if name in frame.columns}
@@ -431,7 +730,7 @@ def pull_prices(rqdatac: Any, universe: Sequence[str]) -> tuple[pd.DataFrame, Ca
 
     calls = 1
     valuation = rqdatac.get_factor(
-        list(universe), list(_VALUATION_FIELDS), start_date=PRICE_START, end_date=PRICE_END
+        list(universe), list(_VALUATION_FIELDS), start_date=start, end_date=end
     )
     calls += 1
     if valuation is not None and not valuation.empty:
@@ -443,7 +742,19 @@ def pull_prices(rqdatac: Any, universe: Sequence[str]) -> tuple[pd.DataFrame, Ca
             on=["dt", "symbol"],
             how="left",
         )
+    # Only the close is required to keep a row: a row whose close is missing
+    # cannot produce a return, and dropping it is what makes the close file
+    # sparse rather than a run of fabricated flat days.  Every other field keeps
+    # its NaN and is reported through its own missing rate.
+    #
+    # The drop happens on the *vendor* frame, before any merge: doing it after
+    # would only be correct while the local cache has no gaps, and a
+    # forward-fill slipped in anywhere upstream would then survive into the
+    # merged panel.  Dropping first means a filled close can only come from
+    # ``ffill`` inside this function, which is the thing the test forbids.
     frame = frame.replace([float("inf"), float("-inf")], pd.NA).dropna(subset=["adjclose"])
+    if frame.empty:
+        raise ValueError(f"every vendor price row for {start}..{end} has an empty close")
     frame = frame.sort_values(["dt", "symbol"], kind="mergesort").reset_index(drop=True)
 
     manifest = CacheManifest(
@@ -461,21 +772,39 @@ def pull_prices(rqdatac: Any, universe: Sequence[str]) -> tuple[pd.DataFrame, Ca
 def industry_coverage(
     industry: pd.DataFrame, universe: Sequence[str], calendar: pd.DatetimeIndex
 ) -> dict[str, Any]:
-    """How many trading days each symbol carries a level-1 group."""
+    """How many trading days each symbol carries a level-1 group.
 
-    covered = pd.Series(0, index=pd.Index(sorted(universe), name="symbol"), dtype=int)
-    for symbol, part in industry.groupby("symbol"):
-        mask = pd.Series(False, index=calendar)
-        for row in part.itertuples(index=False):
-            in_window = (calendar >= pd.Timestamp(row.beg_date)) & (calendar <= pd.Timestamp(row.end_date))
-            mask.loc[in_window] = True
-        covered.loc[symbol] = int(mask.sum())
-    total = len(calendar)
+    Vectorised on both sides: one ``searchsorted`` over the calendar per
+    interval rather than a boolean mask per (symbol, interval, day).  The
+    per-row version spent six seconds on a 60-symbol panel, which is measured
+    rather than assumed -- the inner mask allocated a ``len(calendar)`` Series
+    for every interval.
+    """
+
+    if len(calendar) == 0:
+        return {
+            "trading_days": 0,
+            "symbols_with_full_coverage": 0,
+            "symbols_below_full": sorted(str(symbol) for symbol in universe),
+            "min_days_covered": 0,
+            "groups": 0,
+        }
+    days = calendar.to_numpy(dtype="datetime64[ns]")
+    total = len(days)
+    covered: dict[str, int] = {str(symbol): 0 for symbol in universe}
+    for row in industry.itertuples(index=False):
+        symbol = str(row.symbol)
+        if symbol not in covered:
+            continue
+        lo = int(days.searchsorted(pd.Timestamp(row.beg_date).to_datetime64(), side="left"))
+        hi = int(days.searchsorted(pd.Timestamp(row.end_date).to_datetime64(), side="right"))
+        covered[symbol] += max(0, hi - lo)
+    below = sorted(symbol for symbol, count in covered.items() if count < total)
     return {
         "trading_days": total,
-        "symbols_with_full_coverage": int((covered == total).sum()),
-        "symbols_below_full": sorted(covered[covered < total].index.tolist()),
-        "min_days_covered": int(covered.min()) if len(covered) else 0,
+        "symbols_with_full_coverage": sum(1 for count in covered.values() if count >= total),
+        "symbols_below_full": below,
+        "min_days_covered": min(covered.values()) if covered else 0,
         "groups": int(industry["indus_code"].nunique()),
     }
 
@@ -487,11 +816,24 @@ def prepare(
     price_pull: Any = None,
     fundamental_pull: Any = None,
     industry_pull: Any = None,
+    local_root: str | Path | None = LOCAL_SOURCE_CACHE,
+    universe: Sequence[str] | None = None,
 ) -> PrepManifest:
-    """Pull everything and write the cache plus both manifests.
+    """Merge the local caches with the vendor gaps and write the cache plus manifests.
 
-    The three pulls are injectable so a test can drive the whole layout from a
-    stub vendor without network; production always uses the real functions.
+    Order of operations, which is what makes the quota reachable:
+
+    1. Read the local sources (``local_root``) for prices, financials and
+       industry, and compute each family's gap against the requested window.
+    2. Ask the vendor for the gap only.  The pulls are injectable so a test can
+       drive the whole layout from a stub, and so a caller without a licence can
+       pass ``None`` for the vendor side.
+
+    ``universe`` overrides the stratified draw.  It exists for the case this task
+    is in: shrinking the sample needs the industry classification, and the
+    classification comes from the vendor, whose quota is gone.  Passing the
+    existing 60 names makes the merge runnable offline; the manifest records that
+    the stratified rule was *not* applied and which names were carried over.
     """
 
     from rdagent.scenarios.gf_quant.strategy.search.data_cache import _require_rqdatac
@@ -508,33 +850,110 @@ def prepare(
     rqdatac.init()
     calls = 0
 
-    members = base_members(rqdatac, BASE_INDICES, date=PRICE_END)
-    calls += len(BASE_INDICES)
-    industries = industry_of(rqdatac, members, date=PRICE_END)
-    calls += 1
-
-    sample = stratified_sample(members, industries)
-    universe = sample["symbols"]
+    # --- who is in the sample ------------------------------------------------
+    local_prices, local_price_provenance = load_local_prices(local_root)
+    local_symbols = (
+        sorted(str(symbol) for symbol in local_prices["symbol"].unique()) if local_prices is not None else []
+    )
+    if universe is not None:
+        universe_source = "explicit"
+        sample = {
+            "symbols": tuple(sorted(str(symbol) for symbol in universe)),
+            "industry_distribution": {},
+            "industry_shortfalls": {},
+            "fill_symbols": (),
+        }
+        carried = sorted(set(sample["symbols"]) & set(local_symbols))
+        new = sorted(set(sample["symbols"]) - set(local_symbols))
+        universe_plan = {
+            "mode": "explicit",
+            "rule_applied": False,
+            "reason": "the stratified draw needs the vendor's industry map, which the caller supplied a universe for",
+            "carried_from_local": carried,
+            "pulled_from_vendor": new,
+            "local_but_dropped": sorted(set(local_symbols) - set(sample["symbols"])),
+        }
+    else:
+        universe_source = "stratified"
+        members = base_members(rqdatac, BASE_INDICES, date=PRICE_END)
+        calls += len(BASE_INDICES)
+        industries = industry_of(rqdatac, members, date=PRICE_END)
+        calls += 1
+        sample = stratified_sample(members, industries)
+        carried = sorted(set(sample["symbols"]) & set(local_symbols))
+        new = sorted(set(sample["symbols"]) - set(local_symbols))
+        universe_plan = {
+            "mode": "stratified",
+            "rule_applied": True,
+            "reason": "",
+            "carried_from_local": carried,
+            "pulled_from_vendor": new,
+            # Names the local caches hold but the draw did not select.  Their
+            # panels are dropped from this cache on purpose: keeping them would
+            # make the number of symbols in a file disagree with the manifest.
+            "local_but_dropped": sorted(set(local_symbols) - set(sample["symbols"])),
+        }
+    resolved_universe = sample["symbols"]
     target.mkdir(parents=True, exist_ok=True)
 
-    # --- prices --------------------------------------------------------------
-    prices, cache_manifest = price_pull(rqdatac, universe)
-    calls += cache_manifest.api_calls
+    # --- prices: local first, vendor for the head/tail gap -------------------
+    windows = price_request_windows(local_price_window(local_root))
+    pulled_frames: list[pd.DataFrame] = []
+    pulled_calls = 0
+    pulled_dates: list[str] = []
+    for side in ("before", "after"):
+        window = windows.get(side)
+        if window is None or not window[0] or not window[1]:
+            continue
+        frame, manifest_part = price_pull(rqdatac, resolved_universe, window)
+        pulled_frames.append(frame)
+        pulled_calls += manifest_part.api_calls
+        pulled_dates.append(f"{window[0]}..{window[1]}")
+    calls += pulled_calls
+    if pulled_frames:
+        vendor_prices = pd.concat(pulled_frames, ignore_index=True)
+    else:
+        vendor_prices = None
+
+    prices = merge_price_frames(_subset(local_prices, resolved_universe), vendor_prices)
+    # The contract is a closed window.  The 22-23 source cache runs to 2026, and
+    # merging it whole would put 2025-2026 rows in a cache declared as
+    # 2020-01-01..2024-12-31 -- a manifest that disagrees with its own files.
+    prices = prices.loc[
+        (pd.to_datetime(prices["dt"]) >= pd.Timestamp(PRICE_START))
+        & (pd.to_datetime(prices["dt"]) <= pd.Timestamp(PRICE_END))
+    ].reset_index(drop=True)
     calendar = pd.DatetimeIndex(sorted(pd.to_datetime(prices["dt"]).unique()))
 
     price_fields = {
-        name: price_coverage(prices, symbols=universe, calendar=calendar, field=name)
-        for name in prices.columns
-        if name not in ("dt", "symbol")
+        name: price_coverage(prices, symbols=resolved_universe, calendar=calendar, field=name)
+        for name in price_field_names(prices)
     }
-    dump_path = target / f"{cache_manifest.field}.parquet"
-    _write_dump(target, cache_manifest.field, prices.loc[:, ["dt", "symbol", cache_manifest.field]])
+    for name, cov in price_fields.items():
+        cov.origin = _price_origin(
+            name=name,
+            local=local_prices,
+            vendor=vendor_prices,
+            windows=windows,
+            local_dates=local_price_provenance.get("window"),
+        )
+    dump_path = target / f"{WORKER_CLOSE_NAME}.parquet"
+    _write_dump(target, WORKER_CLOSE_NAME, prices.loc[:, ["dt", "symbol", WORKER_CLOSE_NAME]])
     _write_worker_layout(target, prices)
+    cache_manifest = CacheManifest(
+        index_code="+".join(BASE_INDICES),
+        symbols=tuple(resolved_universe),
+        start=calendar.min().strftime("%Y-%m-%d"),
+        end=calendar.max().strftime("%Y-%m-%d"),
+        field=WORKER_CLOSE_NAME,
+        api_calls=pulled_calls,
+        rows=int(len(prices)),
+    )
     (target / CACHE_MANIFEST).write_text(
         json.dumps(
             CachedManifest(
                 index_code=cache_manifest.index_code,
-                symbols=tuple(universe),
+                symbols=tuple(resolved_universe),
                 start=cache_manifest.start,
                 end=cache_manifest.end,
                 field=cache_manifest.field,
@@ -550,40 +969,68 @@ def prepare(
         encoding="utf-8",
     )
 
-    # --- financials and industry --------------------------------------------
-    financials, rows = fundamental_pull(
-        symbols=universe,
-        start_quarter=FINANCIAL_START_QUARTER,
-        end_quarter=FINANCIAL_END_QUARTER,
+    # --- financials: local quarters kept, the gap pulled ----------------------
+    local_financials, local_financial_provenance = load_local_financials(local_root)
+    local_financials = _subset(local_financials, resolved_universe)
+    gap = gap_quarters(
+        local_financials, start_quarter=FINANCIAL_START_QUARTER, end_quarter=FINANCIAL_END_QUARTER
     )
-    calls += len(FINANCIAL_TABLES)
+    vendor_financials = None
+    vendor_financial_calls = 0
+    vendor_rows: dict[str, int] = {}
+    if gap is not None:
+        vendor_financials, vendor_rows = fundamental_pull(
+            symbols=resolved_universe, start_quarter=gap[0], end_quarter=gap[1]
+        )
+        vendor_financial_calls = len(FINANCIAL_TABLES)
+        calls += vendor_financial_calls
+
+    financials, origin_map = merge_financials(local_financials, vendor_financials)
     financial_fields: dict[str, dict[str, Coverage]] = {}
     reports: list[pd.Timestamp] = []
     for table in FINANCIAL_TABLES:
         part = financials.loc[financials["table"] == table].drop(columns=["table"]).reset_index(drop=True)
         part.to_parquet(target / f"{table}.parquet", engine="pyarrow", index=False)
         reports.append(pd.to_datetime(part["report"]).min())
-        financial_fields[table] = {
-            name: financial_coverage(part, symbols=universe, factor=name) for name in FINANCIAL_FIELDS[table]
-        }
+        table_origin = origin_map.get(table, {})
+        financial_fields[table] = {}
+        for name in FINANCIAL_FIELDS[table]:
+            cov = financial_coverage(part, symbols=resolved_universe, factor=name)
+            cov.origin = _origin_union(table_origin.values())
+            financial_fields[table][name] = cov
 
-    industry, codes, industry_calls = industry_pull(symbols=universe, start=PRICE_START, end=PRICE_END)
-    calls += industry_calls
+    # --- industry: local intervals kept, vendor asked only if it has to ------
+    local_industry, local_industry_provenance = load_local_industry(local_root)
+    vendor_industry = None
+    vendor_industry_calls = 0
+    industry_codes: tuple[str, ...] = ()
+    industry_gap = _industry_gap(local_industry, resolved_universe, calendar)
+    if industry_gap is not None:
+        vendor_industry, industry_codes, vendor_industry_calls = industry_pull(
+            symbols=resolved_universe, start=industry_gap[0], end=industry_gap[1]
+        )
+        calls += vendor_industry_calls
+    industry, industry_provenance = merge_industry(local_industry, vendor_industry, universe=resolved_universe)
     industry.to_parquet(target / INDUSTRY_FILE, engine="pyarrow", index=False)
+    if not industry_codes:
+        industry_codes = tuple(sorted(industry["indus_code"].astype(str).unique()))
 
     (target / FUNDAMENTALS_MANIFEST).write_text(
         json.dumps(
             {
-                "symbols": list(universe),
-                "symbol_count": len(universe),
+                "symbols": list(resolved_universe),
+                "symbol_count": len(resolved_universe),
                 "start_quarter": FINANCIAL_START_QUARTER,
                 "end_quarter": FINANCIAL_END_QUARTER,
                 "fields": {table: sorted(FINANCIAL_FIELDS[table]) for table in FINANCIAL_TABLES},
                 "field_count": sum(len(names) for names in FINANCIAL_FIELDS.values()),
-                "rows": rows,
-                "industry_groups": list(codes),
-                "industry_group_count": len(codes),
-                "api_calls": len(FINANCIAL_TABLES) + industry_calls,
+                "rows": {table: int(len(financials.loc[financials["table"] == table])) for table in FINANCIAL_TABLES},
+                "vendor_rows": vendor_rows,
+                "industry_groups": list(industry_codes),
+                "industry_group_count": len(industry_codes),
+                "api_calls": vendor_financial_calls + vendor_industry_calls,
+                "origin": origin_map,
+                "industry_origin": industry_provenance,
             },
             ensure_ascii=False,
             indent=2,
@@ -592,17 +1039,54 @@ def prepare(
         encoding="utf-8",
     )
 
+    # --- provenance and notes ------------------------------------------------
+    sources = {
+        "local": {
+            "root": str(local_root) if local_root is not None else None,
+            "price": local_price_provenance,
+            "financials": local_financial_provenance,
+            "industry": local_industry_provenance,
+        },
+        "rqdatac": {
+            "version": getattr(rqdatac, "__version__", "unknown"),
+            "price_windows": pulled_dates,
+            "financial_quarters": list(gap) if gap else [],
+            "industry_window": list(industry_gap) if industry_gap else [],
+            "api_calls": calls,
+        },
+        "merged_windows": {
+            "price": [calendar.min().strftime("%Y-%m-%d"), calendar.max().strftime("%Y-%m-%d")],
+            "financial_reports": [
+                min(reports).strftime("%Y-%m-%d") if reports else "",
+                max(pd.to_datetime(financials["report"])).strftime("%Y-%m-%d") if reports else "",
+            ],
+        },
+    }
+
     notes = [f"on-disk price field -> vendor field: {VENDOR_NAME_COMPANION}"]
     actual_start = calendar.min().strftime("%Y-%m-%d")
     if actual_start != PRICE_START:
         notes.append(
             f"requested {PRICE_START}..{PRICE_END}; first cached trading day is {actual_start} "
-            f"because {PRICE_START} is not a trading day or the name was not yet listed"
+            f"(not a trading day, or the name was not yet listed)"
         )
     actual_end = calendar.max().strftime("%Y-%m-%d")
     if actual_end != PRICE_END:
         notes.append(f"requested end {PRICE_END}; last cached trading day is {actual_end}")
-    notes.append("no field is zero-filled or forward-filled; gaps appear in the missing rates")
+    if pulled_dates:
+        notes.append("price rows merged from the local cache with vendor pulls at " + ", ".join(pulled_dates))
+    else:
+        notes.append("price rows served entirely by the local cache; no vendor price pull was needed")
+    if gap:
+        notes.append(f"financial quarters {gap[0]}..{gap[1]} pulled from the vendor; earlier quarters come from the local cache")
+    else:
+        notes.append("no financial quarter needed a vendor pull")
+    if not universe_plan["rule_applied"]:
+        notes.append(
+            "the stratified draw was not applied; the symbol set was supplied by the caller and "
+            "is recorded under universe_plan"
+        )
+    notes.append("no field is zero-filled or forward-filled; absent fields are reported at missing_rate=1.0")
 
     manifest = PrepManifest(
         base_indices=BASE_INDICES,
@@ -610,6 +1094,8 @@ def prepare(
             f"{PER_INDUSTRY} names per CITIC level-1 group, drawn with numpy default_rng({SEED}) "
             f"from each sorted group; groups with fewer contribute all of theirs; "
             f"the remainder is filled from unselected names in code order"
+            if universe_plan["rule_applied"]
+            else "not applied for this cache; see universe_plan"
         ),
         seed=SEED,
         universe_size=UNIVERSE_SIZE,
@@ -617,26 +1103,34 @@ def prepare(
         industry_distribution=sample["industry_distribution"],
         industry_shortfalls=sample["industry_shortfalls"],
         fill_symbols=sample["fill_symbols"],
-        symbols=universe,
+        symbols=resolved_universe,
         price_request=(PRICE_START, PRICE_END),
         price_window=(actual_start, actual_end),
         financial_quarters=(FINANCIAL_START_QUARTER, FINANCIAL_END_QUARTER),
         financial_report_window=(
             min(reports).strftime("%Y-%m-%d") if reports else "",
-            max(pd.to_datetime(financials["report"])).strftime("%Y-%m-%d"),
+            max(pd.to_datetime(financials["report"])).strftime("%Y-%m-%d") if reports else "",
         ),
         price_fields=price_fields,
         financial_fields=financial_fields,
-        industry_coverage=industry_coverage(industry, universe, calendar),
+        industry_coverage=industry_coverage(industry, resolved_universe, calendar),
         shortfall=[],
         coverage_threshold=COVERAGE_THRESHOLD,
         api_calls=calls,
         fetched_at=_now(),
-        source=f"rqdatac {getattr(rqdatac, '__version__', 'unknown')} / industry {INDUSTRY_SOURCE}",
+        source=(
+            f"local cache {local_root} + rqdatac {getattr(rqdatac, '__version__', 'unknown')} "
+            f"/ industry {INDUSTRY_SOURCE}"
+            if local_root is not None
+            else f"rqdatac {getattr(rqdatac, '__version__', 'unknown')} / industry {INDUSTRY_SOURCE}"
+        ),
         notes=notes,
+        sources=sources,
+        universe_plan=universe_plan,
     )
     payload = manifest.as_payload()
     payload["shortfall"] = shortfall(payload, COVERAGE_THRESHOLD)
+    manifest.shortfall = payload["shortfall"]
 
     (target / PREP_MANIFEST).write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
     (target / COVERAGE_FILE).write_text(
@@ -657,6 +1151,125 @@ def prepare(
     return manifest
 
 
+def load_local_prices(source_root: str | Path | None) -> tuple[pd.DataFrame | None, dict[str, Any]]:
+    """Rebuild the wide price frame from an existing cache's per-field files.
+
+    The local cache keeps one long file per field (``adjclose.parquet`` and
+    friends), so the merge needs a join on ``(dt, symbol)``.  Only fields that
+    exist are read: a field the local cache never had is simply absent, and its
+    absence is what the shortfall list reports.
+    """
+
+    if source_root is None:
+        return None, {"root": None, "status": "absent"}
+    root = Path(source_root)
+    from rdagent.scenarios.gf_quant.strategy.search.data_cache import _PRICE_FIELDS
+
+    wanted = []
+    for name in (*_PRICE_FIELDS, *_VALUATION_FIELDS):
+        # Both sides are translated: the price pulls use vendor names and the
+        # valuation pull uses vendor names too, but every file on disk is
+        # written under the DSL name (``market_cap`` -> ``mv``), so looking for
+        # the vendor spelling silently misses the whole valuation family.
+        on_disk = _FIELD_ALIASES.get(name, name)
+        if on_disk not in wanted:
+            wanted.append(on_disk)
+    merged: pd.DataFrame | None = None
+    present: list[str] = []
+    for name in wanted:
+        path = root / f"{name}.parquet"
+        if not path.exists():
+            continue
+        panel = pd.read_parquet(path, engine="pyarrow")
+        panel = panel.rename(columns={"value": name})
+        if "dt" not in panel.columns or "symbol" not in panel.columns:
+            continue
+        panel["dt"] = pd.to_datetime(panel["dt"]).dt.normalize()
+        present.append(name)
+        merged = panel.loc[:, ["dt", "symbol", name]] if merged is None else merged.merge(
+            panel.loc[:, ["dt", "symbol", name]], on=["dt", "symbol"], how="outer"
+        )
+    if merged is None:
+        return None, {"root": str(root), "status": "empty"}
+    dates = pd.DatetimeIndex(sorted(merged["dt"].unique()))
+    return merged, {
+        "root": str(root),
+        "status": "read",
+        "fields": present,
+        "window": [dates.min().strftime("%Y-%m-%d"), dates.max().strftime("%Y-%m-%d")],
+        "rows": int(len(merged)),
+    }
+
+
+def _subset(frame: pd.DataFrame | None, universe: Sequence[str]) -> pd.DataFrame | None:
+    """Restrict a frame to ``universe``; ``None`` stays ``None``."""
+
+    if frame is None:
+        return None
+    return frame.loc[frame["symbol"].astype(str).isin({str(symbol) for symbol in universe})].reset_index(drop=True)
+
+
+def _origin_union(origins: Any) -> str:
+    distinct = set(origins)
+    if not distinct:
+        return NOT_FETCHED
+    if distinct == {"local"}:
+        return "local_cache"
+    if distinct == {"rqdatac"}:
+        return "rqdatac"
+    return "both"
+
+
+def _price_origin(
+    *,
+    name: str,
+    local: pd.DataFrame | None,
+    vendor: pd.DataFrame | None,
+    windows: Mapping[str, Any],
+    local_dates: Sequence[str] | None,
+) -> str:
+    """Where one price field's rows came from.
+
+    A field present in both sources is ``both`` only if the vendor pull actually
+    contributed rows for it; a field the vendor omitted but the local cache has
+    is ``local_cache``, and one neither source delivered is ``not_fetched``.
+    """
+
+    in_local = local is not None and name in local.columns
+    has_vendor_gap = any(windows.get(side) for side in ("before", "after"))
+    in_vendor = vendor is not None and name in vendor.columns
+    if in_local and in_vendor:
+        return "both"
+    if in_vendor:
+        return "rqdatac"
+    if in_local:
+        return "local_cache"
+    return "not_fetched" if has_vendor_gap or local is not None else NOT_FETCHED
+
+
+def _industry_gap(
+    local: pd.DataFrame | None, universe: Sequence[str], calendar: pd.DatetimeIndex
+) -> tuple[str, str] | None:
+    """The window the vendor still has to supply for industry intervals.
+
+    ``None`` when every symbol in the sample has an interval covering the first
+    and last cached trading day.  Otherwise the whole requested window is asked
+    for, because an interval that starts after the first trading day cannot be
+    repaired by asking for its tail alone.
+    """
+
+    if local is None or local.empty or len(calendar) == 0:
+        return PRICE_START, PRICE_END
+    first, last = calendar.min(), calendar.max()
+    covered: set[str] = set()
+    for row in local.itertuples(index=False):
+        if pd.Timestamp(row.beg_date) <= first and pd.Timestamp(row.end_date) >= last:
+            covered.add(str(row.symbol))
+    if {str(symbol) for symbol in universe} <= covered:
+        return None
+    return PRICE_START, PRICE_END
+
+
 def load_prep_manifest(root: str | Path = DEFAULT_OUTPUT) -> PrepManifest:
     payload = json.loads((Path(root) / PREP_MANIFEST).read_text(encoding="utf-8"))
 
@@ -667,6 +1280,7 @@ def load_prep_manifest(root: str | Path = DEFAULT_OUTPUT) -> PrepManifest:
             rows=raw["rows"],
             expected_rows=raw["expected_rows"],
             missing_rate=raw["missing_rate"],
+            origin=raw.get("origin", ""),
         )
 
     return PrepManifest(
@@ -695,6 +1309,8 @@ def load_prep_manifest(root: str | Path = DEFAULT_OUTPUT) -> PrepManifest:
         fetched_at=payload["fetched_at"],
         source=payload["source"],
         notes=list(payload.get("notes", [])),
+        sources=dict(payload.get("sources", {})),
+        universe_plan=dict(payload.get("universe_plan", {})),
     )
 
 
@@ -734,12 +1350,38 @@ def verify(root: str | Path = DEFAULT_OUTPUT) -> dict[str, Any]:
     }
 
 
+def read_universe(path: str | Path) -> tuple[str, ...]:
+    """The symbol list from an existing cache manifest.
+
+    Accepts either the search cache's ``manifest.json`` or this script's
+    ``prep_manifest.json``; both carry a ``symbols`` list.  Used when the
+    stratified draw cannot run because the vendor's industry map is unavailable.
+    """
+
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    symbols = payload.get("symbols")
+    if not symbols:
+        raise ValueError(f"{path} has no symbols list")
+    return tuple(sorted(str(symbol) for symbol in symbols))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT))
     parser.add_argument("--probe", action="store_true", help="licence/quota check only, then exit")
     parser.add_argument("--force", action="store_true", help="re-pull even when a manifest exists")
     parser.add_argument("--verify-only", action="store_true", help="recompute coverage from the files on disk")
+    parser.add_argument(
+        "--local-root",
+        default=str(LOCAL_SOURCE_CACHE),
+        help="cache to merge from; the vendor is only asked for the gaps it does not cover",
+    )
+    parser.add_argument(
+        "--universe-from",
+        default=None,
+        help="read the symbol list from an existing manifest instead of drawing the stratified sample; "
+        "needed when the vendor's industry map is unavailable",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.probe:
@@ -757,7 +1399,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     started = time.time()
     try:
-        manifest = prepare(args.output, force=args.force)
+        universe = read_universe(args.universe_from) if args.universe_from else None
+        manifest = prepare(args.output, force=args.force, local_root=args.local_root, universe=universe)
     except Exception as exc:  # noqa: BLE001 - the CLI reports instead of dumping a traceback
         print(
             json.dumps(
