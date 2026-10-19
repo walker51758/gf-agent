@@ -128,6 +128,8 @@
 - **id 用文本哈希**。便于复现和区分原稿与重写稿；代价是两条完全相同的草稿会同 id，这在本轮内部视为同一个想法，符合预期。
 - **`signal_horizon_days` 是经济衰减期，不是调仓间隔**（plan 4.3）。提示词里明写，单位是交易日。
 - **上一轮只给标题、标签、是否采用，不给 Q**（plan 7.5）。`HistoryEntry` 结构上就没有 Q 字段，任何调用方都传不进 Q，不依赖提示词模板自觉。
+- **查重的 0.2 由 `judge_backend(...)` 注入，判定客户端必须经它构造**。`judge_backend` 是唯一把温度灌进 `_ClientAdapter` 的地方；直接用 `_ClientAdapter(backend)` 构造判定客户端，温度就落回 `LITELLM_SETTINGS.chat_temperature`（本机 0.5），plan 4.4 对查重的低温度要求静默失效。判断自己接得对不对，看构造那一行有没有经过 `judge_backend`。
+- **`NoveltyAgent.judge` 自身不带温度**。它只把 `user_prompt` 与 `system_prompt` 交给注入的 `client`，温度完全取决于外部注入的那个 client 是什么。所以「判定跑在 0.2 上」这条性质属于装配方式，不属于 `NoveltyAgent`；换客户端忘记包一层，行为就变了。
 
 ## 五、没做到 / 留给下一轮
 
