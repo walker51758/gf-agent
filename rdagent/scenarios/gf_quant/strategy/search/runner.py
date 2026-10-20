@@ -796,8 +796,14 @@ def run_search(
         registry=factor_registry,
         rebalance_index=local.rebalance_dates,
     )
+    # Whether this run is the one that built the engine, rather than the caller.
+    # An engine built here is rebuilt below over the backend the chain actually
+    # uses; one the caller passed is left alone, which is what keeps a test that
+    # injects a scripted backend fully scripted.
+    strategy_engine_auto = False
     if strategy_engine is None and auto_wire_proposals:
         strategy_engine = build_strategy_engine()
+        strategy_engine_auto = True
         if strategy_engine is None:
             notes.append("strategy proposal engine unavailable")
     if context_factory is None:
@@ -818,6 +824,18 @@ def run_search(
                 proposals = DeclaredProposalSource(factor_names=resolved_names, seed_count=root_count)
                 notes.append("proposal source: declared factor sets (the agent chain found no backend)")
             else:
+                if strategy_engine_auto:
+                    # One backend for the whole chain.  Building the engine
+                    # separately gave it the repository's default backend even
+                    # when the caller had injected one, so a run that looked
+                    # scripted still reached the live model on every strategy
+                    # proposal -- 69 s a call in the measured case, and the only
+                    # reason two chain tests cost minutes instead of seconds.
+                    from rdagent.scenarios.gf_quant.strategy.proposal import (
+                        LLMStrategyProposalEngine,
+                    )
+
+                    strategy_engine = LLMStrategyProposalEngine(api_backend=backend_object)
                 factor_agent = FactorAgent(backend=backend_object, catalog=catalog)
                 if factor_service is not None:
                     factor_agent.validation = DataValidationMiddleware(  # type: ignore[attr-defined]

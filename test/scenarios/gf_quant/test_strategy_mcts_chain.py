@@ -944,7 +944,14 @@ def test_a_node_carrying_an_accepted_factor_gets_a_non_zero_q(
     assert outcome.q_value == pytest.approx(float(outcome.metrics["excess_annualized_return"]))
     # The one thing the missing bridge guaranteed, so its absence is the fix.
     assert "no registered panel" not in " ".join(outcome.gate_failures)
-    assert evaluator.factor_panels["probe_illiq"].shape[0] == len(evaluator.rebalance_dates)
+    panel_index = evaluator.factor_panels["probe_illiq"].index
+    # The panel keeps every cached date, so that a cadence change cannot lose
+    # the warm-up a rolling factor needs; what the bridge owes the evaluator is
+    # a value on each decision date, not one row per decision date.
+    assert set(evaluator.rebalance_dates).issubset(set(panel_index)), (
+        "the loaded panel must carry a row on every rebalance date"
+    )
+    assert len(panel_index) >= len(evaluator.rebalance_dates)
     assert evaluator.factor_panels["probe_illiq"].notna().any(axis=None), "the loaded panel is all NaN"
 
 

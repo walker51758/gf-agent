@@ -75,9 +75,22 @@ from rdagent.scenarios.gf_quant.strategy.search.tree import (
     configuration_hash,
 )
 
-SYMBOLS = [f"S{index:03d}.XSHE" for index in range(20)]
-DATES = pd.bdate_range("2023-01-02", "2024-12-31")
-WINDOW = ("2023-06-01", "2024-12-31")
+# Fixture sizes are the smallest that still satisfy every assertion below, since
+# this file runs at each milestone.  Four constraints set them:
+#
+# * the evaluation window must hold at least ``MIN_MEASUREMENT_OBSERVATIONS``
+#   (60) daily observations or ``own_q`` is None and a root stops being a
+#   reading; 2023-04-03..2023-10-31 holds about 150;
+# * the cache must carry a full 20-day factor window before that window opens,
+#   which is what the January start buys (about 60 trading days of warm-up);
+# * monthly must still exceed quarterly as a decision calendar (7 month-ends
+#   against 2 quarter-ends) and the two orders must differ, which one quarter
+#   would not show;
+# * twelve names keep ``top_n`` = 8 a selection rather than the whole
+#   cross-section.
+SYMBOLS = [f"S{index:03d}.XSHE" for index in range(12)]
+DATES = pd.bdate_range("2023-01-02", "2023-10-31")
+WINDOW = ("2023-04-03", "2023-10-31")
 
 
 # ---- fixtures ---------------------------------------------------------------
@@ -449,6 +462,15 @@ def test_the_chain_run_produces_roots_and_spends_one_credit_each(cache: SearchDa
     )
     roots = [node for node in run.result.nodes if node.parent == "root"]
     assert len(roots) == 2
+    # The strategy step must be answered by *this* backend.  It is built by the
+    # runner when the caller does not supply one, and an engine built over the
+    # repository's default backend instead meant every scripted run quietly made
+    # a live model call -- two chain tests cost 426 s and 282 s that way.  A
+    # registry key is cheap to assert and it is the only thing that would notice
+    # the wiring reverting.
+    assert set(backend.prompts) == {"intuition", "judge", "factor", "strategy"}, (
+        f"every agent must answer through the injected backend, saw {sorted(backend.prompts)}"
+    )
     for node in roots:
         assert node.factor_names
         assert node.intuition and node.intuition.get("title")
