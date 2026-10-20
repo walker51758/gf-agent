@@ -275,6 +275,16 @@ def parse_factors(response: str, *, intuition_id: str = "") -> tuple[FactorDraft
         entries = payload
     else:
         raise IntuitionFormatError("factor response is neither an object nor an array")
+    return _drafts_from_entries(entries, intuition_id=intuition_id)
+
+
+def _drafts_from_entries(entries: Any, *, intuition_id: str = "") -> tuple[FactorDraft, ...]:
+    """One factor set's worth of drafts, or raise on the first malformed entry."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.intuition import IntuitionFormatError
+
+    if not isinstance(entries, list):
+        raise IntuitionFormatError("a factor set must be a JSON array")
     drafts: list[FactorDraft] = []
     for index, item in enumerate(entries):
         if not isinstance(item, Mapping):
@@ -351,6 +361,158 @@ class FactorAgent:
             return parse_factors(response, intuition_id=intuition_id)
         except Exception:  # noqa: BLE001 - a failed call is a root without factors
             return ()
+
+
+    # ---- several complete sets in one call (plan 5.4) -----------------------
+
+    def propose_sets(
+        self,
+        intuition: Any,
+        *,
+        count: int,
+        feedback: str = "",
+        existing: Sequence[str] = (),
+        avoid: Sequence[str] = (),
+    ) -> tuple[tuple[FactorDraft, ...], ...]:
+        """``count`` alternative *complete* factor sets for one intuition.
+
+        Plan 5.4 asks the factor agent for two to four complete sets per factor
+        expansion, not for two to four loose factors: each candidate the search
+        materialises has to be a whole factor set it can backtest on its own.
+        One call, one JSON object, ``count`` sets inside it -- k separate calls
+        would pay the prompt cost k times and would let the model drift between
+        them without any record of why.
+
+        Failures are not softened: a call that raises or a response that is not
+        the ``sets`` shape returns nothing, and the expansion records the refusal.
+        Returning the old single-set shape here would hide that the model ignored
+        the instruction.
+        """
+
+        if int(count) <= 0:
+            return ()
+        prompt = factor_sets_prompt(
+            intuition=intuition,
+            catalog=self.catalog,
+            count=int(count),
+            count_max=self.count_max,
+            feedback=feedback,
+            existing=existing,
+            avoid=avoid,
+        )
+        intuition_id = str(getattr(intuition, "intuition_id", "") or "")
+        try:
+            with logger.tag(FACTOR_PROPOSAL_LOGGER_TAG):
+                response = self._create(user_prompt=prompt, system_prompt=_SYSTEM)
+            return parse_factor_sets(response, intuition_id=intuition_id)
+        except Exception:  # noqa: BLE001 - a failed call is an expansion with no candidates
+            return ()
+
+
+def factor_sets_prompt(
+    *,
+    intuition: Any,
+    catalog: FieldCatalog,
+    count: int,
+    count_max: int = MAX_FACTORS_PER_ROOT,
+    feedback: str = "",
+    existing: Sequence[str] = (),
+    avoid: Sequence[str] = (),
+) -> str:
+    """The prompt for ``count`` alternative complete factor sets.
+
+    It keeps the single-set prompt's constraints -- the cache's vocabulary, the
+    safe operators, the expression grammar -- and adds the one thing that makes
+    the sets comparable: each has to stand on its own as an implementation of the
+    intuition, so the search can backtest them against the same window.
+    """
+
+    tags = "/".join(getattr(intuition, "mechanism_tags", ()) or ())
+    parts = [
+        "把下面这一条 A 股经济直觉实现成若干套**互相独立的完整因子集**。\n",
+        f"标题：{getattr(intuition, 'title', '')}\n"
+        f"论点：{getattr(intuition, 'thesis', '')}\n"
+        f"机制：{getattr(intuition, 'mechanism', '')}\n"
+        f"机制标签：{tags}\n"
+        f"信号来源：{getattr(intuition, 'signal_source', '')}\n"
+        f"预期修正期：{getattr(intuition, 'signal_horizon_days', '')} 个交易日\n"
+        f"预期方向：{getattr(intuition, 'direction', '')}\n"
+        f"反证条件：{getattr(intuition, 'failure_mode', '')}\n",
+        "本机缓存实际可用的字段（只能引用这些，写别的字段整条会失败）：\n" + render_prompt_block(catalog),
+        "安全算子，每行一组：\n" + describe_operators(),
+        (
+            "表达式语法：只允许上面这些算子、字段名、数值字面量与 + - * / ** 和括号。"
+            "窗口与滞后必须是正整数常量，winsorize 的分位必须是 (0, 0.5) 内的常量。"
+            "财务字段按公告日对齐，是时点数据；季度口径的算子必须直接接收原始财务字段，"
+            "按报告期对齐，不要用交易日滞后去仿造同比环比。\n"
+        ),
+        (
+            f"要求：\n"
+            f"1. 给出 {count} 套方案，每套是一个完整因子集，含 1 到 {count_max} 个因子。\n"
+            "2. 每套方案都能独立表达这条直觉：不要把它们写成「前三套各拆一半、第四套才完整」。\n"
+            f"3. 各套之间必须有实质差别（窗口、口径、字段或构造方式不同），不要只改名字或常量。\n"
+            "4. 每个因子的表达式必须只用到上面列出的字段。\n"
+            "5. 方向由前面的符号决定：如果你预期该指标越高未来收益越高，就写正值形式。\n"
+            "6. hypothesis 用一句话说明这个表达式捕捉了直觉里的哪一部分。\n"
+            "7. 不要写回测参数、不要写持有期、不要写成本。\n"
+        ),
+    ]
+    if existing:
+        parts.append("当前节点已有的因子，不要原样重复：" + "；".join(existing[:12]) + "\n")
+    if avoid:
+        parts.append("这些构造方式已经试过且没有改善，换别的：" + "；".join(avoid[:8]) + "\n")
+    if feedback:
+        parts.append(f"上一版存在以下问题，请修正：\n{feedback}\n")
+    parts.append(
+        "\n返回 JSON 对象，键为 sets，每个元素含 label（一句话说明这套方案走的是哪条路子）"
+        "与 factors（数组，元素含 name、family（price_volume 或 fundamental）、expression、hypothesis）：\n"
+        '{"sets": [{"label": "20 日存货周转差", "factors": [{"name": "inventory_turnover_gap_20d", '
+        '"family": "fundamental", "expression": "YOY(income__revenue) - YOY(income__cost_of_goods_sold)", '
+        '"hypothesis": "营收增速快于成本增速时毛利率扩张"}]}]}'
+    )
+    return "\n".join(parts)
+
+
+def parse_factor_sets(response: str, *, intuition_id: str = "") -> tuple[tuple[FactorDraft, ...], ...]:
+    """Parse ``{"sets": [...]}`` into one tuple of drafts per set, or raise.
+
+    A response in the single-set shape (``{"factors": [...]}``) is read as *one*
+    complete set rather than refused.  The alternative -- refusing it -- would make
+    a model that ignored the ``sets`` instruction produce nothing on every
+    expansion, and "the model answered with one plan where three were asked for"
+    is already visible in the proposal tally as ``offered < k``.  What is not
+    tolerated is a response that carries neither shape: that is a malformed answer
+    and it raises.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.intuition import IntuitionFormatError
+
+    text = (response or "").strip()
+    if not text:
+        raise IntuitionFormatError("empty factor-sets response")
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL)
+    if fence is not None:
+        text = fence.group(1).strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise IntuitionFormatError(f"factor-sets response is not JSON: {exc.msg}") from exc
+    if isinstance(payload, Mapping) and isinstance(payload.get("sets"), list):
+        entries = payload["sets"]
+    elif isinstance(payload, Mapping) and isinstance(payload.get("factors"), list):
+        entries = [{"factors": payload["factors"]}]
+    elif isinstance(payload, list):
+        entries = [{"factors": payload}]
+    else:
+        raise IntuitionFormatError("factor-sets response must carry a sets array")
+    sets: list[tuple[FactorDraft, ...]] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            raise IntuitionFormatError(f"factor set #{index} is not a JSON object")
+        sets.append(_drafts_from_entries(entry.get("factors"), intuition_id=intuition_id))
+    if not sets:
+        raise IntuitionFormatError("factor-sets response contains no sets")
+    return tuple(sets)
 
 
 # ---- data validation, and the RankIC passthrough ----------------------------

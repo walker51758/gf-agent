@@ -174,6 +174,13 @@ class ScriptedBackend:
                 ],
                 ensure_ascii=False,
             )
+        if "完整因子集" in user_prompt:
+            # M3's expansion prompt asks for several complete sets in one call.
+            self.temperatures["factor"] = temperature
+            self.prompts["factor"] = user_prompt
+            return json.dumps(
+                {"sets": [{"label": "scripted", "factors": list(self.factors)}]}, ensure_ascii=False
+            )
         if "因子表达式集合" in user_prompt:
             self.temperatures["factor"] = temperature
             self.prompts["factor"] = user_prompt

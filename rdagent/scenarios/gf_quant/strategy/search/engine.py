@@ -169,6 +169,12 @@ class Proposition:
     provenance: Mapping[str, Any] = field(default_factory=dict)
     intuition: Mapping[str, Any] | None = None
     rebalance_frequency: str | None = None
+    #: The critique this candidate answers, and the boxes it filled (plan 5.3).
+    #: Carried on the proposal rather than looked up later: the critique is what
+    #: justifies the edit, and it belongs to the child it produced.
+    critique: Mapping[str, Any] = field(default_factory=dict)
+    factor_directive: str | None = None
+    strategy_directive: str | None = None
 
     def __post_init__(self) -> None:
         if not self.label:
@@ -575,6 +581,9 @@ class SearchEngine:
             # re-derive it from the tree above.
             rebalance_frequency=frequency,
             node_kind=proposal.kind,
+            critique=dict(proposal.critique),
+            factor_directive=proposal.factor_directive,
+            strategy_directive=proposal.strategy_directive,
         )
         self.nodes[node_id] = node
         parent.children[proposal.label] = node_id
@@ -900,6 +909,7 @@ class SearchEngine:
             )
             self._register_failure(node)
             return []
+        self._drain_source_events()
         accepted: list[Proposition] = []
         seen: set[tuple[str, ...]] = set()
         for proposal in offered:
@@ -945,6 +955,22 @@ class SearchEngine:
         node.expanded = True
         self._failure_counts.pop(node.node_id, None)
         return children
+
+    def _drain_source_events(self) -> None:
+        """Write the events a proposal source produced while it was asked.
+
+        The critique and the proposal tally are the source's reasoning, but the
+        journal is the engine's.  A source opts in by exposing ``drain_events``;
+        one that does not (the synthetic source, a test double) writes nothing,
+        which is why this is a lookup rather than a protocol method every source
+        would have to implement.
+        """
+
+        drain = getattr(self.proposals, "drain_events", None)
+        if drain is None:
+            return
+        for event, payload in drain():
+            self.journal.emit(event, **payload)
 
     def _register_failure(self, node: TreeNode) -> None:
         """Count one failed proposal attempt; mark the leaf terminal when it adds up."""

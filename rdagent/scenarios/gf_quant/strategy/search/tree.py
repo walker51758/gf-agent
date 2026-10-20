@@ -223,6 +223,16 @@ class TreeNode:
     # node with an error stays in the tree and stays readable.
     error: str | None = None
     terminal: bool = False
+    # The critique that produced this node's edit, and the two directive boxes it
+    # filled.  Both live on the *child*: the question the report asks is "why does
+    # this configuration exist", and the answer belongs with the configuration.
+    # ``critique`` is the whole record (
+    # diagnosis/evidence/must_keep/success_criterion/confidence/source) because a
+    # later reader has to be able to tell an agent's reading from the rule
+    # fallback's.
+    critique: dict[str, Any] = field(default_factory=dict)
+    factor_directive: str | None = None
+    strategy_directive: str | None = None
     # ``True`` once the node has been expanded by the engine.  An internal node
     # never expands again (plan 5.2): every later visit selects through it.
     expanded: bool = False
@@ -315,6 +325,9 @@ class TreeNode:
             "terminal": self.terminal,
             "expanded": self.expanded,
             "kind": self.node_kind,
+            "critique": dict(self.critique),
+            "factor_directive": self.factor_directive,
+            "strategy_directive": self.strategy_directive,
         }
 
 
@@ -379,6 +392,11 @@ def tree_node_from_payload(payload: Mapping[str, Any]) -> TreeNode:
         terminal=bool(payload.get("terminal", False)),
         expanded=bool(payload.get("expanded", False)),
         node_kind=str(payload.get("kind", EDGE_MANUAL)),
+        critique=_mapping(payload.get("critique")),
+        factor_directive=None if payload.get("factor_directive") is None else str(payload["factor_directive"]),
+        strategy_directive=None
+        if payload.get("strategy_directive") is None
+        else str(payload["strategy_directive"]),
     )
     node._q_sq_sum = float(payload.get("q_sq_sum", 0.0))
     return node

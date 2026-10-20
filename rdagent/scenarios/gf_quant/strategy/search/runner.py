@@ -601,6 +601,7 @@ def build_agent_proposal_source(
         load_data_families,
     )
     from rdagent.scenarios.gf_quant.strategy.search.novelty import IntuitionMemory, NoveltyAgent
+    from rdagent.scenarios.gf_quant.strategy.search.critique import CRITIQUE_TEMPERATURE, CritiqueAgent
     from rdagent.scenarios.gf_quant.strategy.search.intuition_taxonomy import MECHANISM_FAMILIES
 
     note_list = list(notes or [])
@@ -612,6 +613,7 @@ def build_agent_proposal_source(
             factor_agent=factor_agent,
             strategy_engine=None,
             context_factory=context_factory,
+            critique_agent=None,
             run_frequency=run_frequency,
             directions=directions,
             notes=note_list,
@@ -650,6 +652,7 @@ def build_agent_proposal_source(
         factor_agent=factor_agent,
         strategy_engine=strategy_engine,
         context_factory=context_factory,
+        critique_agent=CritiqueAgent(backend=backend),
         run_frequency=run_frequency,
         directions=directions,
         notes=note_list,
@@ -657,6 +660,7 @@ def build_agent_proposal_source(
     )
     note_list.append(
         f"agent chain wired: intuition ({count} drafts/round) -> novelty (temp 0.2) -> factor -> strategy"
+        f" -> critique (temp {CRITIQUE_TEMPERATURE})"
     )
     if factor_agent is None:
         note_list.append("factor agent is not wired: roots cannot become factor sets")
@@ -1181,6 +1185,12 @@ def run_report(run: SearchRun, *, policy: StrategyAcceptancePolicy | None = None
                 "evaluated": node.evaluated,
                 "error": node.error,
                 "terminal": node.terminal,
+                # The critique that produced this configuration and the boxes it
+                # filled (plan 5.3).  On the leaf rather than the parent because
+                # the report reads "this exists because of that reading".
+                "critique": dict(node.critique or {}),
+                "factor_directive": node.factor_directive,
+                "strategy_directive": node.strategy_directive,
             }
         )
 

@@ -56,17 +56,33 @@ from rdagent.scenarios.gf_quant.strategy.search.factor_agent import (
     FactorVerdict,
     factor_bounds,
 )
+from rdagent.scenarios.gf_quant.strategy.search.critique import (
+    BOX_FACTOR,
+    BOX_STRATEGY,
+    Critique,
+    CritiqueAgent,
+    CritiqueInputs,
+    rule_fallback,
+)
+from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    EVENT_CRITIQUE,
+    EVENT_PROPOSAL,
+    critique_payload,
+)
 from rdagent.scenarios.gf_quant.strategy.search.node_policy import (
     default_structure,
     factor_stats_from,
     normalise_frequency,
 )
+from rdagent.scenarios.gf_quant.strategy.search.rebind import rebind
 from rdagent.scenarios.gf_quant.strategy.search.tree import (
     EDGE_FACTOR_EDIT,
     EDGE_INTUITION_ROOT,
+    EDGE_JOINT_EDIT,
     EDGE_STRATEGY_EDIT,
     EDGE_SEED,
     MAX_FACTORS,
+    configuration_hash,
 )
 
 #: How many factor drafts one root may draw on.  The factor agent is asked for
@@ -144,6 +160,12 @@ class ChainLog:
     strategy_refusals: list[tuple[str, str]] = field(default_factory=list)
     frequency_notes: list[str] = field(default_factory=list)
     calls: dict[str, int] = field(default_factory=dict)
+    #: Every critique this source produced, in the order the branches met them.
+    #: It lives on the log rather than only on the nodes because the report needs
+    #: the reasoning of an expansion that produced *no* child as well -- a critique
+    #: whose plans were all refused is exactly the case a reader has to be able to
+    #: explain afterwards.
+    critiques: list[dict[str, Any]] = field(default_factory=list)
 
     def count(self, name: str) -> None:
         self.calls[name] = self.calls.get(name, 0) + 1
@@ -156,6 +178,7 @@ class ChainLog:
             "strategy_refusals": [{"node": a, "reason": b} for a, b in self.strategy_refusals],
             "frequency_notes": list(self.frequency_notes),
             "calls": dict(self.calls),
+            "critiques": [dict(item) for item in self.critiques],
         }
 
 
@@ -163,6 +186,47 @@ def _intuition_payload(intuition: Any) -> dict[str, Any]:
     if hasattr(intuition, "as_payload"):
         return dict(intuition.as_payload())
     return dict(intuition) if isinstance(intuition, Mapping) else {}
+
+
+def _payload_of(critique: Critique) -> dict[str, Any]:
+    return critique.as_payload()
+
+
+def _shadow_node(
+    node: Any,
+    factor_names: Sequence[str],
+    signal: Any,
+    gating: Any,
+    composition: Any,
+) -> Any:
+    """A throwaway node carrying a candidate factor set, for context building.
+
+    The strategy engine's context is built from a node, and the joint path has to
+    describe the *rebound* configuration to it -- a fresh hash, the new factors --
+    before that configuration exists in the tree.  The shadow is never inserted
+    into the tree, never evaluated and never written to the sidecar; it exists for
+    the length of one context build.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode, configuration_hash
+
+    names = tuple(str(name) for name in factor_names)
+    return TreeNode(
+        node_id=f"{node.node_id}#shadow",
+        path=tuple([*node.path, "shadow"]),
+        factor_names=names,
+        signal=signal,
+        gating=gating,
+        composition=composition,
+        config_hash=configuration_hash(names, signal=signal, gating=gating, composition=composition),
+        depth=int(getattr(node, "depth", 0)) + 1,
+        parent=node.node_id,
+        intuition=None if node.intuition is None else dict(node.intuition),
+        gate_failures=tuple(getattr(node, "gate_failures", ()) or ()),
+        rebalance_frequency=getattr(node, "rebalance_frequency", None),
+        provenance=dict(getattr(node, "provenance", {}) or {}),
+        factor_stats=dict(getattr(node, "factor_stats", {}) or {}),
+    )
 
 
 class AgentProposalSource:
@@ -183,6 +247,7 @@ class AgentProposalSource:
         factor_agent: FactorAgent | Any | None,
         strategy_engine: Any | None,
         context_factory: Any | None,
+        critique_agent: Any | None = None,
         factors_per_root: int = ROOT_FACTOR_LIMIT,
         min_factors: int = 1,
         max_factors: int = MAX_FACTORS,
@@ -196,6 +261,10 @@ class AgentProposalSource:
         self.factor_agent = factor_agent
         self.strategy_engine = strategy_engine
         self.context_factory = context_factory
+        #: The critique layer.  ``None`` means the run has no model for it, and the
+        #: rule fallback answers instead -- the expansion still has to decide which
+        #: box to fill, and "no critique agent" is not a reason to stop expanding.
+        self.critique_agent = critique_agent
         lower, upper = factor_bounds(max_factors)
         self.factors_per_root = max(lower, min(int(factors_per_root), upper))
         self.min_factors = max(lower, int(min_factors))
@@ -220,6 +289,20 @@ class AgentProposalSource:
         #: design has to be held here until ``seed_roots`` attaches it.
         self.strategies: dict[tuple[str, ...], Any] = {}
         self._field_only: DataValidationMiddleware | None = None
+        #: Node readings seen so far, keyed by node id.  The source is handed one
+        #: node per expansion and has no view of the tree, so the comparison
+        #: material for plan 5.3's fourth group is what it has already seen.
+        self._readings: dict[str, dict[str, Any]] = {}
+        #: Every critique this source produced, per intuition branch, so the next
+        #: expansion can avoid repeating it (fifth group) and so the report can
+        #: show the reasoning that led down a branch.
+        self._critique_history: dict[str, list[dict[str, Any]]] = {}
+        #: Journal lines waiting for the engine to write them; the source owns the
+        #: reasoning, the engine owns the stream.
+        self._pending: list[tuple[str, dict[str, Any]]] = []
+        self._refusals_this_expansion: list[dict[str, Any]] = []
+        self._factor_vocabulary: tuple[str, ...] | None = None
+        self._strategy_vocabulary: tuple[str, ...] | None = None
 
     def report_payload(self) -> dict[str, Any]:
         """The account of this source that the run report renders."""
@@ -429,7 +512,25 @@ class AgentProposalSource:
     # ---- expansion -----------------------------------------------------------
 
     def expand(self, node: Any, k: int) -> Sequence[Any]:
-        """The next layer under one leaf: factors, or a strategy if none yet."""
+        """The next layer under one leaf, decided by the critique (plan 5.4).
+
+        Three shapes, and the critique picks between them:
+
+        * only the factor box -> ``k`` complete factor sets, each screened for
+          computability and then *rebound* onto the strategy the node already
+          has, so the portfolio structure survives a factor-set change;
+        * only the strategy box -> ``k`` complete strategies over the same factor
+          set;
+        * both -> ``k`` factor sets, each followed by one strategy designed over
+          it, which is the plan's joint edit.
+
+        The first expansion of a root overrides the critique and asks for one of
+        each.  Without that, a critique that keeps pointing at factors leaves the
+        strategy channel empty and the search degenerates into "strategy proposals
+        are never visited" again.  A root that has no strategy *and* failed is the
+        exception: it gets factor plans only, because there is no strategy to
+        rebind onto and the factors are the thing that went wrong.
+        """
 
         if node.intuition is None:
             self.log.factor_refusals.append((node.node_id, "node carries no intuition to expand"))
@@ -437,9 +538,457 @@ class AgentProposalSource:
         if not node.factor_names:
             self.log.factor_refusals.append((node.node_id, "node carries no factor set to expand"))
             return []
-        if self._needs_strategy(node):
-            return self._strategy_proposals(node, k)
-        return self._factor_proposals(node, k, feedback=self._feedback_for(node))
+        self._record_reading(node)
+        self._refusals_this_expansion = []
+        critique = self._critique_for(node)
+        boxes = self._boxes_for(node, critique)
+        self.log.count("expand_" + "+".join(boxes))
+        proposals: list[Any] = []
+        if node.depth == 1:
+            # A root's first expansion is the place the plan overrides the
+            # critique (5.3): one factor plan *and* one strategy plan, so both
+            # channels have a child to select.  Routing "both boxes" through the
+            # joint path here would produce one joint child instead of two
+            # separate ones and leave the strategy channel empty again.
+            proposals = self._first_expansion(node, k, critique)
+        elif BOX_FACTOR in boxes and BOX_STRATEGY in boxes:
+            proposals = self._joint_propositions(node, k, critique)
+        elif BOX_FACTOR in boxes:
+            proposals = self._factor_set_propositions(node, k, critique, kind=EDGE_FACTOR_EDIT)
+        else:
+            proposals = self._strategy_propositions(node, k, critique, kind=EDGE_STRATEGY_EDIT)
+        self._pending.append(
+            (
+                EVENT_PROPOSAL,
+                {
+                    "node_id": node.node_id,
+                    "kind": "+".join(boxes),
+                    "offered": len(proposals),
+                    "accepted": len(proposals),
+                    "refusals": list(self._refusals_this_expansion),
+                },
+            )
+        )
+        return proposals
+
+    def drain_events(self) -> list[tuple[str, dict[str, Any]]]:
+        """Events this source produced for the expansion the engine just ran.
+
+        The journal belongs to the engine and the reasoning belongs here, so the
+        source hands its lines over instead of writing them.  Draining rather than
+        peeking keeps one expansion's events from being emitted twice.
+        """
+
+        pending = list(self._pending)
+        self._pending.clear()
+        return pending
+
+    # ---- the critique --------------------------------------------------------
+
+    def _record_reading(self, node: Any) -> None:
+        """Remember what this node measured, so its children can be compared.
+
+        The source never sees the tree; it sees nodes, one expansion at a time.
+        The books kept here are therefore "what has been expanded so far", which
+        is exactly the material groups four and five of plan 5.3 ask for.
+        """
+
+        self._readings[node.node_id] = {
+            "node_id": node.node_id,
+            "parent": node.parent,
+            "depth": node.depth,
+            "factor_names": list(node.factor_names),
+            "own_q": node.own_q,
+            "measurement_valid": bool(node.measurement_valid),
+            "gate_passed": bool(node.gate_passed),
+            "gate_failures": list(node.gate_failures or ()),
+            "metrics": dict(node.metrics or {}),
+        }
+
+    def _benchmark_for(self, node: Any) -> dict[str, Any]:
+        """Parent and sibling readings, with this node's delta against the parent."""
+
+        parent_id = node.parent
+        parent = self._readings.get(parent_id) if parent_id else None
+        siblings = [
+            reading
+            for reading in self._readings.values()
+            if reading.get("parent") == parent_id and reading["node_id"] != node.node_id
+        ]
+        delta: dict[str, Any] = {}
+        if parent is not None:
+            for key in ("own_q",):
+                mine, theirs = node.own_q, parent.get(key)
+                if isinstance(mine, (int, float)) and isinstance(theirs, (int, float)):
+                    delta[key] = float(mine) - float(theirs)
+            for key, value in (node.metrics or {}).items():
+                before = (parent.get("metrics") or {}).get(key)
+                if isinstance(value, (int, float)) and isinstance(before, (int, float)):
+                    delta[key] = float(value) - float(before)
+        return {
+            "parent": parent,
+            "siblings": siblings[:4],
+            "delta_vs_parent": delta,
+        }
+
+    def _history_for(self, node: Any) -> tuple[dict[str, Any], ...]:
+        key = str((node.intuition or {}).get("intuition_id") or "")
+        return tuple(self._critique_history.get(key, ()))
+
+    def _critique_for(self, node: Any) -> Critique:
+        """This expansion's critique, from the agent or from the rule fallback."""
+
+        inputs = self._critique_inputs(node)
+        offered = self._critique_agent_wired()
+        if not offered:
+            critique = rule_fallback(inputs)
+            self.log.factor_refusals.append((node.node_id, "critique agent is not wired; rule fallback used"))
+        else:
+            self.log.count("critique")
+            critique = self.critique_agent.critique(inputs)
+        payload = critique.as_payload()
+        key = str((node.intuition or {}).get("intuition_id") or "")
+        self._critique_history.setdefault(key, []).append(payload)
+        self.log.critiques.append(dict(payload, node=node.node_id, branch=key))
+        self._pending.append(
+            (
+                EVENT_CRITIQUE,
+                critique_payload(
+                    node_id=node.node_id,
+                    critique=payload,
+                    boxes=self._boxes_for(node, critique),
+                ),
+            )
+        )
+        return critique
+
+    def _critique_agent_wired(self) -> bool:
+        return self.critique_agent is not None
+
+    def _critique_inputs(self, node: Any) -> CritiqueInputs:
+        return CritiqueInputs(
+            intuition=dict(node.intuition or {}),
+            factor_names=tuple(node.factor_names),
+            factor_stats=dict(node.factor_stats or {}),
+            metrics=dict(node.metrics or {}),
+            benchmark=self._benchmark_for(node),
+            history=self._history_for(node),
+            gate=dict(node.gate or {}),
+            # The static vocabulary is the cache's fields and the factor
+            # operators; the node's own factor names are added per node, because
+            # "点到现有因子" means the factors this node actually holds.
+            factor_vocabulary=(*tuple(node.factor_names), *self.factor_vocabulary()),
+            strategy_vocabulary=self.strategy_vocabulary(),
+        )
+
+    def factor_vocabulary(self) -> tuple[str, ...]:
+        """Tokens a factor directive may name to count as actionable.
+
+        The cache's own field names plus the factor operators: those are the two
+        things a factor edit can actually change, and both are already rendered
+        into the factor prompt, so a critique that names one is speaking the
+        vocabulary the next agent call will parse.
+        """
+
+        if self._factor_vocabulary is not None:
+            return self._factor_vocabulary
+        fields: tuple[str, ...] = ()
+        catalog = getattr(self.factor_agent, "catalog", None) or self.field_catalog
+        if catalog is not None and hasattr(catalog, "all_fields"):
+            fields = tuple(str(name) for name in catalog.all_fields())
+        operators: tuple[str, ...] = ()
+        try:
+            from rdagent.scenarios.gf_quant.developer.coder import OPERATORS as FACTOR_OPERATORS
+
+            operators = tuple(str(name) for name in FACTOR_OPERATORS)
+        except Exception:  # noqa: BLE001 - the operator table is optional material
+            operators = ()
+        self._factor_vocabulary = tuple([*fields, *operators])
+        return self._factor_vocabulary
+
+    def strategy_vocabulary(self) -> tuple[str, ...]:
+        """Tokens a strategy directive may name: operator names and parameter names."""
+
+        if self._strategy_vocabulary is not None:
+            return self._strategy_vocabulary
+        tokens: list[str] = []
+        try:
+            from rdagent.scenarios.gf_quant.strategy.operators import implemented_operators
+
+            tokens.extend(implemented_operators())
+        except Exception:  # noqa: BLE001 - same as above: material, not a dependency
+            pass
+        import dataclasses as _dc
+
+        from rdagent.scenarios.gf_quant.strategy.candidate import (
+            CompositionSpec,
+            GateLayer,
+            GatingSpec,
+            SignalSpec,
+        )
+
+        for spec in (SignalSpec, CompositionSpec, GatingSpec, GateLayer):
+            tokens.extend(field.name for field in _dc.fields(spec))
+        self._strategy_vocabulary = tuple(dict.fromkeys(tokens))
+        return self._strategy_vocabulary
+
+    def _boxes_for(self, node: Any, critique: Critique) -> tuple[str, ...]:
+        """Which boxes this expansion fills, after the first-expansion rules."""
+
+        if node.depth == 1:
+            if self._needs_strategy(node) and self._failed(node):
+                return (BOX_FACTOR,)
+            return (BOX_FACTOR, BOX_STRATEGY)
+        boxes: list[str] = []
+        if critique.wants_factor or not critique.wants_strategy:
+            boxes.append(BOX_FACTOR)
+        if critique.wants_strategy:
+            boxes.append(BOX_STRATEGY)
+        return tuple(boxes)
+
+    @staticmethod
+    def _failed(node: Any) -> bool:
+        """Did this node's own measurement fail, rather than come back weak?"""
+
+        return bool(getattr(node, "error", None)) or (
+            bool(getattr(node, "evaluated", False)) and not bool(getattr(node, "measurement_valid", False))
+        )
+
+    # ---- the three shapes ----------------------------------------------------
+
+    def _factor_set_propositions(
+        self,
+        node: Any,
+        count: int,
+        critique: Critique,
+        *,
+        kind: str,
+        strategy_from: Any | None = None,
+    ) -> list[Any]:
+        """``count`` factor sets, each screened, rebound, and offered as a child.
+
+        A set is dropped without a refusal only when it survives: an unavailable
+        expression, an empty set and a failed rebind are all recorded, because a
+        node that terminal-ed itself has to be explainable afterwards.
+        """
+
+        from rdagent.scenarios.gf_quant.strategy.search.engine import Proposition
+
+        if self.factor_agent is None:
+            self.log.factor_refusals.append((node.node_id, "factor agent is not wired"))
+            return []
+        intuition = node.intuition or {}
+        self.log.count("factor_propose")
+        sets = tuple(
+            self.factor_agent.propose_sets(
+                intuition,
+                count=int(count),
+                feedback=self._feedback_for(node),
+                existing=tuple(node.factor_names),
+                avoid=self._tried_constructions(node),
+            )
+        )
+        if not sets:
+            self.log.factor_refusals.append((node.node_id, "factor agent returned no complete factor set"))
+            return []
+
+        proposals: list[Any] = []
+        for index, drafts in enumerate(sets):
+            accepted, verdicts = self._screen(drafts, limit=self.max_factors)
+            if not accepted:
+                reason = "; ".join(f"{verdict.draft.name}: {verdict.reason}" for verdict in verdicts)
+                self._refuse(node, "factor_set", f"set #{index} passed no data validation: {reason}")
+                continue
+            names = tuple(draft.name for draft in accepted)
+            if names == tuple(node.factor_names):
+                self._refuse(node, "factor_set", f"set #{index} reproduced the node's own factor set")
+                continue
+            outcome = rebind(
+                previous=tuple(node.factor_names),
+                updated=names,
+                signal=node.signal,
+                gating=node.gating,
+                composition=node.composition,
+            )
+            if not outcome.ok:
+                self._refuse(node, "factor_set", f"set #{index} could not be rebound: {outcome.refusal} {outcome.detail}".strip())
+                continue
+            stats = factor_stats_from([verdict for verdict in verdicts if verdict.draft.name in set(names)])
+            provenance = {
+                "source": "factor_agent",
+                "layer": "factor",
+                "strategy_name": str((node.provenance or {}).get("strategy_name", "")),
+                "factor_drafts": [draft.as_payload() for draft in accepted],
+                "rebind": {"previous": list(node.factor_names), "updated": list(names)},
+            }
+            cost = _payload_of(critique)
+            proposals.append(
+                Proposition(
+                    kind=kind,
+                    label=f"{kind}:{node.node_id}:set{index}",
+                    factor_names=names,
+                    signal=outcome.signal,
+                    gating=outcome.gating,
+                    composition=outcome.composition,
+                    detail=f"factor set #{index} over intuition {intuition.get('intuition_id', '')}",
+                    factor_stats=stats,
+                    intuition=dict(intuition),
+                    rebalance_frequency=None,
+                    provenance=provenance,
+                    critique=cost,
+                    factor_directive=critique.factor_directive,
+                    strategy_directive=critique.strategy_directive,
+                )
+            )
+            if strategy_from is not None:
+                # The joint path: this factor set gets its own strategy, designed
+                # against the rebound configuration rather than the old one.
+                shadow = _shadow_node(node, names, outcome.signal, outcome.gating, outcome.composition)
+                designed = self._strategy_propositions(
+                    shadow, 1, critique, kind=EDGE_JOINT_EDIT, template=proposals[-1]
+                )
+                if designed:
+                    proposals[-1] = designed[0]
+                else:
+                    self._refuse(node, "joint", f"set #{index} got no strategy")
+        return proposals
+
+    def _strategy_propositions(
+        self,
+        node: Any,
+        count: int,
+        critique: Critique,
+        *,
+        kind: str,
+        template: Any | None = None,
+    ) -> list[Any]:
+        """Up to ``count`` complete strategies over the node's factor set.
+
+        One call per strategy: the engine answers with one candidate, and the plan
+        treats that as one plan.  A call that raises or returns a candidate naming
+        factors the node does not hold is refused and does not become a child.
+        """
+
+        from rdagent.scenarios.gf_quant.strategy.search.engine import Proposition
+
+        if self.strategy_engine is None or self.context_factory is None:
+            self.log.strategy_refusals.append((node.node_id, "strategy engine is not wired"))
+            return []
+        offered_hashes: set[str] = set()
+        proposals: list[Any] = []
+        for index in range(max(1, int(count))):
+            self.log.count("strategy_propose")
+            try:
+                context = self.context_factory(node)
+                candidate = self.strategy_engine(context)
+            except Exception as error:  # noqa: BLE001 - a refused strategy is a skipped candidate
+                self._refuse(node, "strategy", f"{type(error).__name__}: {error}")
+                continue
+            names = tuple(str(name) for name in getattr(candidate, "factor_names", ()) or ())
+            foreign = [name for name in names if name not in set(node.factor_names)]
+            if foreign:
+                self._refuse(node, "strategy", f"strategy names factors the node does not hold: {foreign[:3]}")
+                continue
+            if len(names) < self.min_factors:
+                self._refuse(node, "strategy", f"strategy uses {len(names)} factors; the floor is {self.min_factors}")
+                continue
+            frequency, note = normalise_frequency(
+                getattr(candidate, "rebalance_frequency", None), default=self.run_frequency
+            )
+            if note:
+                self.log.frequency_notes.append(f"{node.node_id}: {note}")
+            # A strategy that reproduces the configuration the node already holds is
+            # not a plan: it would become a child that costs a node and buys nothing.
+            # The configuration hash is the right comparison because it is built with
+            # a fixed candidate name, so two proposals that differ only in their label
+            # are the same configuration.
+            shot = configuration_hash(
+                names,
+                signal=candidate.signal,
+                gating=candidate.gating,
+                composition=candidate.composition,
+                rebalance_frequency=frequency,
+            )
+            if shot == node.config_hash:
+                self._refuse(node, "strategy", f"strategy #{index} reproduces the node's own configuration")
+                continue
+            if shot in offered_hashes:
+                self._refuse(node, "strategy", f"strategy #{index} repeats an earlier proposal")
+                continue
+            offered_hashes.add(shot)
+            base = template
+            proposals.append(
+                Proposition(
+                    kind=kind,
+                    label=f"{kind}:{node.node_id}:{index}:{getattr(candidate, 'name', 'strategy')}",
+                    factor_names=names,
+                    signal=candidate.signal,
+                    gating=candidate.gating,
+                    composition=candidate.composition,
+                    detail=str(getattr(candidate, "hypothesis", "") or getattr(candidate, "rule", "")),
+                    intuition=dict(node.intuition or {}),
+                    rebalance_frequency=frequency,
+                    provenance={
+                        "source": "strategy_agent",
+                        "layer": "strategy",
+                        "frequency_note": note,
+                        "strategy_name": str(getattr(candidate, "name", "")),
+                        "rebind": None if base is None else dict((base.provenance or {}).get("rebind") or {}),
+                        "factor_drafts": [] if base is None else list((base.provenance or {}).get("factor_drafts") or []),
+                    },
+                    factor_stats={} if base is None else dict(base.factor_stats),
+                    critique=_payload_of(critique),
+                    factor_directive=critique.factor_directive,
+                    strategy_directive=critique.strategy_directive,
+                )
+            )
+        return proposals
+
+    def _joint_propositions(self, node: Any, count: int, critique: Critique) -> list[Any]:
+        """Both boxes: factor sets first, then one strategy per set (5.4)."""
+
+        return self._factor_set_propositions(
+            node, count, critique, kind=EDGE_JOINT_EDIT, strategy_from=node
+        )
+
+    def _first_expansion(self, node: Any, count: int, critique: Critique) -> list[Any]:
+        """A root's first expansion: one factor plan and one strategy plan.
+
+        The critique is not consulted about the shape here -- only about what the
+        plans say.  The reason is in the plan's own words: a critique that keeps
+        pointing at the factor layer would leave the strategy channel without a
+        single child, and the search would go back to "strategy proposals are
+        never visited".  The extra credit buys a comparable pair.
+
+        A root that has no strategy *and* failed is the exception: there is no
+        strategy to edit, and the factors are what went wrong, so it gets factor
+        plans only and the strategy agent is asked again once the factor set is
+        sound.
+        """
+
+        if self._needs_strategy(node) and self._failed(node):
+            return self._factor_set_propositions(node, count, critique, kind=EDGE_FACTOR_EDIT)
+        proposals = self._factor_set_propositions(node, 1, critique, kind=EDGE_FACTOR_EDIT)
+        proposals.extend(self._strategy_propositions(node, 1, critique, kind=EDGE_STRATEGY_EDIT))
+        return proposals
+
+    def _refuse(self, node: Any, layer: str, reason: str) -> None:
+        if layer.startswith("strategy") or layer == "joint":
+            self.log.strategy_refusals.append((node.node_id, reason))
+        else:
+            self.log.factor_refusals.append((node.node_id, reason))
+        self._refusals_this_expansion.append({"layer": layer, "reason": reason})
+
+    def _tried_constructions(self, node: Any) -> tuple[str, ...]:
+        """What this branch already tried, so the factor agent does not repeat it."""
+
+        key = str((node.intuition or {}).get("intuition_id") or "")
+        seen: list[str] = []
+        for item in self._critique_history.get(key, ()):
+            directive = item.get("factor_directive")
+            if directive:
+                seen.append(str(directive))
+        return tuple(seen)
 
     def _needs_strategy(self, node: Any) -> bool:
         """Does this leaf hold factors but no strategy of its own?"""

@@ -53,6 +53,12 @@ EVENT_BACKPROP = "backprop"
 EVENT_SKIP = "skip"
 EVENT_STATE = "state"
 EVENT_RUN_END = "run_end"
+# M3: what the critique layer decided, and which proposals one expansion offered.
+# The critique is its own event because it explains a whole expansion rather than
+# one edge, and a reader tracing a branch wants the reasoning next to the edits
+# it produced rather than folded into the first ``expand`` line.
+EVENT_CRITIQUE = "critique"
+EVENT_PROPOSAL = "proposal"
 
 EVENT_NAMES = (
     EVENT_RUN_START,
@@ -63,6 +69,8 @@ EVENT_NAMES = (
     EVENT_SKIP,
     EVENT_STATE,
     EVENT_RUN_END,
+    EVENT_CRITIQUE,
+    EVENT_PROPOSAL,
 )
 
 # How many offered actions / scored candidates one event may carry.  A node
@@ -85,6 +93,36 @@ def journal_path(directory: str | Path) -> Path:
     """Where the journal for a run directory lives."""
 
     return Path(directory) / JOURNAL_FILENAME
+
+
+def critique_payload(
+    *,
+    node_id: str,
+    critique: Mapping[str, Any],
+    boxes: Sequence[str],
+    offered: int = 0,
+) -> dict[str, Any]:
+    """The fields one ``critique`` event carries.
+
+    Defined once and used by both writers -- :meth:`EventJournal.emit_critique`
+    and a proposal source that hands its events to the engine -- so the two can
+    never disagree about the shape a reader sees.
+    """
+
+    return {
+        "node_id": node_id,
+        "boxes": list(boxes),
+        "diagnosis": critique.get("diagnosis"),
+        "evidence": list(critique.get("evidence") or ()),
+        "factor_directive": critique.get("factor_directive"),
+        "strategy_directive": critique.get("strategy_directive"),
+        "must_keep": list(critique.get("must_keep") or ()),
+        "success_criterion": critique.get("success_criterion"),
+        "confidence": critique.get("confidence"),
+        "source": critique.get("source"),
+        "issues": list(critique.get("issues") or ()),
+        "offered": int(offered),
+    }
 
 
 class EventJournal:
@@ -191,6 +229,53 @@ class EventJournal:
             offered_truncated=len(offered) > len(clipped),
         )
 
+    def emit_critique(
+        self,
+        *,
+        node_id: str,
+        critique: Mapping[str, Any],
+        boxes: Sequence[str],
+        offered: int = 0,
+    ) -> int:
+        """One expansion's critique, with the boxes it filled.
+
+        ``offered`` is how many candidates the expansion then asked the agents
+        for, so the line relates a decision to its cost without the reader having
+        to open the next event.
+        """
+
+        return self.emit(
+            EVENT_CRITIQUE,
+            **critique_payload(node_id=node_id, critique=critique, boxes=boxes, offered=offered),
+        )
+
+    def emit_proposal(
+        self,
+        *,
+        node_id: str,
+        kind: str,
+        offered: int,
+        accepted: int,
+        refusals: Sequence[Mapping[str, Any]] = (),
+    ) -> int:
+        """What one expansion offered and what survived validation.
+
+        A refused candidate is recorded with its reason because "the factor agent
+        returned four sets and one rebound" is the fact that tells a reader where
+        an expansion's cost went.
+        """
+
+        clipped = list(refusals)[:MAX_OFFERED]
+        return self.emit(
+            EVENT_PROPOSAL,
+            node_id=node_id,
+            kind=kind,
+            offered=int(offered),
+            accepted=int(accepted),
+            refusals=clipped,
+            refusals_truncated=len(refusals) > len(clipped),
+        )
+
     def close(self) -> None:
         if not self.closed:
             self._handle.close()
@@ -220,6 +305,12 @@ class NullJournal:
         return -1
 
     def emit_expand(self, **_kwargs: Any) -> int:
+        return -1
+
+    def emit_critique(self, **_kwargs: Any) -> int:
+        return -1
+
+    def emit_proposal(self, **_kwargs: Any) -> int:
         return -1
 
     def close(self) -> None:

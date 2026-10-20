@@ -378,7 +378,29 @@ class LocalBacktestEvaluator:
             **dict(result.metrics),
             "metrics_by_year": dict(result.metrics_by_year),
         }
+        # The benchmark's own drawdown, on the same days the candidate was scored.
+        # The critique fallback compares the two ("最大回撤比基准差 10 个百分点"),
+        # and the portfolio block only reports the candidate's side, so the
+        # benchmark's is computed here rather than left to a reader to guess at.
+        benchmark_drawdown = _drawdown_of(self.benchmark.reindex(result.daily_returns.index).dropna())
+        if benchmark_drawdown is not None:
+            metrics["benchmark_max_drawdown"] = benchmark_drawdown
         return StrategyEvaluation.from_result(result, metrics=metrics)
+
+
+def _drawdown_of(returns: Any) -> float | None:
+    """Worst peak-to-trough loss of a return series, or ``None`` when it is empty.
+
+    The initial NAV is part of the wealth path, the same convention the portfolio
+    block uses: without it a loss on the first invested day becomes the starting
+    high-water mark and the drawdown reads as zero.
+    """
+
+    if returns is None or len(returns) == 0:
+        return None
+    wealth = (1.0 + returns).cumprod().reset_index(drop=True)
+    wealth = pd.concat([pd.Series([1.0]), wealth], ignore_index=True)
+    return float((wealth / wealth.cummax() - 1.0).min())
 
 
 def _invalid(reason: str, *, metrics: Mapping[str, Any] | None = None) -> SearchEvaluation:
