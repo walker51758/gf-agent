@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -22,6 +22,15 @@ class CandidateProposer(Protocol):
 # inside the prompt because the cache is checked against it before a run: a name
 # offered here that the cache cannot load turns a legal proposal into a
 # missing-file error after credits have been spent.
+#
+# These are *defaults*, not the whole story.  They were the only vocabulary the
+# prompt ever carried, and they were wrong in both directions: narrower than the
+# executor (twenty direct fields, three financial tables) and wider than the
+# production cache (seven price files and no financial table at all).  The
+# search path therefore passes ``fields=`` -- the intersection the cache can
+# serve, built by ``strategy.search.field_catalog`` -- and these tuples remain
+# for callers that have no cache to inspect, such as the mining loop's tests and
+# ``GFMiningLoop`` run against the data machine.
 PRICE_VOLUME_FIELDS = (
     "adjclose",
     "adjopen",
@@ -49,6 +58,23 @@ PROMPT_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
+def prompt_fields(family: str, fields: object = None) -> tuple[str, ...]:
+    """The field list one prompt should show.
+
+    ``fields`` is what the caller's cache can serve.  It may be given as a
+    sequence (already family-specific) or as a mapping from family to sequence
+    (the shape a cache report naturally takes).  ``None`` keeps the historical
+    behaviour and returns the default tuple, which is the case for a caller with
+    no cache in hand.
+    """
+
+    if fields is None:
+        return PROMPT_FIELDS[family]
+    if isinstance(fields, Mapping):
+        return tuple(str(name) for name in fields.get(family, ()))
+    return tuple(str(name) for name in fields)
+
+
 class RDAGentDSLProposer:
     """Use RD-Agent's configured API backend to propose safe remote DSL factors."""
 
@@ -59,13 +85,28 @@ class RDAGentDSLProposer:
             api_backend = APIBackend()
         self.api_backend = api_backend
 
-    def propose(self, family: str, feedback: str | None = None) -> list[FactorCandidate]:
+    def propose(
+        self,
+        family: str,
+        feedback: str | None = None,
+        *,
+        fields: object = None,
+    ) -> list[FactorCandidate]:
         if family not in PROMPT_FIELDS:
             raise ValueError(f"Unsupported family: {family}")
-        fields = ", ".join(PROMPT_FIELDS[family])
+        offered = prompt_fields(family, fields)
+        if not offered:
+            # Refusing here is the point of passing the cache in: a prompt with
+            # no field list produces expressions that cannot be evaluated, and
+            # the caller has to hear that from the proposer rather than from a
+            # pyarrow error four layers down.
+            raise ValueError(
+                f"the cache serves no {family} field; there is nothing this family's prompt could ask for"
+            )
+        fields_text = ", ".join(offered)
         user_prompt = f"""
 Propose 1-3 causal China A-share {family} factor candidates.
-Available fields: {fields}.
+Available fields: {fields_text}.
 Safe operators, one group per line:
 {describe_operators()}
 plus numeric arithmetic +, -, *, /, ** and parentheses. Windows and shifts must

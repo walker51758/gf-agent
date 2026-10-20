@@ -697,23 +697,44 @@ class IntuitionAgent:
         return tuple(drafts)
 
 
-def judge_backend(backend: Any, *, temperature: float = 0.2) -> Callable[..., str]:
-    """Wrap a backend so ``NoveltyAgent`` can call ``create(user_prompt=..., system_prompt=...)``.
+class JudgeClient:
+    """The judge's client: callable, and with the ``create`` the agent calls.
 
-    The judge runs at 0.2 (plan 4.4): novelty is a classification, and the same
-    pair should get the same verdict twice.
+    ``NoveltyAgent.judge`` calls ``self.client.create(user_prompt=...,
+    system_prompt=...)`` and passes no temperature.  A bare function satisfies
+    the first half of that and not the second, and the failure is silent in the
+    worst possible direction: ``AttributeError`` is caught by the agent's
+    fail-closed handler and every draft is then recorded as a duplicate.  So the
+    object is both -- ``__call__`` for a caller that wants a plain function,
+    ``create`` for the agent -- and the temperature travels on both paths.
     """
 
-    adapter = _ClientAdapter(backend)
+    def __init__(self, adapter: "_ClientAdapter", temperature: float) -> None:
+        self._adapter = adapter
+        self.temperature = float(temperature)
 
-    def create(*, user_prompt: str, system_prompt: str) -> str:
-        return adapter.create(
+    def create(self, *, user_prompt: str, system_prompt: str) -> str:
+        return self._adapter.create(
             user_prompt=user_prompt,
             system_prompt=system_prompt,
-            temperature=temperature,
+            temperature=self.temperature,
         )
 
-    return create
+    def __call__(self, *, user_prompt: str, system_prompt: str) -> str:
+        return self.create(user_prompt=user_prompt, system_prompt=system_prompt)
+
+
+def judge_backend(backend: Any, *, temperature: float = 0.2) -> JudgeClient:
+    """Wrap a backend so ``NoveltyAgent`` can judge at a fixed temperature.
+
+    The judge runs at 0.2 (plan 4.4): novelty is a classification, and the same
+    pair should get the same verdict twice.  This is the only construction that
+    carries that number -- ``NoveltyAgent.judge`` itself never passes a
+    temperature, so a client built any other way runs the judge at whatever the
+    backend's default is and the verdict moves between two identical pairs.
+    """
+
+    return JudgeClient(_ClientAdapter(backend), temperature)
 
 
 def dumps_drafts(drafts: Sequence[Any]) -> str:

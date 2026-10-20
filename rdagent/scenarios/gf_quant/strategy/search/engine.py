@@ -397,6 +397,7 @@ class SearchEngine:
         c_puct: float = DEFAULT_C_PUCT,
         q_scale: float = DEFAULT_Q_SCALE,
         terminal_after_failures: int = DEFAULT_TERMINAL_AFTER_FAILURES,
+        rebalance_frequency: str = "monthly",
     ) -> None:
         self.evaluate = evaluate
         self.proposals = proposals
@@ -407,6 +408,11 @@ class SearchEngine:
         self.seed = int(seed)
         self.c_puct = float(c_puct)
         self.q_scale = float(q_scale)
+        # The run-level cadence.  A node may name its own; this is what applies
+        # when neither the proposal nor the parent does, and it is recorded on
+        # every node it reaches so a reader never has to walk the tree upwards
+        # to learn how often a node traded.
+        self.rebalance_frequency = str(rebalance_frequency)
         if self.q_scale <= 0:
             raise ValueError("q_scale must be positive; tanh(own_q / s) needs a finite s")
         self.terminal_after_failures = max(1, int(terminal_after_failures))
@@ -434,6 +440,11 @@ class SearchEngine:
             backtest=BacktestSpec(),
             signal=node.signal,
             gating=node.gating,
+            # The node's own cadence, or ``None`` for "the runtime's own".  It
+            # reaches the evaluator through the candidate because that is where
+            # the decision calendar is built; a node measured at one cadence must
+            # never be re-measured at another and keep the first number.
+            rebalance_frequency=node.rebalance_frequency,
         )
 
     def _node_operators(self, node: TreeNode) -> tuple[str, ...]:
@@ -537,6 +548,7 @@ class SearchEngine:
 
     def _child(self, parent: TreeNode, proposal: Proposition, *, prior: float) -> TreeNode:
         node_id = self._new_node_id()
+        frequency = proposal.rebalance_frequency or parent.rebalance_frequency or self.rebalance_frequency
         node = TreeNode(
             node_id=node_id,
             path=tuple([*parent.path, proposal.label]),
@@ -550,13 +562,18 @@ class SearchEngine:
                 gating=proposal.gating,
                 composition=proposal.composition,
                 universe=self.universe,
+                rebalance_frequency=proposal.rebalance_frequency,
             ),
             depth=parent.depth + 1,
             parent=parent.node_id,
             factor_stats=dict(proposal.factor_stats),
             provenance=dict(proposal.provenance),
             intuition=None if proposal.intuition is None else dict(proposal.intuition),
-            rebalance_frequency=proposal.rebalance_frequency,
+            # A proposal that names a cadence owns it; otherwise the parent's
+            # cadence carries, and the run's own is the last resort.  The
+            # resolved value is written on the node so the report never has to
+            # re-derive it from the tree above.
+            rebalance_frequency=frequency,
             node_kind=proposal.kind,
         )
         self.nodes[node_id] = node

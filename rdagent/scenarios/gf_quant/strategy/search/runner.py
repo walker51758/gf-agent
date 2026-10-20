@@ -52,8 +52,13 @@ import pandas as pd
 from rdagent.scenarios.gf_quant.operator_usage import registry_operator_usage
 from rdagent.scenarios.gf_quant.strategy.candidate import BacktestSpec
 from rdagent.scenarios.gf_quant.strategy.search.actions import DEFAULT_RUN_SEED
+from rdagent.scenarios.gf_quant.strategy.search.agent_source import AgentProposalSource
 from rdagent.scenarios.gf_quant.strategy.search.budget import DEFAULT_TOTAL_CREDITS
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import SearchDataCache
+from rdagent.scenarios.gf_quant.strategy.search.factor_agent import (
+    DataValidationMiddleware,
+    FactorAgent,
+)
 from rdagent.scenarios.gf_quant.strategy.search.engine import (
     ProposalSource,
     SearchEngine,
@@ -68,6 +73,11 @@ from rdagent.scenarios.gf_quant.strategy.search.evaluator import (
 from rdagent.scenarios.gf_quant.strategy.search.factor_eval import (
     DEFAULT_EVALUATION_WINDOW,
     effective_window,
+)
+from rdagent.scenarios.gf_quant.strategy.search.field_catalog import (
+    FieldCatalog,
+    field_catalog,
+    render_prompt_block,
 )
 from rdagent.scenarios.gf_quant.strategy.search.journal import (
     EVENT_RUN_END,
@@ -169,6 +179,19 @@ class SearchRun:
     window_truncated: bool = False
     exit_reason: str = ""
     credits_unspent: int = 0
+    # What the factor prompt was allowed to name, and why every absent field was
+    # absent.  Reported rather than logged: "the cache serves 9 of the executor's
+    # 20 fields" is a fact a reader of the run's factor results needs.
+    field_catalog: FieldCatalog | None = None
+    # The four agents' own account of the run: the root round, every factor
+    # verdict with its Rank_IC beside its data-availability status, and every
+    # refused proposal with its reason.  ``None`` when the run used a source that
+    # has no such log (the declared source, or an injected test double).
+    agent_chain: Mapping[str, Any] | None = None
+    # The run-level cadence.  A node may name its own; this is what applies to
+    # the nodes that do not, and it is stated once for the whole run because the
+    # costs and the window are also run-level.
+    rebalance_frequency: str = "monthly"
 
 
 def build_action_generator(
@@ -273,15 +296,22 @@ def build_local_proposal_chain(
     work_dir: str | Path,
     factor_registry: Any | None = None,
     window: tuple[str, str] | None = None,
-) -> tuple[Any, Any, Any, list[str]]:
+) -> tuple[Any, Any, Any, list[str], FieldCatalog]:
     """Assemble the local factor-proposal chain: proposer + RankIC gate + registry.
 
-    Returns ``(proposer, factor_service, registry, notes)``.  Every collaborator
-    is the existing one -- ``RDAGentDSLProposer`` for proposals,
+    Returns ``(proposer, factor_service, registry, notes, catalog)``.  Every
+    collaborator is the existing one -- ``RDAGentDSLProposer`` for proposals,
     ``FactorAcceptanceService`` for the gate, ``FactorRegistry`` for accepted
     records -- with only the evaluator swapped from remote to local.  A missing
     API credential is reported as a note and yields no proposer rather than an
     exception, because the registry-only action space still runs.
+
+    The fifth return value is the field catalogue: the executor's vocabulary
+    intersected with what this cache holds.  It is built here, once, because the
+    prompt (the factor agent) and the pre-flight check (the validation
+    middleware) have to agree on it -- two constructions of the same intersection
+    would drift, and the drift would show up as a proposal that the prompt
+    allowed and the screen refused.
     """
 
     from rdagent.scenarios.gf_quant import gate_policy
@@ -292,13 +322,25 @@ def build_local_proposal_chain(
         settings_for_cache,
         verify_cache_layout,
     )
+    from rdagent.scenarios.gf_quant.strategy.search.field_catalog import field_catalog
 
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
     notes: list[str] = []
     layout = verify_cache_layout(cache.root)
+    catalog = field_catalog(cache.root)
     if layout["missing_prompted"]:
         notes.append("cache lacks prompted fields: " + ", ".join(layout["missing_prompted"]))
+    if catalog.absent:
+        notes.append(
+            "fields the executor accepts but this cache cannot serve: "
+            + ", ".join(sorted(catalog.absent))
+        )
+    notes.append(
+        f"factor prompt vocabulary: {len(catalog.all_fields())} field(s) "
+        f"({len(catalog.direct)} direct, {len(catalog.financial_fields)} financial), "
+        f"source {catalog.vocabulary_source}"
+    )
     settings = settings_for_cache(cache, window=window or DEFAULT_EVALUATION_WINDOW)
     notes.append(f"local RankIC window {settings.start}..{settings.end}")
     evaluator = LocalRankICFactorEvaluator(
@@ -332,7 +374,7 @@ def build_local_proposal_chain(
     except Exception as error:
         notes.append(f"factor proposer unavailable: {type(error).__name__}: {error}")
         proposer = None
-    return proposer, service, registry, notes
+    return proposer, service, registry, notes, catalog
 
 
 def build_strategy_context_factory(
@@ -500,6 +542,129 @@ class DeclaredProposalSource:
         return proposals
 
 
+def _resolve_agent_backend() -> Any | None:
+    """The repository's LLM backend for the four agents, or ``None``.
+
+    Configuration goes through ``configure_gf_llm_backend`` -- the same entry
+    point the two GF loops and the factor proposer use -- so there is one
+    settings path rather than a fourth.  A missing credential is ``None`` and the
+    caller records it: a run with no model has no intuition, and inventing one is
+    the failure this returns instead of.
+    """
+
+    from rdagent.app.gf_rd_loop.conf import configure_gf_llm_backend
+
+    configure_gf_llm_backend()
+    try:
+        from rdagent.oai.llm_utils import APIBackend
+
+        return APIBackend()
+    except Exception as error:  # noqa: BLE001 - reported by the caller as a note
+        warnings.warn(f"LLM backend unavailable for the agent chain: {type(error).__name__}: {error}", stacklevel=2)
+        return None
+
+
+def build_agent_proposal_source(
+    *,
+    factor_agent: Any | None,
+    strategy_engine: Any | None,
+    context_factory: Any | None,
+    run_frequency: str,
+    directions: Mapping[str, int],
+    backend: Any | None = None,
+    memory_path: str | Path | None = None,
+    families: Sequence[Any] | None = None,
+    data_families: Sequence[Mapping[str, Any]] | None = None,
+    count: int = 5,
+    run_id: str = "",
+    notes: list[str] | None = None,
+    field_catalog: Any | None = None,
+) -> tuple[Any, list[str]]:
+    """Wire the four agents into one :class:`AgentProposalSource`.
+
+    The intuition agent and the novelty agent are built here, and so is the
+    judge client -- **through** :func:`intuition.judge_backend`, which is the
+    only construction that carries the 0.2 temperature the plan asks for
+    (4.4).  ``NoveltyAgent.judge`` calls ``client.create`` without a temperature
+    argument, so a client wrapped any other way would silently run the judge at
+    the generation temperature and the duplicate verdict would move between two
+    identical pairs.
+
+    ``backend`` is the repository's ``APIBackend``.  ``None`` means the run has
+    no model at all, and the source comes back with no agents and a note saying
+    so -- it never falls back to a canned intuition or to the declared panels.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.intuition import (
+        IntuitionAgent,
+        judge_backend,
+        load_data_families,
+    )
+    from rdagent.scenarios.gf_quant.strategy.search.novelty import IntuitionMemory, NoveltyAgent
+    from rdagent.scenarios.gf_quant.strategy.search.intuition_taxonomy import MECHANISM_FAMILIES
+
+    note_list = list(notes or [])
+    if backend is None:
+        note_list.append("no LLM backend: the intuition, novelty and strategy agents are not wired")
+        source = AgentProposalSource(
+            intuition_agent=None,
+            novelty_agent=None,
+            factor_agent=factor_agent,
+            strategy_engine=None,
+            context_factory=context_factory,
+            run_frequency=run_frequency,
+            directions=directions,
+            notes=note_list,
+            field_catalog=field_catalog,
+        )
+        return source, note_list
+
+    resolved_families = tuple(MECHANISM_FAMILIES if families is None else families)
+    resolved_data = tuple(load_data_families() if data_families is None else data_families)
+    intuition_agent = IntuitionAgent(
+        backend=backend,
+        families=resolved_families,
+        data_families=resolved_data,
+        count=int(count),
+    )
+    memory = IntuitionMemory(memory_path)
+    novelty_agent = NoveltyAgent(
+        memory,
+        client=judge_backend(backend),
+        regenerate=None,  # replaced below: the rewrite needs the slot's steer
+        run_id=run_id,
+        families=resolved_families,
+    )
+    # The rewrite goes through the same agent and the same temperature, and it is
+    # given the rejected slot rather than the whole batch: the plan's word is
+    # 改道 for one slot, and a batch rewrite would spend the same call to move
+    # every duplicate at once.
+    novelty_agent.regenerate = lambda draft: intuition_agent.rewrite(  # type: ignore[assignment]
+        [(0, draft)],
+        history=memory.recent_history(),
+        taken=sorted({tag for tag in draft.mechanism_tags}),
+    )
+    source = AgentProposalSource(
+        intuition_agent=intuition_agent,
+        novelty_agent=novelty_agent,
+        factor_agent=factor_agent,
+        strategy_engine=strategy_engine,
+        context_factory=context_factory,
+        run_frequency=run_frequency,
+        directions=directions,
+        notes=note_list,
+        field_catalog=field_catalog,
+    )
+    note_list.append(
+        f"agent chain wired: intuition ({count} drafts/round) -> novelty (temp 0.2) -> factor -> strategy"
+    )
+    if factor_agent is None:
+        note_list.append("factor agent is not wired: roots cannot become factor sets")
+    if strategy_engine is None or context_factory is None:
+        note_list.append("strategy agent is not wired: leaves keep their factor set and gain no strategy")
+    return source, note_list
+
+
 def run_search(
     *,
     cache: SearchDataCache | None = None,
@@ -526,6 +691,10 @@ def run_search(
     root_count: int = 5,
     q_scale: float = 0.05,
     c_puct: float = 1.0,
+    agent_chain: bool = True,
+    agent_backend: Any | None = None,
+    context_factory: Any | None = None,
+    memory_path: str | Path | None = None,
 ) -> SearchRun:
     """Assemble and run one search, persisting the tree to the sidecar.
 
@@ -537,10 +706,18 @@ def run_search(
     the parameter exists to remove.
 
     ``proposals`` is the new loop's only source of candidates.  When it is
-    ``None`` the run assembles :class:`DeclaredProposalSource` over the declared
-    panels, which searches the cached factor set without an LLM.  An M2 caller
-    passes the agent-backed source instead; there is no path here that falls back
-    to the old ``ActionGenerator``.
+    ``None`` the run assembles the four-agent chain described in
+    :mod:`agent_source` -- intuition, then novelty, then factor, then strategy --
+    and falls back to :class:`DeclaredProposalSource` only when there is no model
+    backend to run it with, saying so in the notes.  ``agent_chain=False`` is the
+    M1 behaviour and exists for callers that are testing the search loop itself
+    rather than the proposal layer; it is an argument of this function, not a
+    runtime switch inside a module.
+
+    ``agent_backend`` is injected for a test and resolved from the repository's
+    own configuration in production (:func:`_resolve_agent_backend`).  A
+    freshly generated tree never mixes the two paths in one run: the source is
+    chosen once, before the engine exists.
 
     ``continue_existing`` loads an existing sidecar (version 1 or 2) and
     continues it; the tree statistics accumulate while the credit budget
@@ -604,9 +781,10 @@ def run_search(
         )
     else:
         notes.append(f"evaluation window {start}..{end} (fully covered by the cache)")
+    catalog: FieldCatalog = field_catalog(search_cache.root)
     if proposer is None or factor_service is None:
         if auto_wire_proposals:
-            proposer, factor_service, factor_registry, chain_notes = build_local_proposal_chain(
+            proposer, factor_service, factor_registry, chain_notes, catalog = build_local_proposal_chain(
                 cache=search_cache,
                 work_dir=work,
                 factor_registry=factor_registry,
@@ -622,12 +800,62 @@ def run_search(
         strategy_engine = build_strategy_engine()
         if strategy_engine is None:
             notes.append("strategy proposal engine unavailable")
-    if proposals is None:
-        proposals = DeclaredProposalSource(factor_names=resolved_names, seed_count=root_count)
-        notes.append(
-            "proposal source: declared factor sets (M1 has no agent-backed source; "
-            "M2 attaches the five agents behind the same protocol)"
+    if context_factory is None:
+        # The strategy engine's prompt vocabulary comes from a context object
+        # built out of the node.  Constructing it here rather than inside the
+        # agent keeps the engine reusable -- it does not know the search exists.
+        context_factory = build_strategy_context_factory(
+            directions=all_directions,
+            evaluation_start=effective_start,
+            evaluation_end=effective_end,
         )
+    run_id = f"search_{uuid.uuid4().hex[:12]}"
+    if proposals is None:
+        if agent_chain:
+            backend_object = agent_backend if agent_backend is not None else _resolve_agent_backend()
+            if backend_object is None:
+                notes.append("no LLM backend: the four-agent root chain cannot produce roots")
+                proposals = DeclaredProposalSource(factor_names=resolved_names, seed_count=root_count)
+                notes.append("proposal source: declared factor sets (the agent chain found no backend)")
+            else:
+                factor_agent = FactorAgent(backend=backend_object, catalog=catalog)
+                if factor_service is not None:
+                    factor_agent.validation = DataValidationMiddleware(  # type: ignore[attr-defined]
+                        catalog=catalog, service=factor_service
+                    )
+                proposals, agent_notes = build_agent_proposal_source(
+                    factor_agent=factor_agent,
+                    strategy_engine=strategy_engine,
+                    context_factory=context_factory,
+                    run_frequency=rebalance_frequency,
+                    directions=all_directions,
+                    backend=backend_object,
+                    memory_path=memory_path,
+                    count=root_count,
+                    run_id=run_id,
+                    notes=notes,
+                    field_catalog=catalog,
+                )
+                notes.extend(agent_notes)
+                # The round happens here, once, rather than inside
+                # ``seed_roots``: the report has to say what the round produced
+                # even when nothing survives it, and a round deferred into the
+                # engine would be invisible in a run that never got that far.
+                root_round = proposals.produce_round()
+                if not root_round.selected:
+                    notes.append(
+                        "root round produced no usable intuition: "
+                        + (root_round.error or "every slot stayed duplicate after its rewrite")
+                    )
+                else:
+                    from rdagent.scenarios.gf_quant.strategy.search.novelty import mark_selected
+
+                    if getattr(proposals, "novelty_agent", None) is not None:
+                        marked = mark_selected(proposals.novelty_agent.memory, root_round.selected)
+                        root_round.selected = tuple(marked)
+        else:
+            proposals = DeclaredProposalSource(factor_names=resolved_names, seed_count=root_count)
+            notes.append("proposal source: declared factor sets (the agent chain is switched off)")
     if proposer is None or factor_service is None:
         notes.append(
             "factor proposal engines not wired: factor evaluation runs without new "
@@ -650,6 +878,7 @@ def run_search(
         seed=seed,
         q_scale=q_scale,
         c_puct=c_puct,
+        rebalance_frequency=rebalance_frequency,
     )
     journal = (
         EventJournal(journal_path(sidecar_dir), run_id=run_id)
@@ -746,10 +975,12 @@ def run_search(
         evaluator=local,
         warnings=notes,
         llm_proposal_rounds=getattr(proposer, "rounds", 0) if proposer is not None else 0,
-        strategy_proposal_rounds=0,
-        factor_candidates_evaluated=0 if factor_service is None else int(factor_service.attempts),
+        strategy_proposal_rounds=_agent_calls(proposals, "strategy_propose"),
+        factor_candidates_evaluated=len(_agent_log(proposals).factor_scored)
+        if _agent_log(proposals) is not None
+        else (0 if factor_service is None else int(factor_service.attempts)),
         factors_accepted=tuple(accepted_factor_names),
-        proposal_notes=(),
+        proposal_notes=tuple(notes),
         factor_operator_usage=factor_operator_usage,
         journal_path=journal_path(sidecar_dir) if journal_enabled else None,
         stopped=result.stopped,
@@ -760,7 +991,23 @@ def run_search(
         window_truncated=truncated,
         exit_reason=result.exit_reason,
         credits_unspent=result.credits_unspent,
+        field_catalog=catalog,
+        agent_chain=_agent_log(proposals).as_payload() if _agent_log(proposals) is not None else None,
+        rebalance_frequency=rebalance_frequency,
     )
+
+
+def _agent_log(proposals: Any) -> Any | None:
+    """The agent chain's log, when the source has one."""
+
+    return getattr(proposals, "log", None)
+
+
+def _agent_calls(proposals: Any, name: str) -> int:
+    log = _agent_log(proposals)
+    if log is None:
+        return 0
+    return int(log.calls.get(name, 0))
 
 
 def _restore_tree(state: Any, freshness: TreeNode) -> TreeNode:
@@ -844,7 +1091,162 @@ def best_configuration(run: SearchRun, *, policy: StrategyAcceptancePolicy | Non
             "effective_end": run.effective_evaluation_end,
             "truncated": run.window_truncated,
         },
+        # Plan 5.1: the report shows the intuition's own words and the factor
+        # statistics, and the cadence the strategy chose.  The intuition travels
+        # whole -- a summary would lose the mechanism sentence the branch was
+        # actually about.
+        "intuition": dict(best.intuition or {}),
+        "factor_stats": dict(best.factor_stats or {}),
+        "rebalance_frequency": best.rebalance_frequency or run.rebalance_frequency,
+        "rebalance_frequency_source": (
+            "strategy" if (best.provenance or {}).get("layer") == "strategy" else "inherited"
+        ),
     }
+
+
+def run_report(run: SearchRun, *, policy: StrategyAcceptancePolicy | None = None) -> dict[str, Any]:
+    """Every leaf, grouped by the intuition branch it belongs to (plan M4's shape).
+
+    The M2b acceptance items are the reason this exists before M4: a run has to
+    be able to say which intuition produced which roots, how many factors each
+    root carried, whether those factors were data-available or merely
+    computable, and what cadence each strategy chose.  Ranking is deliberately
+    absent -- the plan defers final selection, and a report that ranked here
+    would answer a question nobody asked while hiding the ones that were asked.
+
+    Three separations are preserved:
+
+    * a factor's ``data_available`` status and its ``rank_ic`` are two columns,
+      never one verdict.  A factor with a real cross-section and a near-zero
+      RankIC is reported as data-available, and the report says so in words;
+    * a node's ``measurement_valid`` and its ``gate_passed`` are two columns,
+      because a thin sample and a failed policy are different facts;
+    * the effective window is stated beside the requested one, so no number in
+      the report is read as covering a period the cache does not hold.
+    """
+
+    gate = policy or StrategyAcceptancePolicy()
+    leaves: list[dict[str, Any]] = []
+    for node in run.result.nodes:
+        if node.children:
+            continue
+        metrics = dict(node.metrics or run.result.metrics_by_node.get(node.node_id, {}))
+        passed: bool | None = None
+        failures: list[str] = list(node.gate_failures)
+        if metrics:
+            candidate = _candidate_for_node(run, node)
+            passed, derived = gate.check(metrics, candidate)
+            failures = list(derived)
+        leaves.append(
+            {
+                "node_id": node.node_id,
+                "parent": node.parent,
+                "depth": node.depth,
+                "kind": node.node_kind,
+                "factor_names": list(node.factor_names),
+                "factor_count": len(node.factor_names),
+                "factor_stats": dict(node.factor_stats or {}),
+                "data_available": all(
+                    bool(stats.get("data_available"))
+                    for stats in (node.factor_stats or {}).values()
+                )
+                if node.factor_stats
+                else None,
+                "intuition_id": (node.intuition or {}).get("intuition_id"),
+                "intuition_title": (node.intuition or {}).get("title"),
+                "own_q": node.own_q,
+                "measurement_valid": node.measurement_valid,
+                "gate_passed": bool(node.gate_passed),
+                "gate_rederived_passed": passed,
+                "gate_failures": failures,
+                "rebalance_frequency": node.rebalance_frequency or run.rebalance_frequency,
+                "evaluated": node.evaluated,
+                "error": node.error,
+                "terminal": node.terminal,
+            }
+        )
+
+    branches: dict[str, dict[str, Any]] = {}
+    root = _root_of(run)
+    if root is not None:
+        for label, child_id in root.children.items():
+            child = next((node for node in run.result.nodes if node.node_id == child_id), None)
+            intuition = (child.intuition or {}) if child is not None else {}
+            key = str(intuition.get("intuition_id") or label)
+            branches.setdefault(
+                key,
+                {
+                    "intuition": intuition,
+                    "root_label": label,
+                    "root_node": child_id,
+                    "nodes": [],
+                },
+            )
+    for leaf in leaves:
+        key = str(leaf["intuition_id"] or "")
+        if key and key in branches:
+            branches[key]["nodes"].append(leaf)
+
+    return {
+        "run_id": run.run_id,
+        "evaluation_window": {
+            "requested_start": run.evaluation_start,
+            "requested_end": run.evaluation_end,
+            "effective_start": run.effective_evaluation_start,
+            "effective_end": run.effective_evaluation_end,
+            "truncated": run.window_truncated,
+            "statement": (
+                "every Q, RankIC and gate verdict below describes the effective window; "
+                "the requested window is what the run asked for"
+            ),
+        },
+        "rebalance_frequency": run.rebalance_frequency,
+        "field_catalog": None if run.field_catalog is None else run.field_catalog.as_payload(),
+        "field_prompt_block": None
+        if run.field_catalog is None
+        else render_prompt_block(run.field_catalog),
+        "factor_screening": {
+            "rule": "data availability only; Rank_IC and Rank_ICIR are reported and never screened on",
+            "scored": [] if run.agent_chain is None else run.agent_chain.get("factor_scored", []),
+        },
+        "agent_chain": dict(run.agent_chain or {}),
+        "branches": branches,
+        "leaves": leaves,
+        "credits": run.result.ledger.as_payload(),
+        "exit_reason": run.result.exit_reason,
+        "notes": list(run.warnings),
+    }
+
+
+def _candidate_for_node(run: SearchRun, node: TreeNode) -> Any:
+    """The node's configuration as the gate expects to see it.
+
+    The gate re-derivation needs the candidate's own backtest spec and signal;
+    rebuilding it here from the node rather than re-reading the tree keeps the
+    report read-only.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.candidate import StrategyCandidate
+
+    return StrategyCandidate(
+        name=f"report_{node.node_id}",
+        universe="csi_all",
+        composition=node.composition,
+        factor_names=node.factor_names,
+        rule="cross-sectional rank blend",
+        hypothesis="report",
+        backtest=BacktestSpec(),
+        signal=node.signal,
+        gating=node.gating,
+        rebalance_frequency=node.rebalance_frequency,
+    )
+
+
+def _root_of(run: SearchRun) -> TreeNode | None:
+    for node in run.result.nodes:
+        if node.parent is None:
+            return node
+    return None
 
 
 def register_best(

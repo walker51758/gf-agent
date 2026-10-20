@@ -1,0 +1,478 @@
+"""The factor agent: one intuition in, one complete factor set out.
+
+This is the second link of the root chain (intuition -> novelty -> factor ->
+strategy).  It replaces nothing: :class:`~rdagent.scenarios.gf_quant.mining.RDAGentDSLProposer`
+still owns the prompt shape and the transport, and the acceptance chain still
+gates what comes back.  What is new is *what the agent is asked for* and *what it
+is checked against before a credit is spent*.
+
+**The prompt carries the executor's field vocabulary, filtered by the cache.**
+:mod:`field_catalog` answers "what may an expression name in this run", and the
+prompt is rendered from that answer.  A field the cache cannot serve is not
+offered, so a proposal that comes back is at least addressable.
+
+**Data validation only.**  A candidate is screened for three things before it
+reaches the acceptance service: the expression parses under the worker's own
+``SafeExpression``, every field it names is one this run may use, and the
+evaluation actually produced a number.  Nothing here looks at Rank_IC.  RankIC
+and ICIR are computed by the evaluator and written onto the node, and they take
+no part in the decision -- plan 5.1: 「因子只做数据校验；RankIC/ICIR 计算并写入节点，
+不参与筛选」.  A factor with a real cross-section and a RankIC of 0.001 is data
+available, and that is the only claim the status makes.
+
+**One to six factors per intuition.**  A root is one intuition, not one factor:
+the agent is asked for the whole set that expresses the mechanism, may choose a
+single factor when the mechanism is one effect, and is bounded above by the
+search's own ``MAX_FACTORS``.  The lower bound is one because a zero-factor
+configuration has no signal to compute.
+
+**No padding, no substitution.**  If the agent returns two usable factors for a
+root, the root carries two.  If it returns none, the root has no factor set and
+the caller records why -- it does not borrow a factor from another root or fall
+back to a declared panel.  The declared panels are still what a node is
+*evaluated* on when it carries a declared name; that path is
+:class:`DeclaredFactorFeeder`, and it is labelled as such in the proposal's
+provenance so the report can tell an agent factor from a declared one.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Mapping, Sequence
+
+from rdagent.log import rdagent_logger as logger
+from rdagent.scenarios.gf_quant.conf import FACTOR_PROPOSAL_LOGGER_TAG
+from rdagent.scenarios.gf_quant.developer.coder import describe_operators
+from rdagent.scenarios.gf_quant.strategy.search.field_catalog import (
+    FieldCatalog,
+    render_prompt_block,
+)
+
+# A root's factor set is bounded by the search's own ceiling.  Imported rather
+# than repeated so the two cannot drift; the circular import is avoided by
+# reading it lazily inside :func:`factor_bounds`.
+MAX_FACTORS_PER_ROOT = 6
+MIN_FACTORS_PER_ROOT = 1
+
+#: An identifier that is not followed by ``(`` -- a field reference rather than
+#: an operator call.  The lookahead is evaluated at the position *after* the
+#: token, so it has to tolerate the whitespace an expression may carry between a
+#: field and something else; ``\s*(?!\()`` consumes the whitespace and then
+#: asserts, which is the order that makes ``ts_mean( amount , 20)`` report
+#: ``amount`` as a field and ``ts_mean`` as an operator.
+_IDENTIFIER = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b\s*(?!\()")
+
+#: Evaluation temperature for factor proposals.  Colder than the intuition
+#: agent's 1.2: the mechanism is already fixed by the intuition, and what is
+#: wanted here is a careful expression rather than a new idea.
+FACTOR_TEMPERATURE_NOTE = "factor proposals reuse the repository's own proposal tag"
+
+
+@dataclass(frozen=True)
+class FactorDraft:
+    """One proposed factor, before the acceptance chain sees it."""
+
+    name: str
+    family: str
+    expression: str
+    hypothesis: str = ""
+    intuition_id: str = ""
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "family": self.family,
+            "expression": self.expression,
+            "hypothesis": self.hypothesis,
+            "intuition_id": self.intuition_id,
+        }
+
+
+@dataclass(frozen=True)
+class FactorVerdict:
+    """What data validation decided about one draft, and why.
+
+    ``status`` is one of the three below and nothing else.  ``available`` is the
+    only passing value, and it means *the factor computes on this cache*; it is
+    not a statement about whether the factor predicts returns.
+    """
+
+    draft: FactorDraft
+    status: str
+    reason: str = ""
+    metrics: Mapping[str, Any] = field(default_factory=dict)
+
+    AVAILABLE = "data_available"
+    UNPARSEABLE = "expression_unparseable"
+    FIELD_UNAVAILABLE = "field_not_in_cache"
+    NOT_REGISTERED = "not_registered"
+    NOT_EVALUATED = "evaluation_failed"
+
+    @property
+    def available(self) -> bool:
+        return self.status == self.AVAILABLE
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "name": self.draft.name,
+            "expression": self.draft.expression,
+            "family": self.draft.family,
+            "status": self.status,
+            "reason": self.reason,
+            "data_available": self.available,
+            "rank_ic": _metric(self.metrics, "Rank_IC", "rank_ic"),
+            "rank_icir": _metric(self.metrics, "Rank_ICIR", "rank_icir"),
+        }
+
+
+def _metric(metrics: Mapping[str, Any], *names: str) -> float | None:
+    for name in names:
+        value = metrics.get(name)
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if number == number else None  # NaN is not a reading
+    return None
+
+
+def fields_in(expression: str) -> tuple[str, ...]:
+    """Every identifier an expression references, sorted and de-duplicated.
+
+    A name immediately followed by ``(`` is an operator, not a field.  This is a
+    vocabulary check, not a parse: the parse is the worker's ``SafeExpression``,
+    which the evaluation path already runs.  Doing the cheap check first lets a
+    draft that names an absent field be rejected with *that* reason rather than
+    with the evaluator's missing-file error four layers down.
+    """
+
+    names = set()
+    for match in _IDENTIFIER.finditer(expression or ""):
+        token = match.group(1)
+        if token in {"and", "or", "not", "if", "else", "True", "False", "None"}:
+            continue
+        names.add(token)
+    return tuple(sorted(names))
+
+
+def unavailable_fields(expression: str, catalog: FieldCatalog) -> tuple[str, ...]:
+    """The fields this expression names that this run cannot serve."""
+
+    return tuple(name for name in fields_in(expression) if not catalog.allows(name))
+
+
+def factor_bounds(max_factors: int | None = None) -> tuple[int, int]:
+    """``(lower, upper)`` on a root's factor count, upper clamped to the tree's."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.tree import MAX_FACTORS
+
+    ceiling = MAX_FACTORS if max_factors is None else min(int(max_factors), MAX_FACTORS)
+    return MIN_FACTORS_PER_ROOT, ceiling
+
+
+# ---- the prompt -------------------------------------------------------------
+
+
+_SYSTEM = (
+    "You are the factor-expression component of an A-share quantitative research agent. "
+    "You turn one economic intuition into the smallest set of testable factor expressions "
+    "that expresses it. You never write Python code, never write a backtest, and never "
+    "claim a factor works. Return strict JSON."
+)
+
+
+def factor_prompt(
+    *,
+    intuition: Any,
+    catalog: FieldCatalog,
+    count_max: int = MAX_FACTORS_PER_ROOT,
+    feedback: str = "",
+    existing: Sequence[str] = (),
+) -> str:
+    """The prompt for one intuition's factor set.
+
+    The intuition is quoted whole -- mechanism, signal source, horizon, direction
+    and failure mode -- because the mechanism is what the factors have to
+    express; quoting only the title would let the agent optimize the wording.
+    """
+
+    tags = "/".join(getattr(intuition, "mechanism_tags", ()) or ())
+    parts = [
+        "把下面这一条 A 股经济直觉实现成因子表达式集合。\n",
+        f"标题：{getattr(intuition, 'title', '')}\n"
+        f"论点：{getattr(intuition, 'thesis', '')}\n"
+        f"机制：{getattr(intuition, 'mechanism', '')}\n"
+        f"机制标签：{tags}\n"
+        f"信号来源：{getattr(intuition, 'signal_source', '')}\n"
+        f"预期修正期：{getattr(intuition, 'signal_horizon_days', '')} 个交易日\n"
+        f"预期方向：{getattr(intuition, 'direction', '')}\n"
+        f"反证条件：{getattr(intuition, 'failure_mode', '')}\n",
+        "本机缓存实际可用的字段（只能引用这些，写别的字段整条会失败）：\n" + render_prompt_block(catalog),
+        "安全算子，每行一组：\n" + describe_operators(),
+        (
+            "表达式语法：只允许上面这些算子、字段名、数值字面量与 + - * / ** 和括号。"
+            "窗口与滞后必须是正整数常量，winsorize 的分位必须是 (0, 0.5) 内的常量。"
+            "财务字段按公告日对齐，是时点数据；季度口径的算子必须直接接收原始财务字段，"
+            "按报告期对齐，不要用交易日滞后去仿造同比环比。\n"
+        ),
+        (
+            f"要求：\n"
+            f"1. 给出 1 到 {count_max} 个因子，覆盖这条直觉的完整表达；"
+            "如果这条直觉本身只对应一个效应，就给 1 个，不要为了凑数拆分。\n"
+            "2. 每个因子的表达式必须只用到上面列出的字段。\n"
+            "3. 方向由前面的符号决定：如果你预期该指标越高未来收益越高，就写正值形式。\n"
+            "4. hypothesis 用一句话说明这个表达式捕捉了直觉里的哪一部分。\n"
+            "5. 不要写回测参数、不要写持有期、不要写成本。\n"
+        ),
+    ]
+    if existing:
+        parts.append("这些表达式已经被占用，不要重复：" + "；".join(existing[:12]) + "\n")
+    if feedback:
+        parts.append(f"上一版存在以下问题，请修正：\n{feedback}\n")
+    parts.append(
+        "\n返回 JSON 对象，键为 factors，每个元素包含 name、family（price_volume 或 fundamental）、"
+        "expression、hypothesis：\n"
+        '{"factors": [{"name": "inventory_turnover_gap", "family": "fundamental", '
+        '"expression": "YOY(income__revenue) - YOY(income__cost_of_goods_sold)", '
+        '"hypothesis": "营收增速快于成本增速时毛利率扩张"}]}'
+    )
+    return "\n".join(parts)
+
+
+def parse_factors(response: str, *, intuition_id: str = "") -> tuple[FactorDraft, ...]:
+    """Parse the agent's JSON into drafts, or raise.
+
+    Raising on a malformed batch is deliberate, as in the intuition layer: a
+    partial parse would leave the report unable to say whether the model offered
+    three factors or the parser ate one.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.intuition import IntuitionFormatError
+
+    text = (response or "").strip()
+    if not text:
+        raise IntuitionFormatError("empty factor response")
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL)
+    if fence is not None:
+        text = fence.group(1).strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise IntuitionFormatError(f"factor response is not JSON: {exc.msg}") from exc
+    if isinstance(payload, Mapping):
+        entries = None
+        for key in ("factors", "candidates", "items"):
+            if isinstance(payload.get(key), list):
+                entries = payload[key]
+                break
+        if entries is None:
+            raise IntuitionFormatError("factor response is an object without a factors array")
+    elif isinstance(payload, list):
+        entries = payload
+    else:
+        raise IntuitionFormatError("factor response is neither an object nor an array")
+    drafts: list[FactorDraft] = []
+    for index, item in enumerate(entries):
+        if not isinstance(item, Mapping):
+            raise IntuitionFormatError(f"factor #{index} is not a JSON object")
+        for key in ("name", "expression"):
+            if not isinstance(item.get(key), str) or not item[key].strip():
+                raise IntuitionFormatError(f"factor #{index} is missing {key}")
+        family = str(item.get("family") or "").strip() or "price_volume"
+        if family not in ("price_volume", "fundamental"):
+            raise IntuitionFormatError(f"factor #{index} has family {family!r}")
+        drafts.append(
+            FactorDraft(
+                name=str(item["name"]).strip(),
+                family=family,
+                expression=str(item["expression"]).strip(),
+                hypothesis=str(item.get("hypothesis") or "").strip(),
+                intuition_id=intuition_id,
+            )
+        )
+    if not drafts:
+        raise IntuitionFormatError("factor response contains no factors")
+    return tuple(drafts)
+
+
+class FactorAgent:
+    """Asks one intuition for a factor set, once.
+
+    One call, no retry on structure: the plan's retry budget belongs to the
+    intuition agent (4.4), and a factor set that cannot be parsed is recorded as
+    a root without factors.  Retrying would cost a model call without a rule
+    saying how many, which is how a round's cost becomes unbounded.
+    """
+
+    def __init__(
+        self,
+        *,
+        backend: Any,
+        catalog: FieldCatalog,
+        count_max: int = MAX_FACTORS_PER_ROOT,
+    ) -> None:
+        self.backend = backend
+        self.catalog = catalog
+        self.count_max = int(count_max)
+
+    def _create(self, *, user_prompt: str, system_prompt: str) -> str:
+        from rdagent.scenarios.gf_quant.strategy.search.intuition import _ClientAdapter
+
+        adapter = _ClientAdapter(self.backend)
+        return adapter.create(user_prompt=user_prompt, system_prompt=system_prompt)
+
+    def propose(
+        self,
+        intuition: Any,
+        *,
+        feedback: str = "",
+        existing: Sequence[str] = (),
+    ) -> tuple[FactorDraft, ...]:
+        """The factor set for one intuition; empty when the call or parse fails."""
+
+        prompt = factor_prompt(
+            intuition=intuition,
+            catalog=self.catalog,
+            count_max=self.count_max,
+            feedback=feedback,
+            existing=existing,
+        )
+        intuition_id = str(getattr(intuition, "intuition_id", "") or "")
+        try:
+            # The tag is the same one the repository's factor proposer uses, so
+            # whatever temperature the backend applies to factor proposals
+            # applies here too rather than being re-decided in this module.
+            with logger.tag(FACTOR_PROPOSAL_LOGGER_TAG):
+                response = self._create(user_prompt=prompt, system_prompt=_SYSTEM)
+            return parse_factors(response, intuition_id=intuition_id)
+        except Exception:  # noqa: BLE001 - a failed call is a root without factors
+            return ()
+
+
+# ---- data validation, and the RankIC passthrough ----------------------------
+
+
+class DataValidationMiddleware:
+    """Screen drafts for computability, then keep the metrics unread.
+
+    It wraps the acceptance service rather than replacing it: the service still
+    gates, still de-duplicates and still writes the registry row.  What this adds
+    is a *pre-flight* refusal with a named reason, so a draft naming an absent
+    field is reported as ``field_not_in_cache`` instead of as a pyarrow error
+    raised from inside the evaluator.
+
+    ``verdicts`` is the record the report reads, and it carries Rank_IC and
+    Rank_ICIR beside the status -- as measurements, not as a screen.  No branch in
+    this class reads either number to decide anything.
+    """
+
+    def __init__(self, *, catalog: FieldCatalog, service: Any) -> None:
+        self.catalog = catalog
+        self.service = service
+        self.verdicts: list[FactorVerdict] = []
+
+    def _parse(self, expression: str) -> str | None:
+        """The parser's complaint, or ``None`` when the expression parses."""
+
+        from rdagent.scenarios.gf_quant.strategy.search.factor_eval import load_factor_worker
+
+        try:
+            worker = load_factor_worker()
+            worker.SafeExpression(expression)
+        except Exception as error:  # noqa: BLE001 - the parser's refusal is the answer
+            return f"{type(error).__name__}: {error}"
+        return None
+
+    def process(self, draft: FactorDraft) -> FactorVerdict:
+        """Validate one draft and, if it computes, hand it to the gate."""
+
+        from rdagent.scenarios.gf_quant.service import FactorCandidate
+
+        absent = unavailable_fields(draft.expression, self.catalog)
+        if absent:
+            verdict = FactorVerdict(
+                draft=draft,
+                status=FactorVerdict.FIELD_UNAVAILABLE,
+                reason="字段不在本次缓存里：" + "、".join(absent),
+            )
+            self.verdicts.append(verdict)
+            return verdict
+        complaint = self._parse(draft.expression)
+        if complaint is not None:
+            verdict = FactorVerdict(
+                draft=draft,
+                status=FactorVerdict.UNPARSEABLE,
+                reason=complaint,
+            )
+            self.verdicts.append(verdict)
+            return verdict
+        try:
+            result = self.service.process(
+                FactorCandidate(
+                    name=draft.name,
+                    family=draft.family,
+                    expression=draft.expression,
+                    hypothesis=draft.hypothesis,
+                    metadata={
+                        "intuition_id": draft.intuition_id,
+                        # Says which screen produced the record.  A factor that
+                        # reached the registry through this path was screened for
+                        # data availability; the gate's own verdict is in
+                        # ``gate_failures`` and is not folded in here.
+                        "screened_by": "data_validation_middleware",
+                    },
+                )
+            )
+        except Exception as error:  # noqa: BLE001 - a failed evaluation is a verdict
+            verdict = FactorVerdict(
+                draft=draft,
+                status=FactorVerdict.NOT_EVALUATED,
+                reason=f"{type(error).__name__}: {error}",
+            )
+            self.verdicts.append(verdict)
+            return verdict
+        metrics = dict(result.record.metrics or {})
+        if not metrics:
+            verdict = FactorVerdict(
+                draft=draft,
+                status=FactorVerdict.NOT_EVALUATED,
+                reason="evaluation produced no metrics",
+                metrics={},
+            )
+            self.verdicts.append(verdict)
+            return verdict
+        # ``status`` on the record is the *gate's* verdict and is deliberately
+        # not read here: a rejected factor that still computes is data-available,
+        # and the plan wants those two facts kept apart.
+        verdict = FactorVerdict(
+            draft=draft,
+            status=FactorVerdict.AVAILABLE,
+            reason="",
+            metrics=metrics,
+        )
+        self.verdicts.append(verdict)
+        return verdict
+
+
+def settle_unaccounted(verdicts: Iterable[FactorVerdict], drafts: Sequence[FactorDraft]) -> None:
+    """Append a ``not_registered`` verdict for every draft with no verdict yet.
+
+    A slot the loop dropped without recording is the failure mode this guards:
+    the report would show fewer factors than the model produced with no reason
+    for the difference.
+    """
+
+    seen = {verdict.draft.name for verdict in verdicts}
+    for draft in drafts:
+        if draft.name not in seen:
+            verdicts.append(
+                FactorVerdict(
+                    draft=draft,
+                    status=FactorVerdict.NOT_REGISTERED,
+                    reason="dropped before the acceptance chain saw it",
+                )
+            )

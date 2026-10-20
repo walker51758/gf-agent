@@ -202,14 +202,18 @@ class FactorPanelSource:
                 f"factor panel covers {panel.index.min()}..{panel.index.max()}, which does not "
                 f"intersect the decision calendar {self.rebalance_index.min()}..{self.rebalance_index.max()}"
             )
-        restricted = panel.reindex(self.rebalance_index)
-        if not restricted.notna().to_numpy().any():
+        # The dates are a *check*, not a slice.  The panel keeps every date the
+        # factor stage wrote, including the warm-up before the window opens, and
+        # the evaluator samples it on the candidate's own cadence.  Slicing here
+        # onto one cadence would have made a weekly strategy and a monthly one
+        # read two different panels for the same factor.
+        if not panel.reindex(self.rebalance_index).notna().to_numpy().any():
             raise MissingPanelError(
                 f"factor panel and the decision calendar share {len(shared)} date(s) "
                 f"({shared.min()}..{shared.max()}), but the panel carries no value on any of them; "
                 f"the artifact cannot be ranked on this calendar"
             )
-        return restricted.astype(float)
+        return panel.astype(float)
 
 
 def _direction_of(record: Any) -> int:

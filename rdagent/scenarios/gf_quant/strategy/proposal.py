@@ -47,6 +47,10 @@ from rdagent.scenarios.gf_quant.strategy.proposal_contract import (
     PROMPT_DEFAULTS,
     render_rules,
 )
+from rdagent.scenarios.gf_quant.strategy.search.node_policy import (
+    REBALANCE_FREQUENCIES,
+    normalise_frequency,
+)
 
 #: Weighting schemes a proposal may name.  ``hierarchical`` and
 #: ``factor_risk_budget`` are implemented by the engine but stay out of the
@@ -226,9 +230,10 @@ class LLMStrategyProposalEngine:
         api_backend: Any | None = None,
         *,
         universe: str = "csi_all",
-        min_factors: int = 2,
+        min_factors: int = 1,
         max_factors: int = 6,
         book_size_rungs: Sequence[int] = BOOK_SIZE_RUNGS,
+        rebalance_frequency: str = "monthly",
     ) -> None:
         if api_backend is None:
             from rdagent.oai.llm_utils import APIBackend
@@ -236,14 +241,24 @@ class LLMStrategyProposalEngine:
             api_backend = APIBackend()
         if not 1 <= min_factors <= max_factors <= 8:
             raise ValueError("factor bounds must satisfy 1 <= min <= max <= 8")
+        # The floor is one (plan 7.4 item 6, "允许单因子策略").  It used to be
+        # two, which made every single-factor intuition unreachable: the factor
+        # agent was free to return one factor, and the strategy engine then
+        # refused to build a strategy on it, so that branch could never produce
+        # a leaf.  Raising the ceiling instead would be a different change; this
+        # one only removes the contradiction between the two agents.
         rungs = tuple(int(rung) for rung in book_size_rungs)
         if not rungs or any(rung < 1 for rung in rungs) or tuple(sorted(set(rungs))) != rungs:
             raise ValueError("book size rungs must be distinct positive whole numbers in ascending order")
+        frequency, note = normalise_frequency(rebalance_frequency, default="monthly")
+        if note:
+            raise ValueError(f"unsupported rebalance frequency: {rebalance_frequency!r}")
         self.api_backend = api_backend
         self.universe = universe
         self.min_factors = min_factors
         self.max_factors = max_factors
         self.book_size_rungs = rungs
+        self.rebalance_frequency = frequency
 
     @property
     def book_size_text(self) -> str:
@@ -305,6 +320,11 @@ Return exactly one JSON object with these keys:
 - name: short ASCII strategy name;
 - hypothesis: why these factors should complement each other economically;
 - factor_names: {self.min_factors}-{self.max_factors} distinct names copied exactly from the list;
+- rebalance_frequency: one of {", ".join(REBALANCE_FREQUENCIES)} -- how often the
+  book is re-selected.  It is a decision about the strategy, not a backtest
+  setting: the evaluation window, the cost rates, the benchmark and the universe
+  stay fixed for the run and cannot be proposed.  A faster cadence trades more
+  and is charged more; a slower one follows the signal less closely;
 - rule: concise declarative score/selection description, never Python code;
 - top_n: the number of holdings, which must be one of {self.book_size_text} --
   the book sizes the search holds; a proposed book keeps the ability to be
@@ -683,6 +703,10 @@ cost or fee key.
         if unknown:
             raise ValueError(f"strategy proposal invented factors: {unknown[:3]}")
 
+        frequency, frequency_note = normalise_frequency(
+            _present(payload, "rebalance_frequency"), default=self.rebalance_frequency
+        )
+
         return StrategyCandidate(
             name=_safe_name(payload.get("name"), context),
             universe=self.universe,
@@ -709,12 +733,18 @@ cost or fee key.
             rule=str(_present(payload, "rule") or "cross-sectional rank blend").strip(),
             hypothesis=str(_present(payload, "hypothesis") or "").strip(),
             backtest=self._backtest(payload),
+            rebalance_frequency=frequency,
             metadata={
                 "proposal_backend": "rdagent_llm",
                 "epoch_id": context.epoch_id,
                 "trial_index": context.trial_index,
                 "snapshot_id": context.snapshot_id,
                 "working_set_id": context.working_set.working_set_id,
+                # Why this node runs at this cadence.  An empty note means the
+                # proposal named one of the five; a note means it named none or
+                # something unusable and the run's own applied, which a reader
+                # needs in order not to attribute the cadence to the strategy.
+                "rebalance_frequency_note": frequency_note,
             },
         )
 

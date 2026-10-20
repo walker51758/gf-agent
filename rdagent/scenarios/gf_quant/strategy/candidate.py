@@ -2889,6 +2889,13 @@ class StrategyCandidate:
     gating: GatingSpec = field(default_factory=GatingSpec)
     universe_rules: UniverseSpec | None = None
     execution_data: ExecutionDataSpec | None = None
+    #: How often the book is re-selected.  ``None`` means "whatever the runtime
+    #: runs at", which is the pre-M2 behaviour and keeps every existing
+    #: candidate's identity unchanged; a string names one of the five cadences
+    #: and enters the canonical payload, because two candidates that differ only
+    #: in how often they trade are two different strategies and must not share a
+    #: ``strategy_id``.
+    rebalance_frequency: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -2896,6 +2903,14 @@ class StrategyCandidate:
             raise ValueError("Strategy candidate requires a name")
         if not self.universe:
             raise ValueError("Strategy candidate requires a universe")
+        if self.rebalance_frequency is not None:
+            from rdagent.scenarios.gf_quant.strategy.search.node_policy import REBALANCE_FREQUENCIES
+
+            if self.rebalance_frequency not in REBALANCE_FREQUENCIES:
+                raise ValueError(
+                    f"rebalance_frequency must be one of {list(REBALANCE_FREQUENCIES)}, "
+                    f"got {self.rebalance_frequency!r}"
+                )
         if not self.factor_names and not self.rule:
             raise ValueError("Strategy candidate needs factor_names or a rule")
         if any(not name for name in self.factor_names):
@@ -2954,6 +2969,13 @@ class StrategyCandidate:
         execution_payload = None if self.execution_data is None else self.execution_data.as_payload()
         if execution_payload is not None:
             payload["execution_data"] = execution_payload
+        # Same lazy-key convention for the cadence: absent while the runtime's
+        # own frequency applies, so every pre-M2 candidate keeps the identity it
+        # had.  A named cadence is part of the configuration, not an execution
+        # assumption -- two books that re-select on different dates are two
+        # strategies.
+        if self.rebalance_frequency is not None:
+            payload["rebalance_frequency"] = self.rebalance_frequency
         return payload
 
     def canonical_payload(self) -> str:
@@ -2996,6 +3018,9 @@ class StrategyCandidate:
                 ExecutionDataSpec.from_payload(payload["execution_data"])
                 if payload.get("execution_data") is not None
                 else None
+            ),
+            rebalance_frequency=(
+                None if payload.get("rebalance_frequency") is None else str(payload["rebalance_frequency"])
             ),
             metadata=dict(payload.get("metadata", {})),
         )

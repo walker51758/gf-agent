@@ -107,6 +107,7 @@ def configuration_hash(
     gating: GatingSpec,
     composition: CompositionSpec,
     universe: str = DEFAULT_UNIVERSE,
+    rebalance_frequency: str | None = None,
 ) -> str:
     """Canonical hash of a node configuration.
 
@@ -115,6 +116,13 @@ def configuration_hash(
     stays out of the payload and cannot move the hash.  This is what lets a
     configuration reached before and after a new operator was added keep one
     cached evaluation.
+
+    ``rebalance_frequency`` is the one configuration field that came later than
+    the rest.  ``None`` means "the runtime's own cadence" and hashes exactly as
+    before, so every existing node and every pre-M2 cache key is unchanged; a
+    named cadence enters the payload, which is what makes two otherwise
+    identical configurations that trade on different dates two evaluations
+    rather than one cache hit.
     """
 
     # The backtest section is part of the payload but is a runtime constant for
@@ -130,6 +138,7 @@ def configuration_hash(
         backtest=BacktestSpec(),
         signal=signal,
         gating=gating,
+        rebalance_frequency=rebalance_frequency,
     )
     return hashlib.sha256(candidate.canonical_payload().encode("utf-8")).hexdigest()
 

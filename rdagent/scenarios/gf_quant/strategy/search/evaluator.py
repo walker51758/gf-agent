@@ -36,6 +36,10 @@ from rdagent.scenarios.gf_quant.strategy.candidate import BacktestSpec, Strategy
 from rdagent.scenarios.gf_quant.strategy.composition import build_target_weights
 from rdagent.scenarios.gf_quant.strategy.gating import build_gated_factor_score
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import SearchDataCache
+from rdagent.scenarios.gf_quant.strategy.search.node_policy import (
+    REBALANCE_FREQUENCIES,
+    frequency_calendar,
+)
 from rdagent.scenarios.gf_quant.strategy.search.tree import measurement_valid_for
 from rdagent.scenarios.gf_quant.strategy.service import (
     StrategyAcceptancePolicy,
@@ -129,7 +133,7 @@ class LocalBacktestEvaluator:
         # not in how the same selection is executed, or their Qs are not
         # comparable.
         self.backtest_spec = backtest_spec or BacktestSpec()
-        if rebalance_frequency not in ("daily", "weekly", "monthly", "quarterly"):
+        if rebalance_frequency not in REBALANCE_FREQUENCIES:
             raise ValueError(f"unsupported rebalance_frequency: {rebalance_frequency!r}")
         self.rebalance_frequency = rebalance_frequency
         self.policy = policy or StrategyAcceptancePolicy()
@@ -145,7 +149,10 @@ class LocalBacktestEvaluator:
         window = self._window(close)
         self.returns = close.loc[window].pct_change(fill_method=None).iloc[1:]
         self.benchmark = self.returns.mean(axis=1, skipna=True)
-        self.rebalance_dates = self._rebalance_dates(self.returns.index)
+        # One calendar per cadence, built once.  The run-level cadence is the
+        # default a node inherits; a strategy that names its own gets that one.
+        self._calendars: dict[str, pd.DatetimeIndex] = {}
+        self.rebalance_dates = self.calendar_for(rebalance_frequency)
         self.factor_panels: dict[str, pd.DataFrame] = {}
         self.factor_directions: dict[str, int] = {}
         # Where a panel for a factor the search selected comes from.  ``None``
@@ -164,14 +171,29 @@ class LocalBacktestEvaluator:
             )
         return window
 
-    def _rebalance_dates(self, index: pd.DatetimeIndex) -> pd.DatetimeIndex:
-        if self.rebalance_frequency == "daily":
-            return index
-        periods = index.to_period({"weekly": "W", "monthly": "M", "quarterly": "Q"}[self.rebalance_frequency])
-        selected = pd.Series(index, index=index).groupby(periods).last().to_list()
-        return pd.DatetimeIndex(sorted(set([index[0], *selected])))
+    def calendar_for(self, frequency: str | None = None) -> pd.DatetimeIndex:
+        """The decision dates one cadence selects, memoised per cadence.
 
-    def usable_rebalance_dates(self) -> pd.DatetimeIndex:
+        The calendar is a property of the cadence and the window, not of the
+        candidate: two strategies that both run weekly share one, which is what
+        makes their observations comparable.
+        """
+
+        resolved = str(frequency or self.rebalance_frequency)
+        if resolved not in REBALANCE_FREQUENCIES:
+            raise ValueError(f"unsupported rebalance_frequency: {resolved!r}")
+        cached = self._calendars.get(resolved)
+        if cached is None:
+            cached = frequency_calendar(self.returns.index, resolved)
+            self._calendars[resolved] = cached
+        return cached
+
+    def _rebalance_dates(self, index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+        """The run-level cadence over an arbitrary index (kept for old callers)."""
+
+        return frequency_calendar(index, self.rebalance_frequency)
+
+    def usable_rebalance_dates(self, frequency: str | None = None) -> pd.DatetimeIndex:
         """Rebalance dates on which every registered factor has a cross-section.
 
         A rolling factor needs its window before it can rank anything, so the
@@ -184,15 +206,21 @@ class LocalBacktestEvaluator:
         The fix is to drop such dates from the calendar, never to fabricate a
         factor value for them -- a filled warm-up window would be invented data
         driving a real position.
+
+        ``frequency`` is the candidate's cadence.  The *panels* are always
+        computed on the full cached history and only sampled here, on the
+        candidate's decision dates: a monthly strategy and a daily one rank the
+        same factor values and differ solely in when they act on them.
         """
 
+        calendar = self.calendar_for(frequency)
         if not self.factor_panels:
-            return self.rebalance_dates
-        keep = pd.Series(True, index=self.rebalance_dates)
+            return calendar
+        keep = pd.Series(True, index=calendar)
         for panel in self.factor_panels.values():
-            aligned = panel.reindex(self.rebalance_dates)
+            aligned = panel.reindex(calendar)
             keep &= aligned.notna().any(axis=1)
-        usable = self.rebalance_dates[keep.to_numpy()]
+        usable = calendar[keep.to_numpy()]
         if len(usable) < 2:
             raise ValueError(
                 "fewer than two rebalance dates carry a cross-section for every registered factor; "
@@ -281,11 +309,17 @@ class LocalBacktestEvaluator:
         re-derived: re-deriving a sign from the same data the score is built
         from would let the search flip a factor to make its own number look
         better.
+
+        The panel is *not* restricted to a calendar here.  It keeps every date
+        the factor stage wrote -- including the warm-up before the window opens
+        -- and :meth:`usable_rebalance_dates` samples it on whichever cadence the
+        candidate runs at.  Reindexing onto one cadence at registration time is
+        what would make a monthly strategy unable to read a weekly one's panel.
         """
 
         if direction not in (1, -1):
             raise ValueError("factor direction must be +1 or -1")
-        self.factor_panels[name] = panel.reindex(index=self.rebalance_dates).astype(float)
+        self.factor_panels[name] = panel.sort_index().astype(float)
         self.factor_directions[name] = int(direction)
 
     def __call__(self, candidate: StrategyCandidate) -> StrategyEvaluation:
@@ -307,8 +341,11 @@ class LocalBacktestEvaluator:
         # registered* factor has a cross-section, not just the candidate's own:
         # a shared calendar is what makes two candidates' metrics comparable, and
         # a per-candidate calendar would let one node be scored over more days
-        # than another for reasons unrelated to its configuration.
-        dates = self.usable_rebalance_dates()
+        # than another for reasons unrelated to its configuration.  It is shared
+        # *within one cadence*: a weekly candidate and a monthly one select on
+        # different dates by construction, and comparing them on one date grid
+        # would mean neither runs the cadence it asked for.
+        dates = self.usable_rebalance_dates(candidate.rebalance_frequency)
         score = build_gated_factor_score(
             {name: self.factor_panels[name] for name in candidate.factor_names},
             {name: self.factor_directions[name] for name in candidate.factor_names},
