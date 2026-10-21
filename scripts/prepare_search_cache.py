@@ -54,6 +54,17 @@ Usage::
     python scripts/prepare_search_cache.py --verify-only
         # recompute the coverage claims from the files already on disk
 
+The vendor account is read from the environment, never from a file:
+
+    RQDATAC_USER / RQDATAC_PASSWORD / RQDATAC_ADDR
+
+Set all three and they are passed to ``rqdatac.init()``; leave any of them unset
+and the script makes the bare ``init()`` call that uses the machine's installed
+licence.  Partial credentials fall back to the local licence rather than mixing
+a half account with it.  The values are never written to a manifest, a log line
+or an error message; the manifest records only ``sources.rqdatac.account``,
+which is ``"env"`` or ``"local"``.
+
 ``--probe`` makes one cheap call per endpoint family and exits; run it first,
 because a quota or licence failure otherwise surfaces after the universe has
 already been sampled.  Exit codes: ``0`` for a completed run (including the
@@ -116,6 +127,13 @@ from rdagent.scenarios.gf_quant.strategy.search.fundamental_cache import (  # no
 # --- the run's contract -----------------------------------------------------
 PRICE_START = "2020-01-01"
 PRICE_END = "2024-12-31"
+# Environment variables that carry the teaching account.  Named here so the
+# ``Usage::`` block and the code cannot drift apart, and so a reader can grep for
+# them.  The values themselves are never read into a constant, a manifest, or a
+# log line: see ``connect``.
+RQDATAC_USER_ENV = "RQDATAC_USER"
+RQDATAC_PASSWORD_ENV = "RQDATAC_PASSWORD"
+RQDATAC_ADDR_ENV = "RQDATAC_ADDR"
 FINANCIAL_START_QUARTER = "2016q4"
 FINANCIAL_END_QUARTER = "2024q4"
 SEED = 42
@@ -778,14 +796,54 @@ def shortfall(payload: Mapping[str, Any], threshold: float) -> list[str]:
     return sorted(lines)
 
 
+def connect(rqdatac: Any) -> str:
+    """Boot rqdatac, preferring an account supplied through the environment.
+
+    Three variables, named in ``Usage::``: ``RQDATAC_USER``, ``RQDATAC_PASSWORD``
+    and ``RQDATAC_ADDR``.  When **all three** are present they are passed to
+    ``init`` as ``username``/``password``/``addr``; otherwise the call is the
+    bare ``init()`` the script has always made, which uses whatever licence is
+    installed on the machine.
+
+    Partial credentials are not merged with the local licence: half an account
+    would silently connect as somebody else's quota.  A variable that is set but
+    blank counts as absent.
+
+    Returns which route was taken -- ``"env"`` or ``"local"`` -- for the caller
+    to record.  The credentials themselves are never returned, logged, or put in
+    an exception: if ``init`` raises, the error text is the vendor's and may echo
+    its arguments, so it is re-raised with only the variable names mentioned.
+    """
+
+    user = os.environ.get(RQDATAC_USER_ENV, "").strip()
+    password = os.environ.get(RQDATAC_PASSWORD_ENV, "").strip()
+    addr = os.environ.get(RQDATAC_ADDR_ENV, "").strip()
+    if not (user and password and addr):
+        rqdatac.init()
+        return "local"
+    try:
+        rqdatac.init(username=user, password=password, addr=addr)
+    except Exception as exc:  # noqa: BLE001 - re-raised without the arguments
+        raise RuntimeError(
+            "rqdatac refused the account from "
+            f"{RQDATAC_USER_ENV}/{RQDATAC_PASSWORD_ENV}/{RQDATAC_ADDR_ENV}: {type(exc).__name__}. "
+            "The vendor's message is suppressed because it can echo the password; "
+            "check the three variables and the address whitelist."
+        ) from None
+    return "env"
+
+
 def probe(*, symbol: str = "600000.XSHG", day: str = "2023-06-01") -> dict[str, Any]:
     """One cheap call per endpoint family.  Raises on the first unusable one."""
 
     from rdagent.scenarios.gf_quant.strategy.search.data_cache import _require_rqdatac
 
     rqdatac = _require_rqdatac()
-    rqdatac.init()
-    result: dict[str, Any] = {"version": getattr(rqdatac, "__version__", "unknown")}
+    account = connect(rqdatac)
+    result: dict[str, Any] = {
+        "version": getattr(rqdatac, "__version__", "unknown"),
+        "account": account,
+    }
     result["quota"] = rqdatac.user.get_quota()
     result["calendar"] = len(rqdatac.get_trading_dates(day, day))
     result["index_members"] = len(rqdatac.index_components(BASE_INDICES[0], date=day))
@@ -1164,7 +1222,7 @@ def prepare(
     industry_pull = industry_pull or fetch_industry
 
     rqdatac = _require_rqdatac()
-    rqdatac.init()
+    account = connect(rqdatac)
     calls = 0
 
     # --- who is in the sample ------------------------------------------------
@@ -1428,6 +1486,9 @@ def prepare(
         },
         "rqdatac": {
             "version": getattr(rqdatac, "__version__", "unknown"),
+            # ``env`` or ``local``: which licence this run used.  Says nothing
+            # about the credentials, only that an account was supplied.
+            "account": account,
             "price_windows": pulled_dates,
             "financial_quarters": list(gap) if gap else [],
             "financial_pull_quarters": list(pulled_quarters) if pulled_quarters else [],

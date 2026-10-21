@@ -1532,6 +1532,127 @@ def test_no_financial_rows_at_all_is_an_explicit_error(tmp_path: Path, monkeypat
     assert not (target / prep.PREP_MANIFEST).exists()
 
 
+# --- which licence a run connects with --------------------------------------
+
+
+class _RecordingInit:
+    """Records how ``init`` was called, without doing anything."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple, dict]] = []
+
+    def __call__(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        self.calls.append((args, kwargs))
+        return None
+
+
+def _clear_account_env(monkeypatch) -> None:
+    for name in (prep.RQDATAC_USER_ENV, prep.RQDATAC_PASSWORD_ENV, prep.RQDATAC_ADDR_ENV):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_without_the_environment_the_init_call_is_bare(monkeypatch) -> None:
+    """No variables means the machine's own licence, exactly as before."""
+
+    _clear_account_env(monkeypatch)
+    recorder = _RecordingInit()
+
+    route = prep.connect(types.SimpleNamespace(init=recorder))
+
+    assert route == "local"
+    assert recorder.calls == [((), {})], "a bare init() must pass nothing at all"
+
+
+def test_partial_credentials_fall_back_instead_of_mixing(monkeypatch) -> None:
+    """Two of three is not an account; it must not be half-applied."""
+
+    _clear_account_env(monkeypatch)
+    monkeypatch.setenv(prep.RQDATAC_USER_ENV, "someone")
+    monkeypatch.setenv(prep.RQDATAC_PASSWORD_ENV, "secret")
+    recorder = _RecordingInit()
+
+    route = prep.connect(types.SimpleNamespace(init=recorder))
+
+    assert route == "local"
+    assert recorder.calls == [((), {})], "a partial account must not reach init"
+
+
+def test_a_blank_variable_counts_as_absent(monkeypatch) -> None:
+    _clear_account_env(monkeypatch)
+    monkeypatch.setenv(prep.RQDATAC_USER_ENV, "someone")
+    monkeypatch.setenv(prep.RQDATAC_PASSWORD_ENV, "secret")
+    monkeypatch.setenv(prep.RQDATAC_ADDR_ENV, "   ")
+    recorder = _RecordingInit()
+
+    assert prep.connect(types.SimpleNamespace(init=recorder)) == "local"
+    assert recorder.calls == [((), {})]
+
+
+def test_all_three_variables_are_passed_to_init(monkeypatch) -> None:
+    """The complete account is handed over as keyword arguments."""
+
+    _clear_account_env(monkeypatch)
+    monkeypatch.setenv(prep.RQDATAC_USER_ENV, "account")
+    monkeypatch.setenv(prep.RQDATAC_PASSWORD_ENV, "passphrase")
+    monkeypatch.setenv(prep.RQDATAC_ADDR_ENV, "10.0.0.1:1234")
+    recorder = _RecordingInit()
+
+    route = prep.connect(types.SimpleNamespace(init=recorder))
+
+    assert route == "env"
+    assert recorder.calls == [
+        ((), {"username": "account", "password": "passphrase", "addr": "10.0.0.1:1234"})
+    ]
+
+
+def test_a_refused_account_does_not_echo_the_password(monkeypatch) -> None:
+    """The vendor's message can contain the arguments, so it is not forwarded."""
+
+    _clear_account_env(monkeypatch)
+    monkeypatch.setenv(prep.RQDATAC_USER_ENV, "account")
+    monkeypatch.setenv(prep.RQDATAC_PASSWORD_ENV, "hunter2-do-not-print")
+    monkeypatch.setenv(prep.RQDATAC_ADDR_ENV, "10.0.0.1:1234")
+
+    def refuse(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise ValueError("auth failed for password=hunter2-do-not-print")
+
+    with pytest.raises(RuntimeError) as caught:
+        prep.connect(types.SimpleNamespace(init=refuse))
+
+    message = str(caught.value)
+    assert "hunter2-do-not-print" not in message
+    assert prep.RQDATAC_USER_ENV in message
+    assert caught.value.__cause__ is None, "the vendor exception must not be chained in"
+
+
+def test_the_manifest_records_which_account_was_used_not_the_credentials(
+    tmp_path: Path, monkeypatch, vendor: _StubRqdatac
+) -> None:
+    """A run says ``env`` or ``local`` and nothing more.
+
+    The stub's ``init`` takes no arguments, so the variables are absent here and
+    the run must report ``local``; with them set the same field would read
+    ``env``.  Either way no value may appear anywhere in the manifest.
+    """
+
+    _clear_account_env(monkeypatch)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    target = tmp_path / "search_cache"
+    prep.prepare(
+        target,
+        force=True,
+        local_root=source,
+        universe=tuple(LOCAL_SYMBOLS),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+    payload = _manifest(target)
+    assert payload["sources"]["rqdatac"]["account"] == "local"
+    blob = (target / prep.PREP_MANIFEST).read_text(encoding="utf-8")
+    for name in (prep.RQDATAC_USER_ENV, prep.RQDATAC_PASSWORD_ENV, prep.RQDATAC_ADDR_ENV):
+        assert name not in blob, f"the manifest must not even name {name}"
+
+
 # --- CLI exit codes and the reuse path --------------------------------------
 
 
