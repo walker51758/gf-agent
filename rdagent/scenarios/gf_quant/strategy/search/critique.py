@@ -189,6 +189,25 @@ def _mentions(text: str, tokens: Sequence[str]) -> str:
     return ""
 
 
+def _reading_text(value: Any) -> str:
+    """One reading as the prompt prints it: a number to four places, or a word.
+
+    ``None`` is spelled out rather than rendered as ``None`` or a dash: a reading
+    the node does not hold is a fact about the material, and the model should not
+    be able to read a missing coverage as a zero one.
+    """
+
+    if value is None:
+        return "（未记录）"
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, (int, float)):
+        if isinstance(value, float):
+            return f"{value:.4f}"
+        return str(value)
+    return str(value)
+
+
 @dataclass(frozen=True)
 class CritiqueInputs:
     """The six groups of material one critique is written from (plan 5.3).
@@ -206,6 +225,12 @@ class CritiqueInputs:
     benchmark: Mapping[str, Any] = field(default_factory=dict)
     history: Sequence[Mapping[str, Any]] = ()
     gate: Mapping[str, Any] = field(default_factory=dict)
+    #: The node's *current* structure with its values, not the names of the
+    #: knobs: ``top_n=8``, ``weighting=equal``, the gate layers that are on, and
+    #: the cadence this node runs at.  A strategy directive has to name an
+    #: operator or a parameter, and naming one it cannot see the value of is
+    #: guessing.
+    strategy: Mapping[str, Any] = field(default_factory=dict)
     #: Tokens a directive may name to count as actionable.  Filled by the caller
     #: from the run's own catalog and the operator registries.
     factor_vocabulary: tuple[str, ...] = ()
@@ -234,10 +259,51 @@ class CritiqueInputs:
         for name in self.factor_names or tuple(self.factor_stats):
             stats = self.factor_stats.get(name) or {}
             rows.append(
-                f"- {name}: rank_ic={stats.get('rank_ic')} rank_icir={stats.get('rank_icir')} "
+                f"- {name}: rank_ic={_reading_text(stats.get('rank_ic'))} "
+                f"rank_icir={_reading_text(stats.get('rank_icir'))} "
+                f"coverage={_reading_text(stats.get('coverage'))} "
+                f"turnover={_reading_text(stats.get('turnover'))} "
                 f"data_available={stats.get('data_available')}"
             )
         return "\n".join(rows)
+
+    def section_strategy(self) -> str:
+        """The current structure with its values, then the backtest readings.
+
+        Values, not names: the strategy contract accepts a directive that names a
+        parameter, and a parameter the model can only see the name of is one it
+        has to guess the current setting of.  A node that has none of these on
+        record says so, so an empty line is never read as "at the default".
+        """
+
+        strategy = self.strategy or {}
+        if not strategy:
+            return "（本节点没有策略结构记录）"
+        layers = strategy.get("gating_layers") or ()
+        if layers:
+            rendered_layers = "；".join(
+                f"{layer.get('factor')} {layer.get('direction')} {_reading_text(layer.get('quantile'))}"
+                for layer in layers
+            )
+        else:
+            rendered_layers = "无（不做分位闸门）"
+        signal = strategy.get("signal") or {}
+        rendered_signal = (
+            "、".join(f"{key}={_reading_text(value)}" for key, value in sorted(signal.items()))
+            if signal
+            else "全部为默认值"
+        )
+        return (
+            f"- top_n={_reading_text(strategy.get('top_n'))} "
+            f"weighting={strategy.get('weighting') or '（未记录）'} "
+            f"weight_cap={_reading_text(strategy.get('weight_cap'))} "
+            f"weight_floor={_reading_text(strategy.get('weight_floor'))}\n"
+            f"- 分位闸门层：{rendered_layers}\n"
+            f"- 信号变换：{rendered_signal}\n"
+            f"- 调仓频率：{strategy.get('rebalance_frequency') or '（未记录）'} "
+            f"（来源：{strategy.get('rebalance_frequency_source') or '未记录'}）\n"
+            f"- 因子个数：{_reading_text(strategy.get('factor_count'))}"
+        )
 
     def section_metrics(self) -> str:
         if not self.metrics:
@@ -291,6 +357,7 @@ class CritiqueInputs:
             self.metrics,
             self.benchmark,
             self.gate,
+            self.strategy,
             tuple(self.history),
         ):
             _numbers_below(part, collected)
@@ -304,7 +371,7 @@ class CritiqueInputs:
                 "你要批评一个已经跑过回测的 A 股多因子策略节点，并决定下一步改哪一层。\n",
                 "一、这条直觉原本想赚什么钱：\n" + self.section_intuition(),
                 "\n二、当前因子集与每个因子的读数：\n" + self.section_factors(),
-                "\n三、当前策略结构与回测指标：\n" + self.section_metrics(),
+                "\n三、当前策略结构与回测指标：\n" + self.section_strategy() + "\n\n" + self.section_metrics(),
                 "\n四、父节点与兄弟节点的同口径读数（含本次改动前后的差值）：\n" + self.section_benchmark(),
                 "\n五、本分支已经试过的批评与改动：\n" + self.section_history(),
                 "\n六、门槛结果（含当前 regime 跳过哪些条款）：\n" + self.section_gate(),

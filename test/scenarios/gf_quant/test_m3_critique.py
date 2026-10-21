@@ -42,6 +42,8 @@ from rdagent.scenarios.gf_quant.strategy.search.critique import (
     parse_critique,
     rule_fallback,
 )
+from rdagent.scenarios.gf_quant.strategy.search.factor_agent import FactorDraft, FactorVerdict
+from rdagent.scenarios.gf_quant.strategy.search.node_policy import factor_stats_from
 
 _FACTOR_VOCABULARY = ("amihud_illiq_20d", "turnover_20d", "ts_mean", "close", "volume", "YOY")
 _STRATEGY_VOCABULARY = ("TopKSelector", "HoldingBuffer", "SingleNameCap", "top_n", "weight_cap")
@@ -258,6 +260,123 @@ def test_a_fallback_with_no_metrics_at_all_still_passes_the_contract() -> None:
     fallback = rule_fallback(inputs)
     assert fallback.wants_factor
     assert check(fallback, inputs) == ()
+
+
+# ---- the material the prompt hands over (plan 5.3, groups two and three) -----
+
+
+def test_the_factor_section_prints_coverage_and_turnover_as_values() -> None:
+    """A weak RankIC means one thing on 87% of the universe and another on 8%.
+
+    The assertion is on the formatted value, not on the field name: a prompt that
+    printed ``coverage`` beside no number would satisfy "the word appears" and
+    still leave the model guessing.
+    """
+
+    coverage = 0.8712
+    turnover = 0.3314
+    inputs = _inputs(
+        factor_stats={
+            "amihud_illiq_20d": {
+                "rank_ic": 0.003,
+                "rank_icir": 0.05,
+                "coverage": coverage,
+                "turnover": turnover,
+                "data_available": True,
+            },
+            "turnover_20d": {"rank_ic": 0.038, "rank_icir": 0.31, "data_available": True},
+        }
+    )
+    text = inputs.render()
+    assert f"coverage={coverage:.4f}" in text
+    assert f"turnover={turnover:.4f}" in text
+
+
+def test_a_factor_without_a_coverage_reading_says_so_instead_of_zero() -> None:
+    """A reading the node does not hold is absent, not zero."""
+
+    inputs = _inputs(
+        factor_stats={
+            "amihud_illiq_20d": {"rank_ic": 0.003, "rank_icir": 0.05, "data_available": True},
+        }
+    )
+    text = inputs.render()
+    assert "coverage=（未记录）" in text
+    assert "turnover=（未记录）" in text
+    assert "coverage=0" not in text
+
+
+def test_the_factor_stats_keep_coverage_and_turnover_from_the_verdict() -> None:
+    """The readings have to survive the trip into the node, not only the prompt."""
+
+    draft = FactorDraft(name="amihud_illiq_20d", family="price_volume", expression="ts_mean(amount, 20)")
+    verdict = FactorVerdict(
+        draft=draft,
+        status=FactorVerdict.AVAILABLE,
+        metrics={"Rank_IC": 0.01, "Rank_ICIR": 0.2, "coverage": 0.66, "turnover": 0.44},
+    )
+    stats = factor_stats_from([verdict])["amihud_illiq_20d"]
+    assert stats["coverage"] == pytest.approx(0.66)
+    assert stats["turnover"] == pytest.approx(0.44)
+    assert stats["rank_ic"] == pytest.approx(0.01)
+
+
+def test_the_strategy_section_states_the_current_values_of_the_knobs() -> None:
+    """The strategy contract asks a directive to name a parameter; naming one the
+    model cannot see the setting of is guessing."""
+
+    top_n = 8
+    weight_cap = 0.15
+    quantile = 0.3
+    inputs = _inputs(
+        strategy={
+            "top_n": top_n,
+            "weighting": "equal",
+            "weight_cap": weight_cap,
+            "weight_floor": None,
+            "gating_layers": [
+                {"factor": "turnover_20d", "direction": "top", "quantile": quantile, "min_pass": 5}
+            ],
+            "signal": {"winsorize_upper": 0.975},
+            "rebalance_frequency": "weekly",
+            "rebalance_frequency_source": "strategy",
+            "factor_count": 2,
+        }
+    )
+    text = inputs.render()
+    assert f"top_n={top_n}" in text
+    assert "weighting=equal" in text
+    assert f"weight_cap={weight_cap:.4f}" in text
+    assert f"turnover_20d top {quantile:.4f}" in text
+    assert "调仓频率：weekly" in text
+    assert "winsorize_upper=0.9750" in text
+
+
+def test_a_node_without_a_strategy_record_says_so() -> None:
+    """An empty structure must not read as "everything at the default"."""
+
+    assert "（本节点没有策略结构记录）" in _inputs().render()
+
+
+def test_a_directive_may_cite_a_strategy_value_the_node_holds() -> None:
+    """Once the values are in the material, citing one has to pass the check."""
+
+    inputs = _inputs(strategy={"top_n": 8, "weighting": "equal", "rebalance_frequency": "weekly"})
+    critique = parse_critique(
+        json.dumps(
+            {
+                "diagnosis": "持仓太窄",
+                "evidence": ["top_n 8 与 12 的均值相比偏窄"],
+                "factor_directive": None,
+                "strategy_directive": "把 top_n 提高到 12",
+                "must_keep": [],
+                "success_criterion": "超额不变且回撤下降",
+                "confidence": 0.5,
+            },
+            ensure_ascii=False,
+        )
+    )
+    assert check(critique, inputs) == ()
 
 
 # ---- the agent ---------------------------------------------------------------

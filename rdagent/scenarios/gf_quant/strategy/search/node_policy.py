@@ -177,11 +177,18 @@ def node_spec(
 def factor_stats_from(verdicts: Sequence[Any]) -> dict[str, dict[str, Any]]:
     """Per-factor readings for the node, from the factor agent's verdicts.
 
-    The two numbers kept apart on purpose: ``data_available`` is the screening
-    outcome, and ``rank_ic`` / ``rank_icir`` are measurements reported beside it.
-    A reader who sees ``data_available: true, rank_ic: 0.004`` is looking at a
-    factor that computes and does not predict, which is a legitimate state and
-    one the plan explicitly allows into the tree.
+    The two screening-vs-measurement numbers are kept apart on purpose:
+    ``data_available`` is the screening outcome, and ``rank_ic`` / ``rank_icir``
+    are measurements reported beside it.  A reader who sees
+    ``data_available: true, rank_ic: 0.004`` is looking at a factor that computes
+    and does not predict, which is a legitimate state and one the plan explicitly
+    allows into the tree.
+
+    ``coverage`` and ``turnover`` ride along for the critique (plan 5.3, second
+    group): coverage is the average share of the universe carrying a value, and
+    turnover is how much of the factor's own long-short book turns over per day.
+    Without them a critique sees a weak Rank_IC and cannot say whether the factor
+    is silent everywhere or only on the names that trade.
     """
 
     stats: dict[str, dict[str, Any]] = {}
@@ -197,6 +204,13 @@ def factor_stats_from(verdicts: Sequence[Any]) -> dict[str, dict[str, Any]]:
             "data_available": bool(payload.get("data_available")),
             "rank_ic": payload.get("rank_ic"),
             "rank_icir": payload.get("rank_icir"),
+            # The two readings that say *how much of the universe* the factor
+            # speaks for and *how fast it re-shuffles the book*.  They travel
+            # with the factor into the node so the critique can see them; a
+            # critique that only knows Rank_IC cannot tell a factor that predicts
+            # on 12% of names from one that predicts everywhere.
+            "coverage": payload.get("coverage"),
+            "turnover": payload.get("turnover"),
             "reason": payload.get("reason", ""),
         }
     return stats

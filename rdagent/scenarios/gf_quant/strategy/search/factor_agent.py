@@ -124,6 +124,13 @@ class FactorVerdict:
             "data_available": self.available,
             "rank_ic": _metric(self.metrics, "Rank_IC", "rank_ic"),
             "rank_icir": _metric(self.metrics, "Rank_ICIR", "rank_icir"),
+            # Both are produced by the factor evaluation (the worker's
+            # ``metrics_from_daily``) and both are what a critique needs to tell
+            # "this factor does not predict" from "this factor predicts on a
+            # fifth of the universe" or "it predicts but rebuilds itself every
+            # three days".  They used to stop at this method.
+            "coverage": _metric(self.metrics, "coverage", "Coverage"),
+            "turnover": _metric(self.metrics, "turnover", "Turnover"),
         }
 
 
@@ -610,6 +617,15 @@ class DataValidationMiddleware:
         # ``status`` on the record is the *gate's* verdict and is deliberately
         # not read here: a rejected factor that still computes is data-available,
         # and the plan wants those two facts kept apart.
+        #
+        # Consequence worth knowing before someone goes looking for a bug:
+        # ``record.status`` and ``record.gate_failures`` are dropped at this
+        # point, so "did this factor pass the *factor* gate" is not recorded
+        # anywhere downstream -- not on the node, not in the sidecar, not in the
+        # report.  The ``gate_passed`` the report prints is the *strategy* gate of
+        # that node, which is what plan 5.3's sixth group asks the critique to
+        # reason about.  Carrying the factor gate's verdict is a separate change,
+        # not an oversight in this one.
         verdict = FactorVerdict(
             draft=draft,
             status=FactorVerdict.AVAILABLE,

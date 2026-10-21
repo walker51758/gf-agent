@@ -289,6 +289,9 @@ class AgentProposalSource:
         #: design has to be held here until ``seed_roots`` attaches it.
         self.strategies: dict[tuple[str, ...], Any] = {}
         self._field_only: DataValidationMiddleware | None = None
+        #: The untouched signal payload, cached because the critique compares each
+        #: node's signal against it to show only what the strategy changed.
+        self._default_signal_payload: dict[str, Any] | None = None
         #: Node readings seen so far, keyed by node id.  The source is handed one
         #: node per expansion and has no view of the tree, so the comparison
         #: material for plan 5.3's fourth group is what it has already seen.
@@ -674,12 +677,56 @@ class AgentProposalSource:
             benchmark=self._benchmark_for(node),
             history=self._history_for(node),
             gate=dict(node.gate or {}),
+            strategy=self._strategy_readings(node),
             # The static vocabulary is the cache's fields and the factor
             # operators; the node's own factor names are added per node, because
             # "点到现有因子" means the factors this node actually holds.
             factor_vocabulary=(*tuple(node.factor_names), *self.factor_vocabulary()),
             strategy_vocabulary=self.strategy_vocabulary(),
         )
+
+    def _strategy_readings(self, node: Any) -> dict[str, Any]:
+        """This node's structure with the values it currently holds.
+
+        Plan 5.3's third group asks for the strategy *structure*, and the
+        strategy contract asks a directive to name an operator or a parameter.
+        Printing the parameter names alone left the model naming a knob whose
+        setting it could not see, so the values travel here: the book size, the
+        weighting scheme, the caps, the gate layers that are on, the signal
+        transforms that differ from the default, and the cadence the node runs at.
+        """
+
+        gating = node.gating.as_payload()
+        layers: list[dict[str, Any]] = []
+        if isinstance(gating, Mapping):
+            for layer in gating.get("layers") or ():
+                layers.append(dict(layer) if isinstance(layer, Mapping) else {"factor": str(layer)})
+        signal_payload = node.signal.as_payload()
+        defaults = self._signal_defaults()
+        signal = {
+            key: value
+            for key, value in (signal_payload or {}).items()
+            if value != defaults.get(key)
+        }
+        chosen = node.rebalance_frequency
+        return {
+            "top_n": node.composition.top_n,
+            "weighting": node.composition.weighting,
+            "weight_cap": node.composition.weight_cap,
+            "weight_floor": node.composition.weight_floor,
+            "gating_layers": layers,
+            "signal": signal,
+            "rebalance_frequency": chosen or self.run_frequency,
+            "rebalance_frequency_source": "strategy" if chosen else "run",
+            "factor_count": len(node.factor_names),
+        }
+
+    def _signal_defaults(self) -> dict[str, Any]:
+        if self._default_signal_payload is None:
+            from rdagent.scenarios.gf_quant.strategy.candidate import SignalSpec
+
+            self._default_signal_payload = dict(SignalSpec().as_payload() or {})
+        return self._default_signal_payload
 
     def factor_vocabulary(self) -> tuple[str, ...]:
         """Tokens a factor directive may name to count as actionable.

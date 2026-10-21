@@ -578,6 +578,16 @@ def test_the_chain_run_produces_roots_and_spends_one_credit_each(cache: SearchDa
         f"every agent must answer through the injected backend, saw {sorted(backend.prompts)}"
     )
     assert backend.critique_calls >= 1, "the critique layer must be asked through this backend"
+    # The critique's material, end to end: group two has to carry the per-factor
+    # coverage and turnover as values (a weak RankIC on 87% of the universe is a
+    # different problem from the same RankIC on 8%), and group three has to carry
+    # the node's structure with the values it holds -- including the cadence this
+    # node runs at, which here is the strategy's choice and not the run default.
+    critique_prompt = backend.prompts["critique"]
+    assert re.search(r"coverage=-?\d+\.\d{4}", critique_prompt), critique_prompt[:600]
+    assert re.search(r"turnover=-?\d+\.\d{4}", critique_prompt), critique_prompt[:600]
+    assert "top_n=8" in critique_prompt
+    assert "调仓频率：weekly" in critique_prompt
     for node in roots:
         assert node.factor_names
         assert node.intuition and node.intuition.get("title")
