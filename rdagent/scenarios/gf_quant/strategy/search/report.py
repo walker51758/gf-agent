@@ -1,0 +1,566 @@
+"""M4's report: every leaf, under the intuition branch that produced it.
+
+The report is read from the sidecar and from nothing else.  That restriction is
+the point of the acceptance item: ``report.json``, ``run_report.md`` and the
+sidecar have to agree on node ids, metrics and credits, and two views built from
+one file cannot disagree the way two independently assembled views can.  A
+finished run can also be re-rendered later, when its objects are gone and only
+the file is left.
+
+Two artefacts come out of one structure: :func:`build_report` returns the
+dictionary that becomes ``report.json``, and :func:`render_markdown` turns that
+dictionary into ``run_report.md``.  The markdown is a rendering and never a
+second source -- every number in it was in the dictionary first, and a number
+that is missing from the dictionary is printed as absent rather than filled in.
+
+Ranking is per branch and is never truncated (plan M4).  ``own_q`` orders a
+branch's leaves from high to low.  A leaf without a usable reading is not given a
+place in that order: it goes after the ranked ones with its error and the fields
+it could not fill, because a missing Q sorted as a zero would read as a bad
+strategy rather than an unfinished one.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from rdagent.scenarios.gf_quant.strategy.candidate import SignalSpec
+from rdagent.scenarios.gf_quant.strategy.search.sidecar import SidecarState
+from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode
+
+REPORT_JSON_FILENAME = "report.json"
+REPORT_MARKDOWN_FILENAME = "run_report.md"
+
+# The signal payload of an untouched spec.  A signal line that repeated every
+# default would say "no transform" in twenty ways; the report names only what the
+# node's strategy actually changed.
+_SIGNAL_DEFAULTS = SignalSpec().as_payload()
+
+CRITIQUE_FIELDS = (
+    "source",
+    "diagnosis",
+    "evidence",
+    "must_keep",
+    "success_criterion",
+    "confidence",
+    "issues",
+    "reading_rule",
+)
+
+
+def report_json_path(directory: str | Path) -> Path:
+    return Path(directory) / REPORT_JSON_FILENAME
+
+
+def report_markdown_path(directory: str | Path) -> Path:
+    return Path(directory) / REPORT_MARKDOWN_FILENAME
+
+
+# ---- assembling ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Chain:
+    """One node's line of descent, root first."""
+
+    nodes: tuple[TreeNode, ...]
+
+    @property
+    def branch_root(self) -> TreeNode:
+        """The child of the run's root that this node hangs from.
+
+        A node that *is* the root returns itself; that is the only case in which
+        a branch has no intuition behind it.
+        """
+
+        return self.nodes[1] if len(self.nodes) > 1 else self.nodes[0]
+
+    def as_payload(self) -> list[dict[str, Any]]:
+        return [_step(node, previous) for previous, node in zip((None, *self.nodes), self.nodes)]
+
+
+def _chain_of(node: TreeNode, nodes: Mapping[str, TreeNode]) -> _Chain:
+    """Walk up the ``parent`` links; stop when the chain leaves the sidecar."""
+
+    chain: list[TreeNode] = [node]
+    guard = len(nodes) + 1
+    while guard:
+        guard -= 1
+        parent_id = chain[-1].parent
+        if parent_id is None:
+            break
+        parent = nodes.get(parent_id)
+        if parent is None:
+            break
+        chain.append(parent)
+    return _Chain(nodes=tuple(reversed(chain)))
+
+
+def _step(node: TreeNode, parent: TreeNode | None) -> dict[str, Any]:
+    critique = dict(node.critique or {})
+    return {
+        "node_id": node.node_id,
+        "depth": node.depth,
+        "kind": node.node_kind,
+        "label": "" if parent is None else str(parent.child_labels.get(node.node_id, "")),
+        "own_q": node.own_q,
+        "measurement_valid": node.measurement_valid,
+        "evaluated": node.evaluated,
+        "error": node.error,
+        "critique": critique,
+        "reading_rule": str(critique.get("reading_rule") or ""),
+        "factor_directive": node.factor_directive or critique.get("factor_directive"),
+        "strategy_directive": node.strategy_directive or critique.get("strategy_directive"),
+    }
+
+
+def _factors(node: TreeNode) -> list[dict[str, Any]]:
+    """One record per factor, with the expression when the node has one on file.
+
+    ``factor_stats`` is empty on a node that inherited its factor set from a
+    strategy-only edit further up, and on any node built before the factor agent
+    recorded statistics.  The expression is then absent rather than inferred from
+    the name -- the name is a label the model chose, not the computation.
+    """
+
+    stats = dict(node.factor_stats or {})
+    records: list[dict[str, Any]] = []
+    for name in node.factor_names:
+        entry = stats.get(name)
+        entry = entry if isinstance(entry, Mapping) else {}
+        records.append(
+            {
+                "name": name,
+                "expression": entry.get("expression"),
+                "family": entry.get("family"),
+                "status": entry.get("status"),
+                "data_available": entry.get("data_available"),
+                "rank_ic": entry.get("rank_ic"),
+                "rank_icir": entry.get("rank_icir"),
+            }
+        )
+    return records
+
+
+def _strategy(node: TreeNode, run_frequency: str) -> dict[str, Any]:
+    gating = node.gating.as_payload()
+    layers: Sequence[Any] = ()
+    if isinstance(gating, Mapping):
+        layers = gating.get("layers") or ()
+    return {
+        "top_n": node.composition.top_n,
+        "weighting": node.composition.weighting,
+        "weight_cap": node.composition.weight_cap,
+        "signal": node.signal.as_payload(),
+        "gating_layers": [dict(layer) for layer in layers],
+        "rebalance_frequency": node.rebalance_frequency or run_frequency,
+        "rebalance_frequency_source": "strategy" if node.rebalance_frequency else "run",
+        "factor_count": len(node.factor_names),
+    }
+
+
+def _missing(node: TreeNode) -> list[str]:
+    """What stopped this leaf from being ranked.
+
+    Named field by field so the reader does not have to conclude "it failed"
+    from a blank in the table.
+    """
+
+    missing: list[str] = []
+    if node.own_q is None:
+        missing.append("own_q")
+    if not node.metrics:
+        missing.append("metrics")
+    if not node.evaluated:
+        missing.append("backtest (never ran)")
+    if not node.gate and not node.gate_failures:
+        missing.append("gate verdict")
+    if not node.factor_names:
+        missing.append("factor_names")
+    return missing
+
+
+def _leaf(node: TreeNode, chain: _Chain, run_frequency: str) -> dict[str, Any]:
+    return {
+        "node_id": node.node_id,
+        "depth": node.depth,
+        "own_q": node.own_q,
+        "measurement_valid": node.measurement_valid,
+        "gate_passed": bool(node.gate_passed),
+        "gate_failures": list(node.gate_failures),
+        "gate": dict(node.gate or {}),
+        "metrics": dict(node.metrics or {}),
+        "factor_names": list(node.factor_names),
+        "factors": _factors(node),
+        "strategy": _strategy(node, run_frequency),
+        "provenance": dict(node.provenance or {}),
+        "credits_charged": node.credits_charged,
+        "error": node.error,
+        "terminal": node.terminal,
+        "path": chain.as_payload(),
+    }
+
+
+def _ranked(leaf: Mapping[str, Any]) -> bool:
+    return leaf.get("own_q") is not None
+
+
+def build_report(state: SidecarState, *, run_frequency: str = "monthly") -> dict[str, Any]:
+    """Group every leaf under its branch, rank the readable ones, keep the rest.
+
+    ``run_frequency`` is only the fallback label for a node that never named its
+    own cadence; a node that chose one reports what it chose.
+    """
+
+    nodes = state.nodes
+    chains = {node_id: _chain_of(node, nodes) for node_id, node in nodes.items()}
+    grouped: dict[str, list[TreeNode]] = {}
+    detached: list[TreeNode] = []
+    for node in nodes.values():
+        if node.children:
+            continue
+        chain = chains[node.node_id]
+        if len(chain.nodes) == 1:
+            # The root itself with no children: an empty run, not a branch.
+            detached.append(node)
+            continue
+        grouped.setdefault(chain.branch_root.node_id, []).append(node)
+
+    branches: list[dict[str, Any]] = []
+    for branch_id, leaves in grouped.items():
+        branch_root = nodes[branch_id]
+        branch_intuition = dict(branch_root.intuition or {})
+        records = [_leaf(node, chains[node.node_id], run_frequency) for node in leaves]
+        for record in records:
+            # A deep node carries the intuition when the proposer copied it; when
+            # it did not, the branch root's is the one it descends from, and the
+            # record says which of the two it is reading.
+            own = record.get("intuition") or {}
+            from_node = bool(own.get("intuition_id") or own.get("title"))
+            chosen = own if from_node else branch_intuition
+            record["intuition_id"] = chosen.get("intuition_id")
+            record["intuition_title"] = chosen.get("title")
+            record["intuition_source"] = "node" if from_node else "branch"
+        ranked = sorted(
+            (record for record in records if _ranked(record)),
+            key=lambda record: (-float(record["own_q"]), str(record["node_id"])),
+        )
+        unranked = [record for record in records if not _ranked(record)]
+        unranked.sort(key=lambda record: str(record["node_id"]))
+        for record in unranked:
+            record["missing"] = _missing(nodes[str(record["node_id"])])
+        branches.append(
+            {
+                "root_node": branch_id,
+                "intuition": branch_intuition,
+                "root_own_q": branch_root.own_q,
+                "leaves": ranked,
+                "failed_leaves": unranked,
+            }
+        )
+    branches.sort(key=lambda branch: str(branch["root_node"]))
+
+    attributed = sum(node.credits_charged for node in nodes.values())
+    return {
+        "run_id": state.run_id,
+        "sidecar_version": state.version,
+        "root_id": state.root_id,
+        "runs_completed": state.runs_completed,
+        "evaluation": {
+            "requested_start": state.evaluation_start,
+            "requested_end": state.evaluation_end,
+            "effective_start": state.effective_evaluation_start,
+            "effective_end": state.effective_evaluation_end,
+        },
+        "credits": {
+            "spent_total": state.credits_spent_total,
+            "attributed_to_nodes": attributed,
+            "reconciles": attributed == state.credits_spent_total,
+            "rule": (
+                "a node is charged when its own backtest ran; a configuration served from "
+                "the evaluation cache costs nothing, and a refusal never reaches the ledger"
+            ),
+        },
+        "node_count": len(nodes),
+        "leaf_count": sum(len(branch["leaves"]) + len(branch["failed_leaves"]) for branch in branches),
+        "branch_count": len(branches),
+        "branches": branches,
+        "detached_leaves": [
+            _leaf(node, chains[node.node_id], run_frequency) for node in detached
+        ],
+        "statements": [
+            "every Q, RankIC and gate verdict below describes the effective window",
+            "ranking is per branch and truncated nowhere; the plan defers final selection",
+            "a factor reported as data-available is not a factor that passed a return threshold",
+        ],
+    }
+
+
+# ---- rendering -------------------------------------------------------------
+
+
+def _number(value: Any, places: int = 4) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, (int, float)):
+        return f"{float(value):.{places}f}".rstrip("0").rstrip(".") if isinstance(value, float) else str(value)
+    return str(value)
+
+
+def _metric_lines(metrics: Mapping[str, Any]) -> list[str]:
+    """A flat table for the scalars and a second table for anything nested.
+
+    ``metrics_by_year`` is a mapping of mappings, and printing it into one cell
+    produced a 400-character line nobody reads.  The nested numbers are the ones
+    a reader compares across years, so they get their own rows.
+    """
+
+    if not metrics:
+        return ["- metrics: none on record (no backtest produced them)"]
+    scalars = {key: value for key, value in metrics.items() if not isinstance(value, Mapping)}
+    nested = {key: value for key, value in metrics.items() if isinstance(value, Mapping)}
+    lines = ["| metric | value |", "| --- | --- |"]
+    for key in sorted(scalars):
+        lines.append(f"| `{key}` | {_number(scalars[key])} |")
+    for key in sorted(nested):
+        lines.append(f"| `{key}` | {len(nested[key])} group(s), listed below |")
+    for key in sorted(nested):
+        lines.append("")
+        lines.append(f"`{key}`:")
+        lines.append("")
+        lines.append("| group | metric | value |")
+        lines.append("| --- | --- | --- |")
+        groups = nested[key]
+        for group in sorted(groups):
+            inner = groups[group]
+            if isinstance(inner, Mapping):
+                for name in sorted(inner):
+                    lines.append(f"| {group} | `{name}` | {_number(inner[name])} |")
+            else:
+                lines.append(f"| {group} | value | {_number(inner)} |")
+    return lines
+
+
+def _critique_lines(step: Mapping[str, Any]) -> list[str]:
+    critique = step.get("critique") or {}
+    if not critique:
+        return []
+    source = str(critique.get("source") or "")
+    heading = f"critique ({source})" if source else "critique"
+    lines = [f"     - {heading}:"]
+    if critique.get("diagnosis"):
+        lines.append(f"       - diagnosis: {critique['diagnosis']}")
+    evidence = critique.get("evidence") or []
+    if evidence:
+        lines.append(f"       - evidence: {'; '.join(str(item) for item in evidence)}")
+    keeps = critique.get("must_keep") or []
+    if keeps:
+        lines.append(f"       - must keep: {'; '.join(str(item) for item in keeps)}")
+    if critique.get("success_criterion"):
+        lines.append(f"       - success criterion: {critique['success_criterion']}")
+    if critique.get("confidence") is not None:
+        lines.append(f"       - confidence: {_number(critique['confidence'])}")
+    issues = critique.get("issues") or []
+    if issues:
+        lines.append(f"       - refused first ({len(issues)}): {'; '.join(str(item) for item in issues)}")
+    if step.get("reading_rule"):
+        lines.append(f"       - reading rule: {step['reading_rule']}")
+    if step.get("factor_directive"):
+        lines.append(f"     - factor directive: {step['factor_directive']}")
+    if step.get("strategy_directive"):
+        lines.append(f"     - strategy directive: {step['strategy_directive']}")
+    return lines
+
+
+def _path_lines(path: Sequence[Mapping[str, Any]]) -> list[str]:
+    lines = ["- path from the root:"]
+    for index, step in enumerate(path, start=1):
+        label = f" — {step['label']}" if step.get("label") else ""
+        lines.append(
+            f"  {index}. `{step['node_id']}` {step.get('kind', '')}{label}, "
+            f"own Q {_number(step.get('own_q'))}"
+            + ("" if step.get("measurement_valid") else " (not a usable reading)")
+        )
+        lines.extend(_critique_lines(step))
+    return lines
+
+
+def _leaf_lines(index: int, leaf: Mapping[str, Any]) -> list[str]:
+    lines = [
+        f"### {index}. `{leaf['node_id']}` — own Q {_number(leaf['own_q'])}",
+        "",
+        f"- measurement: {'valid' if leaf['measurement_valid'] else 'not usable (thin sample)'}",
+        f"- gate: {'passed' if leaf['gate_passed'] else 'failed'}"
+        + (f" ({', '.join(str(item) for item in leaf['gate_failures'])})" if leaf["gate_failures"] else ""),
+        f"- depth: {leaf['depth']}, credits charged: {leaf['credits_charged']}",
+        f"- cadence: {leaf['strategy']['rebalance_frequency']} (from {leaf['strategy']['rebalance_frequency_source']})",
+        f"- intuition: `{leaf.get('intuition_id') or 'not on record'}` {leaf.get('intuition_title') or ''} "
+        f"(from the {leaf.get('intuition_source', 'branch')})",
+        "",
+        "Factors:",
+    ]
+    if not leaf["factors"]:
+        lines.append("- none on record")
+    for factor in leaf["factors"]:
+        expression = factor["expression"]
+        shown = f"`{expression}`" if expression else "expression not on record"
+        extras = [shown]
+        if factor["data_available"] is not None:
+            extras.append(f"data_available {_number(factor['data_available'])}")
+        if factor["rank_ic"] is not None:
+            extras.append(f"rank_ic {_number(factor['rank_ic'])}")
+        if factor["rank_icir"] is not None:
+            extras.append(f"rank_icir {_number(factor['rank_icir'])}")
+        lines.append(f"- `{factor['name']}`: {', '.join(extras)}")
+    strategy = leaf["strategy"]
+    lines.append("")
+    lines.append(
+        f"Strategy: top_n {strategy['top_n']}, weighting {strategy['weighting']}, "
+        f"weight_cap {_number(strategy['weight_cap'])}, "
+        f"gate layers {len(strategy['gating_layers'])}, factors {strategy['factor_count']}"
+    )
+    signal = {
+        key: value
+        for key, value in (strategy.get("signal") or {}).items()
+        if value != _SIGNAL_DEFAULTS.get(key)
+    }
+    if signal:
+        rendered = ", ".join(f"{key}={_number(value)}" for key, value in sorted(signal.items()))
+        lines.append(f"- signal: {rendered}")
+    else:
+        lines.append("- signal: every transform at its default")
+    lines.append("")
+    lines.extend(_metric_lines(leaf.get("metrics") or {}))
+    lines.append("")
+    lines.extend(_path_lines(leaf.get("path") or ()))
+    lines.append("")
+    return lines
+
+
+def _failed_lines(index: int, leaf: Mapping[str, Any]) -> list[str]:
+    lines = [
+        f"#### {index}. `{leaf['node_id']}` — no ranking",
+        "",
+        f"- error: {leaf.get('error') or 'none recorded'}",
+        f"- missing: {', '.join(leaf.get('missing') or []) or 'nothing named'}",
+        f"- depth: {leaf['depth']}, credits charged: {leaf['credits_charged']}",
+        f"- factors: {', '.join(leaf['factor_names']) or 'none'}",
+        "",
+    ]
+    lines.extend(_path_lines(leaf.get("path") or ()))
+    lines.append("")
+    return lines
+
+
+def render_markdown(report: Mapping[str, Any]) -> str:
+    """Render the dictionary as the human-readable report."""
+
+    evaluation = report.get("evaluation") or {}
+    credits = report.get("credits") or {}
+    lines = [
+        f"# Search run `{report.get('run_id', '')}`",
+        "",
+        f"- sidecar version {report.get('sidecar_version')}, runs completed {report.get('runs_completed')}, "
+        f"root `{report.get('root_id')}`",
+        f"- window: requested {evaluation.get('requested_start') or '?'} to {evaluation.get('requested_end') or '?'}, "
+        f"effective {evaluation.get('effective_start') or '?'} to {evaluation.get('effective_end') or '?'}",
+        f"- nodes {report.get('node_count')}, branches {report.get('branch_count')}, leaves {report.get('leaf_count')}",
+        f"- credits: {credits.get('spent_total')} spent in total, "
+        f"{credits.get('attributed_to_nodes')} attributed to nodes "
+        f"({'reconciled' if credits.get('reconciles') else 'NOT reconciled — see the note below'})",
+        "",
+    ]
+    if not credits.get("reconciles"):
+        lines.append(
+            "> The per-node credits do not add up to the run total. Either the sidecar predates the "
+            "per-node record, or a spend happened outside a node's backtest. The run total is the "
+            "number to trust; the per-leaf figures are the ones to read with care."
+        )
+        lines.append("")
+    for statement in report.get("statements") or ():
+        lines.append(f"> {statement}")
+    lines.append("")
+
+    for branch_index, branch in enumerate(report.get("branches") or (), start=1):
+        intuition = branch.get("intuition") or {}
+        title = str(intuition.get("title") or branch.get("root_node"))
+        lines.append(f"## Branch {branch_index} — {title}")
+        lines.append("")
+        if intuition.get("intuition_id"):
+            lines.append(f"- intuition id: `{intuition['intuition_id']}`")
+        if intuition.get("thesis"):
+            lines.append(f"- thesis: {intuition['thesis']}")
+        if intuition.get("mechanism"):
+            lines.append(f"- mechanism: {intuition['mechanism']}")
+        tags = intuition.get("mechanism_tags") or []
+        if tags:
+            lines.append(f"- mechanism tags: {', '.join(str(tag) for tag in tags)}")
+        lines.append(
+            f"- branch root: `{branch.get('root_node')}`, own Q {_number(branch.get('root_own_q'))}"
+        )
+        ranked = branch.get("leaves") or []
+        failed = branch.get("failed_leaves") or []
+        lines.append(f"- leaves: {len(ranked)} ranked, {len(failed)} without a ranking")
+        lines.append("")
+        if not ranked and not failed:
+            lines.append("No leaf hangs from this branch.")
+            lines.append("")
+        for index, leaf in enumerate(ranked, start=1):
+            lines.extend(_leaf_lines(index, leaf))
+        if failed:
+            lines.append(f"### Failed leaves ({len(failed)})")
+            lines.append("")
+            lines.append("Listed after the ranked leaves and outside the ranking: a leaf with no reading has no place in an order.")
+            lines.append("")
+            for index, leaf in enumerate(failed, start=1):
+                lines.extend(_failed_lines(index, leaf))
+
+    detached = report.get("detached_leaves") or []
+    if detached:
+        lines.append("## Leaves outside any branch")
+        lines.append("")
+        for index, leaf in enumerate(detached, start=1):
+            lines.extend(_failed_lines(index, {**leaf, "missing": _missing_from_record(leaf)}))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _missing_from_record(leaf: Mapping[str, Any]) -> list[str]:
+    missing: list[str] = []
+    if leaf.get("own_q") is None:
+        missing.append("own_q")
+    if not leaf.get("metrics"):
+        missing.append("metrics")
+    if not leaf.get("evaluated"):
+        missing.append("backtest (never ran)")
+    return missing
+
+
+# ---- writing ---------------------------------------------------------------
+
+
+def write_report(directory: str | Path, report: Mapping[str, Any]) -> tuple[Path, Path]:
+    """Write ``report.json`` and ``run_report.md`` beside the sidecar.
+
+    Each file is written under a temporary name and then replaced, so an
+    interrupted write leaves the previous report readable rather than half a
+    file that parses as neither JSON nor Markdown.
+    """
+
+    json_target = report_json_path(directory)
+    markdown_target = report_markdown_path(directory)
+    json_target.parent.mkdir(parents=True, exist_ok=True)
+    json_temporary = json_target.with_suffix(".json.tmp")
+    json_temporary.write_text(
+        json.dumps(dict(report), ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    json_temporary.replace(json_target)
+    markdown_temporary = markdown_target.with_suffix(".md.tmp")
+    markdown_temporary.write_text(render_markdown(report), encoding="utf-8")
+    markdown_temporary.replace(markdown_target)
+    return json_target, markdown_target

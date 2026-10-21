@@ -1023,6 +1023,11 @@ class SearchEngine:
         # did run, and a ledger that refunded failures would let a run retry a
         # broken configuration for free.
         self.ledger.spend("backtest", BACKTEST_CREDIT)
+        # Charged to the node in the same breath as the ledger, so the report's
+        # per-leaf cost comes from the spend itself instead of a later recount
+        # that could disagree with it.  Only this path charges: a cache hit above
+        # returns before here and a factor-less refusal never reaches the ledger.
+        node.credits_charged += BACKTEST_CREDIT
         try:
             outcome = self.evaluate(candidate)
         except Exception as error:  # noqa: BLE001 - isolation is the contract

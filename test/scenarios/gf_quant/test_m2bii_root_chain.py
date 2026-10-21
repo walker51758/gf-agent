@@ -71,6 +71,7 @@ from rdagent.scenarios.gf_quant.strategy.search.runner import (
     run_report,
     run_search,
 )
+from rdagent.scenarios.gf_quant.strategy.search.sidecar import load_state
 from rdagent.scenarios.gf_quant.strategy.search.tree import (
     MAX_FACTORS,
     TreeNode,
@@ -590,6 +591,21 @@ def test_the_chain_run_produces_roots_and_spends_one_credit_each(cache: SearchDa
     assert len(report["branches"]) == 2
     assert [leaf["node_id"] for leaf in report["leaves"]] == ["n0001", "n0002"]
     assert report["field_catalog"]["cache_root"] == str(cache.root)
+    # M4: the run leaves the two artefacts beside the sidecar, and the report
+    # covers exactly the leaves the sidecar holds.  A report that silently
+    # dropped a leaf would still look complete from the report's side, so the
+    # comparison is against the file the run actually wrote.
+    assert run.report_json is not None and run.report_json.exists()
+    assert run.report_markdown is not None and run.report_markdown.exists()
+    written = json.loads(run.report_json.read_text(encoding="utf-8"))
+    stored = load_state(run.sidecar)
+    reported = {
+        leaf["node_id"]
+        for branch in written["branches"]
+        for leaf in branch["leaves"] + branch["failed_leaves"]
+    }
+    assert reported == {node.node_id for node in stored.nodes.values() if not node.children}
+    assert written["credits"]["reconciles"], written["credits"]
 
 
 def test_two_different_factor_sets_cost_two_credits(cache: SearchDataCache, tmp_path: Path) -> None:

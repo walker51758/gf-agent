@@ -223,6 +223,13 @@ class TreeNode:
     # node with an error stays in the tree and stays readable.
     error: str | None = None
     terminal: bool = False
+    # Credits this node's own backtest took from the run's ledger.  Charged on
+    # the node rather than kept only at run level because the report asks what
+    # each leaf cost, and a run-level total cannot answer that once a search has
+    # more than one branch.  A configuration served from the evaluation cache
+    # costs nothing and stays at zero; a refusal (no factors) never reaches the
+    # ledger at all.
+    credits_charged: int = 0
     # The critique that produced this node's edit, and the two directive boxes it
     # filled.  Both live on the *child*: the question the report asks is "why does
     # this configuration exist", and the answer belongs with the configuration.
@@ -323,6 +330,7 @@ class TreeNode:
             "rebalance_frequency": self.rebalance_frequency,
             "error": self.error,
             "terminal": self.terminal,
+            "credits_charged": self.credits_charged,
             "expanded": self.expanded,
             "kind": self.node_kind,
             "critique": dict(self.critique),
@@ -390,6 +398,7 @@ def tree_node_from_payload(payload: Mapping[str, Any]) -> TreeNode:
         rebalance_frequency=payload.get("rebalance_frequency"),
         error=None if payload.get("error") is None else str(payload["error"]),
         terminal=bool(payload.get("terminal", False)),
+        credits_charged=int(payload.get("credits_charged", 0)),
         expanded=bool(payload.get("expanded", False)),
         node_kind=str(payload.get("kind", EDGE_MANUAL)),
         critique=_mapping(payload.get("critique")),

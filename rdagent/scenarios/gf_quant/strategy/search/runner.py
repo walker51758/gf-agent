@@ -86,6 +86,7 @@ from rdagent.scenarios.gf_quant.strategy.search.journal import (
     NullJournal,
     journal_path,
 )
+from rdagent.scenarios.gf_quant.strategy.search.report import build_report, write_report
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
     load_state,
     sidecar_path,
@@ -192,6 +193,11 @@ class SearchRun:
     # the nodes that do not, and it is stated once for the whole run because the
     # costs and the window are also run-level.
     rebalance_frequency: str = "monthly"
+    # The two M4 artefacts, written from the sidecar just after it is written.
+    # ``None`` only if the sidecar could not be re-read, which would itself be
+    # the bug worth reporting.
+    report_json: Path | None = None
+    report_markdown: Path | None = None
 
 
 def build_action_generator(
@@ -989,6 +995,18 @@ def run_search(
         effective_evaluation_start=effective_start,
         effective_evaluation_end=effective_end,
     )
+    # Rendered from the file that was just written rather than from the in-memory
+    # tree.  The acceptance asks the report and the sidecar to agree on node ids,
+    # metrics and credits, and rendering the file is the only version of that
+    # agreement worth asserting: a tree re-rendered from objects would agree with
+    # itself while the file said something else.
+    written = load_state(target)
+    report_json: Path | None = None
+    report_markdown: Path | None = None
+    if written is not None:
+        report_json, report_markdown = write_report(
+            sidecar_dir, build_report(written, run_frequency=rebalance_frequency)
+        )
     return SearchRun(
         result=result,
         sidecar=target,
@@ -1016,6 +1034,8 @@ def run_search(
         field_catalog=catalog,
         agent_chain=_agent_log(proposals).as_payload() if _agent_log(proposals) is not None else None,
         rebalance_frequency=rebalance_frequency,
+        report_json=report_json,
+        report_markdown=report_markdown,
     )
 
 

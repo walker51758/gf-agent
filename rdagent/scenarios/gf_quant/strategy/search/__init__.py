@@ -16,6 +16,7 @@ Entry points:
 * :mod:`budget` -- the unified credit counter and φ;
 * :mod:`engine` -- the selection / expansion / simulation / backpropagation loop;
 * :mod:`sidecar` -- tree persistence and continuation;
+* :mod:`report` -- every leaf under its branch, as ``report.json`` and ``run_report.md``;
 * :mod:`journal` -- the append-only record of what the search decided;
 * :mod:`control` -- pause / resume / stop, over a file the search polls.
 
@@ -110,6 +111,15 @@ from rdagent.scenarios.gf_quant.strategy.search.panel_source import (
     MissingPanelError,
     artifact_name_for,
 )
+from rdagent.scenarios.gf_quant.strategy.search.report import (
+    REPORT_JSON_FILENAME,
+    REPORT_MARKDOWN_FILENAME,
+    build_report,
+    render_markdown,
+    report_json_path,
+    report_markdown_path,
+    write_report,
+)
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
     SIDECAR_VERSION,
     SidecarState,
@@ -168,6 +178,8 @@ __all__ = [
     "ProposalSource",
     "Proposition",
     "REMOTE_BACKEND",
+    "REPORT_JSON_FILENAME",
+    "REPORT_MARKDOWN_FILENAME",
     "SIDECAR_VERSION",
     "STATE_PAUSED",
     "STATE_RUNNING",
@@ -181,6 +193,7 @@ __all__ = [
     "TreeNode",
     "artifact_name_for",
     "build_evaluator",
+    "build_report",
     "configuration_hash",
     "control_path",
     "default_cache_root",
@@ -192,6 +205,9 @@ __all__ = [
     "proposal_budget",
     "read_control_state",
     "read_events",
+    "render_markdown",
+    "report_json_path",
+    "report_markdown_path",
     "root_node",
     "sidecar_path",
     "synthesize_from_sidecar",
@@ -200,6 +216,7 @@ __all__ = [
     "update_fundamentals",
     "viewer_server",
     "write_control_state",
+    "write_report",
     "write_state",
 ]
 
