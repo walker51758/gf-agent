@@ -21,6 +21,7 @@ Four separable things are under test:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from rdagent.scenarios.gf_quant.strategy.candidate import (
 )
 from rdagent.scenarios.gf_quant.strategy.proposal import LLMStrategyProposalEngine
 from rdagent.scenarios.gf_quant.strategy.search.agent_source import AgentProposalSource
+from rdagent.scenarios.gf_quant.strategy.search.critique import CritiqueAgent
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import SearchDataCache, synthetic_cache
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import LocalBacktestEvaluator
 from rdagent.scenarios.gf_quant.strategy.search.factor_agent import (
@@ -130,6 +132,71 @@ def _factor(name: str = "mom_proxy_20", expression: str = "ts_mean(adjclose / ts
     return {"name": name, "family": "price_volume", "expression": expression, "hypothesis": "价格相对自身均线"}
 
 
+_CRITIQUE_TEMPLATE: dict[str, Any] = {
+    "diagnosis": "读数与门槛的差距集中在因子侧",
+    "evidence": ["材料里没有可引用的读数"],
+    "factor_directive": "用 ts_mean 重写表达式",
+    "strategy_directive": None,
+    "must_keep": [],
+    "success_criterion": "下一次回测的同一读数越过门槛",
+    "confidence": 0.55,
+}
+
+#: A critique that breaks the contract on purpose: 1234.567 is not a reading of
+#: any node, so the citation rule refuses it and the layer has to retry and then
+#: fall back.  The other rules pass, so the refusal is attributable to exactly
+#: one rule.
+_INVALID_CRITIQUE: dict[str, Any] = dict(
+    _CRITIQUE_TEMPLATE,
+    diagnosis="这一版故意不合格",
+    evidence=["换手 1234.567 倍过高"],
+)
+
+
+def _critique_answer(prompt: str) -> dict[str, Any]:
+    """A critique that passes the contract, built *from the prompt*.
+
+    Everything it quotes has to be something the node actually holds, and the only
+    place this double can learn that is the material it was given.  So it reads,
+    in order: the first ``- key: value`` metrics line; the first ``rank_ic=``
+    reading; a number out of the gate block.  The directive names a token from the
+    vocabulary block the prompt itself prints, which is the same tuple the contract
+    checks against.  Hard-coding either would make the test pass or fail depending
+    on what the synthetic cache happened to produce.
+    """
+
+    evidence: list[str] = []
+    metrics = re.findall(r"^- ([a-z_]+): (-?\d+(?:\.\d+)?)$", prompt, flags=re.M)
+    rank_ics = re.findall(r"rank_ic=(-?\d+(?:\.\d+)?)", prompt)
+    # Sections one to six are the material and nothing else: the rules text and
+    # the worked example come after the vocabulary block, so cutting there keeps
+    # the example's numbers (6.8, 0.061, ...) out of the answer -- quoting one of
+    # those would be exactly the violation the contract is there to catch.
+    material = prompt.split("一、这条直觉", 1)[-1].split("写因子框", 1)[0]
+    material_numbers = re.findall(r"-?\d+(?:\.\d+)?", material)
+    if metrics:
+        evidence = [f"{metrics[0][0]} {metrics[0][1]} 是当前读数"]
+    elif rank_ics:
+        evidence = [f"rank_ic {rank_ics[0]} 是当前读数"]
+    elif material_numbers:
+        evidence = [f"材料里的读数 {material_numbers[0]} 与门槛仍有距离"]
+    else:
+        evidence = ["材料里没有可引用的读数"]
+
+    tokens: list[str] = []
+    head = prompt.split("写因子框时可以点到的词", 1)
+    if len(head) == 2 and "\n" in head[1]:
+        line = head[1].split("\n", 2)[1]
+        tokens = [token.strip() for token in line.split("、") if token.strip()]
+
+    answer = dict(_CRITIQUE_TEMPLATE)
+    answer["evidence"] = evidence
+    answer["factor_directive"] = (
+        f"重写 {tokens[0]} 的表达式" if tokens else "重写因子集的表达式"
+    )
+    return answer
+
+
 class ScriptedBackend:
     """One answer per prompt shape, with the temperature each call received.
 
@@ -142,12 +209,26 @@ class ScriptedBackend:
     through to the strategy answer.
     """
 
-    def __init__(self, *, factors: list[dict[str, Any]] | None = None, frequency: str = "weekly") -> None:
+    def __init__(
+        self,
+        *,
+        factors: list[dict[str, Any]] | None = None,
+        frequency: str = "weekly",
+        bad_critique: bool = False,
+    ) -> None:
         self.factors = list(factors) if factors is not None else [_factor(), _factor("turnover_pressure_20", "ts_mean(turnover, 20)")]
         self.frequency = frequency
         self.temperatures: dict[str, Any] = {}
         self.prompts: dict[str, str] = {}
         self.calls = 0
+        #: How many times the critique prompt arrived.  The count is what proves
+        #: the critique layer is really being exercised: a source that silently
+        #: falls back would leave this at zero while every other assertion stayed
+        #: green.
+        self.critique_calls = 0
+        #: When set, the critique answer breaks the contract on purpose so the
+        #: retry-then-fallback path can be asserted instead of skipped.
+        self.bad_critique = bad_critique
 
     def build_messages_and_create_chat_completion(
         self, *, user_prompt: str, system_prompt: str, json_mode: bool = True, temperature=None, **_
@@ -185,6 +266,14 @@ class ScriptedBackend:
             self.temperatures["factor"] = temperature
             self.prompts["factor"] = user_prompt
             return json.dumps({"factors": list(self.factors)}, ensure_ascii=False)
+        if "你要批评" in user_prompt:
+            self.critique_calls += 1
+            self.temperatures["critique"] = temperature
+            self.prompts["critique"] = user_prompt
+            return json.dumps(
+                _critique_answer(user_prompt) if not self.bad_critique else _INVALID_CRITIQUE,
+                ensure_ascii=False,
+            )
         if "Design one" in user_prompt or "portfolio strategy" in user_prompt:
             self.temperatures["strategy"] = temperature
             self.prompts["strategy"] = user_prompt
@@ -251,6 +340,10 @@ def _agents(
         factor_agent=factor_agent,
         strategy_engine=strategy_engine,
         context_factory=context_factory,
+        # The critique layer is wired here rather than left ``None``: with no agent
+        # the source silently falls back to the rules, and every assertion in this
+        # file would pass while the M3 link had never been asked anything.
+        critique_agent=CritiqueAgent(backend=backend),
         run_frequency="monthly",
         directions={},
         field_catalog=catalog,
@@ -475,9 +568,15 @@ def test_the_chain_run_produces_roots_and_spends_one_credit_each(cache: SearchDa
     # a live model call -- two chain tests cost 426 s and 282 s that way.  A
     # registry key is cheap to assert and it is the only thing that would notice
     # the wiring reverting.
-    assert set(backend.prompts) == {"intuition", "judge", "factor", "strategy"}, (
+    #
+    # ``critique`` is the M3 link.  It is asserted by *name* rather than by the
+    # engine's outcome because a critique layer that quietly falls back leaves
+    # every other assertion in this file green: the tree still grows, the credits
+    # still add up, and the agent itself was never run.
+    assert set(backend.prompts) == {"intuition", "judge", "factor", "strategy", "critique"}, (
         f"every agent must answer through the injected backend, saw {sorted(backend.prompts)}"
     )
+    assert backend.critique_calls >= 1, "the critique layer must be asked through this backend"
     for node in roots:
         assert node.factor_names
         assert node.intuition and node.intuition.get("title")
@@ -716,6 +815,57 @@ def test_a_factor_edit_keeps_the_cadence_the_strategy_chose(cache: SearchDataCac
     assert proposals[0].rebalance_frequency is None, (
         "an edit inherits the node's cadence rather than setting one"
     )
+    # The agent's critique is what the child carries, not the rule fallback: this
+    # is the difference between "the layer was asked" (asserted in the run test,
+    # where no plan survives to carry anything) and "the answer was used".
+    assert proposals[0].critique.get("source") == "agent", (
+        f"the child must carry the agent's critique, saw {proposals[0].critique.get('source')!r}"
+    )
+    assert proposals[0].factor_directive, "the directive the critique filled must travel with the child"
+
+
+def test_an_unusable_critique_is_retried_once_and_then_replaced_by_the_rules(
+    cache: SearchDataCache, tmp_path: Path
+) -> None:
+    """The fallback path stays covered, with the answer supplied by the agent.
+
+    Wiring the critique branch above must not turn the fallback into dead code:
+    this case hands the layer a critique that cites a number the node does not
+    hold, and asserts the three things that make the fallback trustworthy -- one
+    retry (two calls), the refusal recorded, and a fallback that passes the same
+    contract the model was held to (its boxes are filled and its reading rule is
+    written down).
+    """
+
+    backend = ScriptedBackend(bad_critique=True)
+    source = _agents(
+        backend,
+        field_catalog(cache.root),
+        memory_path=tmp_path / "i.sqlite",
+        service=_Service({"Rank_IC": 0.01}),
+        strategy_engine=LLMStrategyProposalEngine(ScriptedBackend(frequency="weekly")),
+        context_factory=build_strategy_context_factory(
+            directions={}, evaluation_start=DATES[0].strftime("%Y-%m-%d"), evaluation_end=DATES[-1].strftime("%Y-%m-%d")
+        ),
+    )
+    source.produce_round()
+    root = source.seed_roots(1)[0]
+    node = _node_with(root, root.factor_names, provenance={"layer": "strategy"})
+    # A non-root leaf, so the critique -- not the first-expansion override --
+    # decides which box is filled.
+    node.depth = 2
+    node.metrics = {"annual_turnover": 3.1, "avg_holdings": 12.0, "sharpe": 0.44}
+    backend.factors = [_factor("adjclose_vol_10", "ts_std(adjclose, 10)")]
+
+    proposals = source.expand(node, 2)
+
+    assert backend.critique_calls == 2, "the contract asks for exactly one retry"
+    record = source.log.critiques[-1]
+    assert record["source"] == "rule_fallback"
+    assert record["issues"], "the refusal reason has to reach the report"
+    assert record["reading_rule"], "the report needs the aggregation that produced the boxes"
+    assert record["factor_directive"], "no reading trips, so the fallback fills the factor box"
+    assert proposals and {proposal.kind for proposal in proposals} == {"factor_edit"}
 
 
 def test_a_leaf_with_factors_and_no_strategy_is_offered_a_strategy_edit(

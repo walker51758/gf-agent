@@ -208,6 +208,33 @@ def test_the_fallback_fills_the_factor_box_when_nothing_trips() -> None:
     assert fallback_boxes(inputs) == (BOX_FACTOR,)
 
 
+def test_one_strong_factor_keeps_the_node_out_of_the_factor_box() -> None:
+    """The reading is the set's *best* member, and this is the case that proves it.
+
+    One factor reads 0.061 RankIC while the other two are far below the floor.
+    Under a per-member rule the factor box would be filled as well; under the
+    best-member rule it must not be, and the strategy box is the only one.  The
+    turnover reading trips on purpose so the assertion can tell the two rules
+    apart instead of riding on the "nothing trips, fill the factor box" default.
+    """
+
+    inputs = _inputs(
+        factor_stats={
+            "amihud_illiq_20d": {"rank_ic": 0.061, "rank_icir": 0.55, "data_available": True},
+            "turnover_20d": {"rank_ic": 0.002, "rank_icir": 0.05, "data_available": True},
+            "illiquidity_60d": {"rank_ic": 0.001, "rank_icir": 0.03, "data_available": True},
+        },
+        metrics={"annual_turnover": 8.0, "avg_holdings": 12.0},
+    )
+    assert fallback_boxes(inputs) == (BOX_STRATEGY,)
+
+    # And the rule that produced the boxes is written down, not left in a comment.
+    fallback = rule_fallback(inputs)
+    assert "最好成员" in fallback.reading_rule
+    assert "rank_ic 0.0610" in fallback.reading_rule
+    assert "annual_turnover 8.0000" in fallback.reading_rule
+
+
 def test_the_fallback_passes_the_contract_it_holds_the_model_to() -> None:
     """A fallback that failed `check` would move the problem one layer down."""
 
@@ -221,6 +248,7 @@ def test_the_fallback_passes_the_contract_it_holds_the_model_to() -> None:
     assert fallback.issues == (VIOLATION_BOTH_BOXES_EMPTY,)
     assert check(fallback, inputs) == ()
     assert fallback.wants_factor and fallback.wants_strategy
+    assert fallback.reading_rule, "the aggregation behind the boxes must reach the report"
 
 
 def test_a_fallback_with_no_metrics_at_all_still_passes_the_contract() -> None:

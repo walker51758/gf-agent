@@ -121,6 +121,7 @@ def critique_payload(
         "confidence": critique.get("confidence"),
         "source": critique.get("source"),
         "issues": list(critique.get("issues") or ()),
+        "reading_rule": critique.get("reading_rule"),
         "offered": int(offered),
     }
 

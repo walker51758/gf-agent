@@ -899,6 +899,10 @@ class AgentProposalSource:
                 self.log.frequency_notes.append(f"{node.node_id}: {note}")
             # A strategy that reproduces the configuration the node already holds is
             # not a plan: it would become a child that costs a node and buys nothing.
+            # The cost is not theoretical -- the engine treats a repeated
+            # configuration as a free cache hit, so a source that kept offering one
+            # would run the tree up to ``max_nodes`` without spending a credit, and
+            # the run would end on the node rail instead of on the budget.
             # The configuration hash is the right comparison because it is built with
             # a fixed candidate name, so two proposals that differ only in their label
             # are the same configuration.

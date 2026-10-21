@@ -49,10 +49,18 @@ CRITIQUE_RETRIES = 1
 
 # ---- the fallback's readings (plan 5.3, the sentence at line 308) -------------
 
-#: A factor set whose *best* member is below these is the layer to fix.  The
-#: plan gives the thresholds without saying how a set is aggregated; the best
-#: member is the reading used here, because a set in which one factor predicts
-#: and five do not is not evidence that the factor layer is broken.
+#: A factor set whose *best* member is below these is the layer to fix.  The plan
+#: gives the thresholds without saying how a set is aggregated, and the choice
+#: decides how often a node is sent back to the factor layer.  "Any member below"
+#: would fire on almost every node -- one weak factor out of six is the normal
+#: state -- and would keep the search circling the factor layer instead of moving
+#: the strategy.  A set in which one factor predicts and five do not is not
+#: evidence that the signal source is broken; the blend can still earn from its
+#: strongest member, so the factor box is filled only when even that one is below
+#: the floor.  The consequence is the opposite side of the same coin: the factor
+#: box is filled less often than a per-member rule would fill it, and the
+#: aggregation actually used is written into ``Critique.reading_rule`` so a
+#: reader of the report sees the rule, not only this comment.
 FALLBACK_RANK_IC_FLOOR = 0.01
 FALLBACK_RANK_ICIR_FLOOR = 0.2
 #: Annual turnover above this many times the book is trading, not investing.
@@ -85,7 +93,10 @@ class Critique:
 
     ``source`` is ``"agent"`` or ``"rule_fallback"``; ``issues`` records what the
     contract refused, so the report can say why a run fell back instead of
-    leaving it to look like the model simply agreed.
+    leaving it to look like the model simply agreed.  ``reading_rule`` is filled
+    only by the fallback and states which aggregation produced the boxes --
+    without it, "the factor box was not filled" and "the factor box was filled by
+    default" would read the same in the report.
     """
 
     diagnosis: str
@@ -97,6 +108,7 @@ class Critique:
     confidence: float
     source: str = "agent"
     issues: tuple[str, ...] = ()
+    reading_rule: str = ""
 
     def as_payload(self) -> dict[str, Any]:
         return {
@@ -109,6 +121,7 @@ class Critique:
             "confidence": self.confidence,
             "source": self.source,
             "issues": list(self.issues),
+            "reading_rule": self.reading_rule,
         }
 
     @property
@@ -460,6 +473,33 @@ def factor_side_reading(inputs: CritiqueInputs) -> tuple[float | None, float | N
     )
 
 
+def strategy_side_hits(inputs: CritiqueInputs) -> tuple[str, ...]:
+    """Which strategy-side readings tripped, each with the value that tripped it.
+
+    One definition, read by :func:`fallback_boxes` and by
+    :func:`rule_fallback`'s ``reading_rule``: a second copy would drift, and the
+    report would then claim a reason the box did not come from.
+    """
+
+    metrics = inputs.metrics or {}
+    hits: list[str] = []
+    turnover = _reading(metrics, "annual_turnover", "turnover")
+    if turnover is not None and turnover > FALLBACK_ANNUAL_TURNOVER_CEILING:
+        hits.append(f"annual_turnover {turnover:.4f} > {FALLBACK_ANNUAL_TURNOVER_CEILING}")
+    drawdown = _reading(metrics, "max_drawdown")
+    benchmark_drawdown = _reading(metrics, "benchmark_max_drawdown")
+    if (
+        drawdown is not None
+        and benchmark_drawdown is not None
+        and drawdown < benchmark_drawdown - FALLBACK_DRAWDOWN_GAP
+    ):
+        hits.append(f"max_drawdown {drawdown:.4f} 差于基准 {benchmark_drawdown:.4f} 超过 {FALLBACK_DRAWDOWN_GAP}")
+    holdings = _reading(metrics, "avg_holdings")
+    if holdings is not None and holdings < FALLBACK_MIN_HOLDINGS:
+        hits.append(f"avg_holdings {holdings:.4f} < {FALLBACK_MIN_HOLDINGS}")
+    return tuple(hits)
+
+
 def fallback_boxes(inputs: CritiqueInputs) -> tuple[str, ...]:
     """Which boxes the three readings fill (plan 5.3, the thresholds at line 308).
 
@@ -477,20 +517,7 @@ def fallback_boxes(inputs: CritiqueInputs) -> tuple[str, ...]:
     ):
         boxes.append(BOX_FACTOR)
 
-    metrics = inputs.metrics or {}
-    turnover = _reading(metrics, "annual_turnover", "turnover")
-    if turnover is not None and turnover > FALLBACK_ANNUAL_TURNOVER_CEILING:
-        boxes.append(BOX_STRATEGY)
-    drawdown = _reading(metrics, "max_drawdown")
-    benchmark_drawdown = _reading(metrics, "benchmark_max_drawdown")
-    if (
-        drawdown is not None
-        and benchmark_drawdown is not None
-        and drawdown < benchmark_drawdown - FALLBACK_DRAWDOWN_GAP
-    ):
-        boxes.append(BOX_STRATEGY)
-    holdings = _reading(metrics, "avg_holdings")
-    if holdings is not None and holdings < FALLBACK_MIN_HOLDINGS:
+    if strategy_side_hits(inputs):
         boxes.append(BOX_STRATEGY)
 
     if not boxes:
@@ -540,6 +567,7 @@ def rule_fallback(inputs: CritiqueInputs, *, issues: Sequence[str] = ()) -> Crit
         factor_directive = (
             f"重写因子集 {names} 的表达式或方向：该组最好的因子读数仍在门槛之下"
         )
+    hits = strategy_side_hits(inputs)
     if BOX_STRATEGY in boxes:
         touches: list[str] = []
         if holdings is not None and holdings < FALLBACK_MIN_HOLDINGS:
@@ -556,6 +584,24 @@ def rule_fallback(inputs: CritiqueInputs, *, issues: Sequence[str] = ()) -> Crit
             touches.append("top_n")
         strategy_directive = "调整持仓与调仓结构：" + "、".join(touches) + " 这组参数是读数指出的方向"
 
+    # Which aggregation produced the boxes, in words.  The report reads this
+    # field; without it "the factor box was not filled" and "the factor box was
+    # filled by default" would look identical after the fact.
+    readings: list[str] = []
+    if rank_ic is not None:
+        readings.append(f"rank_ic {rank_ic:.4f}")
+    if icir is not None:
+        readings.append(f"rank_icir {icir:.4f}")
+    if readings:
+        factor_note = (
+            "因子侧取组内最好成员（" + "、".join(readings) + f"），门槛 "
+            f"{FALLBACK_RANK_IC_FLOOR} / {FALLBACK_RANK_ICIR_FLOOR}；一个因子够强就不把节点推回因子层"
+        )
+    else:
+        factor_note = "因子侧没有可用读数，按默认规则填因子框"
+    strategy_note = ("策略侧触发：" + "、".join(hits)) if hits else "策略侧三项读数都没有触发"
+    reading_rule = factor_note + "；" + strategy_note
+
     diagnosis = "规则兜底：" + "；".join(evidence)
     return Critique(
         diagnosis=diagnosis,
@@ -567,6 +613,7 @@ def rule_fallback(inputs: CritiqueInputs, *, issues: Sequence[str] = ()) -> Crit
         confidence=0.0,
         source="rule_fallback",
         issues=tuple(issues),
+        reading_rule=reading_rule,
     )
 
 
