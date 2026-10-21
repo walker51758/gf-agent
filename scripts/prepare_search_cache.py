@@ -796,6 +796,24 @@ def shortfall(payload: Mapping[str, Any], threshold: float) -> list[str]:
     return sorted(lines)
 
 
+def _freeze_init(rqdatac: Any) -> None:
+    """Make every later ``init()`` a no-op for this process.
+
+    Two helpers this build depends on -- ``fundamental_cache.fetch_financials``
+    and ``fetch_industry`` -- call ``rqdatac.init()`` with no arguments.  That
+    call does not raise; it re-configures the client onto the machine's own
+    licence, so a run that had just connected with a supplied account silently
+    switches back to the one with no quota left, and the next pull dies with
+    ``QuotaExceeded`` far from the cause.
+
+    Rebinding the module's ``init`` here keeps the account that was chosen,
+    without touching those shared modules.  It is done after the real call, so
+    the account path itself still runs.
+    """
+
+    rqdatac.init = lambda *args, **kwargs: None  # noqa: ARG005 - deliberate no-op
+
+
 def connect(rqdatac: Any) -> str:
     """Boot rqdatac, preferring an account supplied through the environment.
 
@@ -819,7 +837,10 @@ def connect(rqdatac: Any) -> str:
     password = os.environ.get(RQDATAC_PASSWORD_ENV, "").strip()
     addr = os.environ.get(RQDATAC_ADDR_ENV, "").strip()
     if not (user and password and addr):
+        # The real call first, then the freeze: freezing before it would swallow
+        # the one init() the local route is supposed to make.
         rqdatac.init()
+        _freeze_init(rqdatac)
         return "local"
     try:
         rqdatac.init(username=user, password=password, addr=addr)
@@ -830,6 +851,7 @@ def connect(rqdatac: Any) -> str:
             "The vendor's message is suppressed because it can echo the password; "
             "check the three variables and the address whitelist."
         ) from None
+    _freeze_init(rqdatac)
     return "env"
 
 

@@ -1605,6 +1605,47 @@ def test_all_three_variables_are_passed_to_init(monkeypatch) -> None:
     ]
 
 
+def test_a_later_bare_init_cannot_switch_the_account_back(monkeypatch) -> None:
+    """The frozen init is what keeps a build on the account it connected with.
+
+    ``fundamental_cache.fetch_financials`` and ``fetch_industry`` each call
+    ``rqdatac.init()`` with no arguments.  On a real client that call does not
+    raise -- it changes settings, switching back to the locally installed
+    licence -- so a build would connect with the supplied account, pull nothing
+    from it, and die later with a quota error.  After ``connect`` those calls
+    must be no-ops.
+    """
+
+    _clear_account_env(monkeypatch)
+    monkeypatch.setenv(prep.RQDATAC_USER_ENV, "account")
+    monkeypatch.setenv(prep.RQDATAC_PASSWORD_ENV, "passphrase")
+    monkeypatch.setenv(prep.RQDATAC_ADDR_ENV, "10.0.0.1:1234")
+    recorder = _RecordingInit()
+    fake = types.SimpleNamespace(init=recorder)
+
+    assert prep.connect(fake) == "env"
+    assert len(recorder.calls) == 1, "the account call must still happen once"
+
+    # What the downstream helpers do.
+    fake.init()
+    fake.init()
+
+    assert len(recorder.calls) == 1, "a later bare init() must not reach the real client"
+
+
+def test_the_local_route_is_frozen_too(monkeypatch) -> None:
+    """With no account the local licence is chosen once and then left alone."""
+
+    _clear_account_env(monkeypatch)
+    recorder = _RecordingInit()
+    fake = types.SimpleNamespace(init=recorder)
+
+    assert prep.connect(fake) == "local"
+    fake.init()
+
+    assert len(recorder.calls) == 1, "only the initial local init() may run"
+
+
 def test_a_refused_account_does_not_echo_the_password(monkeypatch) -> None:
     """The vendor's message can contain the arguments, so it is not forwarded."""
 
