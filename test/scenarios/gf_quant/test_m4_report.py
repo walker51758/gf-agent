@@ -104,6 +104,10 @@ def _sidecar(tmp_path: Path) -> object:
             "data_available": True,
             "rank_ic": 0.031,
             "rank_icir": 0.42,
+            # The factor gate's verdict: evidence the report prints and the
+            # search never reads.
+            "gate_status": "rejected",
+            "gate_failures": ["min_abs_rank_ic"],
         }
     }
     nodes = {
@@ -326,6 +330,27 @@ def test_the_markdown_shows_every_node_and_number_the_json_holds(tmp_path: Path)
     top = max(ranked, key=lambda leaf: leaf["own_q"])
     assert f"{top['own_q']:.4f}".rstrip("0").rstrip(".") in markdown
     assert "ts_delta(inventory_to_sales, 20)" in markdown
+
+
+def test_the_factor_gate_verdict_is_reported_and_marked_informational(tmp_path: Path) -> None:
+    """The report answers "did the factor gate reject this", and says it is not a
+    filter: the same leaf is ranked on its own Q, above a factor the gate refused.
+    """
+
+    report = build_report(_sidecar(tmp_path))
+    leaf = next(
+        leaf
+        for branch in report["branches"]
+        for leaf in branch["leaves"]
+        if leaf["node_id"] == "root/a/0"
+    )
+    factor = next(item for item in leaf["factors"] if item["name"] == "inv_mom_20")
+    assert factor["gate_status"] == "rejected"
+    assert factor["gate_failures"] == ["min_abs_rank_ic"]
+    markdown = render_markdown(report)
+    assert "factor gate rejected (min_abs_rank_ic)" in markdown
+    assert "informational" in markdown
+    assert "never screens on it" in markdown
 
 
 def test_writing_leaves_two_files_beside_the_sidecar(tmp_path: Path) -> None:

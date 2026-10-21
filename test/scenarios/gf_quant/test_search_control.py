@@ -370,9 +370,18 @@ def test_a_stopped_run_leaves_a_loadable_tree(tmp_path: Path) -> None:
         total_credits=4,
         continue_existing=False,
         auto_wire_proposals=False,
+        # This test is about the control file, not about the proposal layer.
+        # Without this the run assembles the four-agent chain with the
+        # repository's own backend and blocks inside a live model call: measured
+        # at 600 s with the stack in ``IntuitionAgent.generate`` before this was
+        # pinned down.  The declared source builds its roots from the cached
+        # return panel, so the tree is a fixed fixture and the assertions below
+        # describe the loop's behaviour rather than a model's output.
+        agent_chain=False,
         seed=5,
     )
 
+    assert run.agent_chain is None, "this run must not have consulted a model"
     assert run.stopped is True
     assert run.result.ledger.spent == 0
     state = load_state(sidecar_path(sidecar_dir))

@@ -460,20 +460,29 @@ def test_two_full_runs_agree_on_their_tree(tmp_path: Path) -> None:
     cache = synthetic_cache(cache_root, symbols=SYMBOLS, dates=DATES, seed=11)
 
     sides = {}
+    runs = {}
     for label, journalled in (("with", True), ("without", False)):
         directory = tmp_path / f"run_{label}"
         directory.mkdir()
-        run_search(
+        runs[label] = run_search(
             cache=cache,
             sidecar_dir=directory,
             total_credits=6,
             continue_existing=False,
             auto_wire_proposals=False,
+            # The subject here is the journal, not the proposal layer.  Without
+            # this the run assembles the four-agent chain with the repository's
+            # own backend and blocks in a live model call (measured at 600 s, the
+            # stack sitting in ``IntuitionAgent.generate``).  The declared source
+            # derives its roots from the cached return panel, so both runs are
+            # the same fixed tree and the comparison below is about the recorder.
+            agent_chain=False,
             journal_enabled=journalled,
             seed=3,
         )
         sides[label] = _payload_without_run_id(sidecar_path(directory))
 
+    assert runs["with"].agent_chain is None, "this run must not have consulted a model"
     assert sides["with"] == sides["without"]
 
     with_events = read_events(journal_path(tmp_path / "run_with"))

@@ -211,6 +211,12 @@ def factor_stats_from(verdicts: Sequence[Any]) -> dict[str, dict[str, Any]]:
             # on 12% of names from one that predicts everywhere.
             "coverage": payload.get("coverage"),
             "turnover": payload.get("turnover"),
+            # What the factor gate decided, kept as evidence only.  Nothing in
+            # this module, in the engine, or in the selection score reads these
+            # two keys: the search screens on data completeness, and a gate
+            # verdict that fed selection would silently become a return screen.
+            "gate_status": payload.get("gate_status", ""),
+            "gate_failures": list(payload.get("gate_failures") or ()),
             "reason": payload.get("reason", ""),
         }
     return stats

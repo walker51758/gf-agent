@@ -103,6 +103,14 @@ class FactorVerdict:
     status: str
     reason: str = ""
     metrics: Mapping[str, Any] = field(default_factory=dict)
+    #: The *factor gate's* verdict, carried for the report and for nothing else.
+    #: ``status`` above is this middleware's own reading of data availability;
+    #: this pair is what the acceptance service said about the factor's returns.
+    #: No branch may read it: the search screens on data completeness only, and a
+    #: gate that fed selection would turn "the factor computes" into "the factor
+    #: passed a return threshold" (plan 5.3 keeps those apart).
+    gate_status: str = ""
+    gate_failures: tuple[str, ...] = ()
 
     AVAILABLE = "data_available"
     UNPARSEABLE = "expression_unparseable"
@@ -131,6 +139,10 @@ class FactorVerdict:
             # three days".  They used to stop at this method.
             "coverage": _metric(self.metrics, "coverage", "Coverage"),
             "turnover": _metric(self.metrics, "turnover", "Turnover"),
+            # Informational: what the factor gate decided.  Nothing downstream
+            # screens on it; see the field comment on the dataclass.
+            "gate_status": self.gate_status,
+            "gate_failures": list(self.gate_failures),
         }
 
 
@@ -616,21 +628,26 @@ class DataValidationMiddleware:
             return verdict
         # ``status`` on the record is the *gate's* verdict and is deliberately
         # not read here: a rejected factor that still computes is data-available,
-        # and the plan wants those two facts kept apart.
-        #
-        # Consequence worth knowing before someone goes looking for a bug:
-        # ``record.status`` and ``record.gate_failures`` are dropped at this
-        # point, so "did this factor pass the *factor* gate" is not recorded
-        # anywhere downstream -- not on the node, not in the sidecar, not in the
-        # report.  The ``gate_passed`` the report prints is the *strategy* gate of
-        # that node, which is what plan 5.3's sixth group asks the critique to
-        # reason about.  Carrying the factor gate's verdict is a separate change,
-        # not an oversight in this one.
+        # and the plan wants those two facts kept apart.  The verdict itself is
+        # carried alongside as evidence (``gate_status``/``gate_failures``) and is
+        # read by no branch of the search -- it reaches the report and stops
+        # there.  Carrying it is the difference between "the report cannot say
+        # whether the factor gate rejected this" and "the report says so, and the
+        # search still ignored it".
+        gate_status = str(getattr(result.record, "status", "") or "")
+        gate_failures = tuple(
+            str(item) for item in (getattr(result, "gate_failures", ()) or ())
+        )
+        if not gate_failures:
+            metadata = getattr(result.record, "metadata", None) or {}
+            gate_failures = tuple(str(item) for item in (metadata.get("gate_failures") or ()))
         verdict = FactorVerdict(
             draft=draft,
             status=FactorVerdict.AVAILABLE,
             reason="",
             metrics=metrics,
+            gate_status=gate_status,
+            gate_failures=gate_failures,
         )
         self.verdicts.append(verdict)
         return verdict

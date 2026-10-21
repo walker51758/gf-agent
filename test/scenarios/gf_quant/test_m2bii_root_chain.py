@@ -299,9 +299,16 @@ class ScriptedBackend:
 class _Service:
     """An acceptance service whose verdicts carry the metrics a test dictates."""
 
-    def __init__(self, metrics: dict[str, Any], *, status: str = "accepted") -> None:
+    def __init__(
+        self,
+        metrics: dict[str, Any],
+        *,
+        status: str = "accepted",
+        gate_failures: tuple[str, ...] = (),
+    ) -> None:
         self.metrics = metrics
         self.status = status
+        self.gate_failures = tuple(gate_failures)
         self.seen: list[Any] = []
 
     def process(self, candidate: Any) -> Any:
@@ -310,7 +317,7 @@ class _Service:
         record.metrics = dict(self.metrics)
         record.status = self.status
         record.name = candidate.name
-        return type("Result", (), {"record": record, "gate_failures": ()})()
+        return type("Result", (), {"record": record, "gate_failures": self.gate_failures})()
 
 
 def _agents(
@@ -616,6 +623,27 @@ def test_the_chain_run_produces_roots_and_spends_one_credit_each(cache: SearchDa
     }
     assert reported == {node.node_id for node in stored.nodes.values() if not node.children}
     assert written["credits"]["reconciles"], written["credits"]
+    # The factor gate's verdict travels as evidence and is read by nothing: these
+    # roots are scored (own_q is asserted above) although this fixture's gate
+    # rejects every factor on sample size, and the report has to say so per
+    # factor.  The comparison is against the node rather than against a literal,
+    # because the failure names belong to the gate, not to the report.
+    stored_factors = {
+        name: stats for node in roots for name, stats in (node.factor_stats or {}).items()
+    }
+    assert stored_factors, "the roots carry per-factor readings"
+    assert any(
+        stats.get("gate_status") == "rejected" for stats in stored_factors.values()
+    ), "the fixture's gate must reject something for this assertion to mean anything"
+    reported_factors = {
+        factor["name"]: factor
+        for branch in written["branches"]
+        for leaf in branch["leaves"] + branch["failed_leaves"]
+        for factor in leaf["factors"]
+    }
+    for name, stats in stored_factors.items():
+        assert reported_factors[name]["gate_status"] == stats["gate_status"]
+        assert reported_factors[name]["gate_failures"] == list(stats["gate_failures"])
 
 
 def test_two_different_factor_sets_cost_two_credits(cache: SearchDataCache, tmp_path: Path) -> None:
@@ -700,13 +728,21 @@ def test_rank_ic_is_written_onto_the_node_and_never_screens(cache: SearchDataCac
 
 
 def test_a_gate_rejection_does_not_make_a_factor_unavailable(cache: SearchDataCache, tmp_path: Path) -> None:
-    """``status`` on the record is the gate's verdict; availability is the screen's."""
+    """``status`` on the record is the gate's verdict; availability is the screen's.
+
+    The verdict now travels as evidence -- ``gate_status`` and ``gate_failures``
+    reach the node's factor statistics and the report -- so this is also the test
+    that says carrying it changed nothing: the factor is still admitted, and the
+    gate's word is recorded beside it rather than read.
+    """
 
     source = _agents(
         ScriptedBackend(),
         field_catalog(cache.root),
         memory_path=tmp_path / "i.sqlite",
-        service=_Service({"Rank_IC": -0.2}, status="rejected"),
+        service=_Service(
+            {"Rank_IC": -0.2}, status="rejected", gate_failures=("min_abs_rank_ic",)
+        ),
     )
     root_round = source.produce_round()
     assert all(outcome.became_a_root for outcome in root_round.outcomes)
@@ -714,6 +750,19 @@ def test_a_gate_rejection_does_not_make_a_factor_unavailable(cache: SearchDataCa
         verdict.status == FactorVerdict.AVAILABLE
         for outcome in root_round.outcomes
         for verdict in outcome.verdicts
+    )
+    assert all(outcome.factor_names for outcome in root_round.outcomes)
+    assert all(
+        verdict.as_payload()["gate_status"] == "rejected"
+        for outcome in root_round.outcomes
+        for verdict in outcome.verdicts
+        if verdict.available
+    )
+    assert all(
+        "min_abs_rank_ic" in verdict.as_payload()["gate_failures"]
+        for outcome in root_round.outcomes
+        for verdict in outcome.verdicts
+        if verdict.available
     )
 
 

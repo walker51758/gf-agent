@@ -140,6 +140,11 @@ def _factors(node: TreeNode) -> list[dict[str, Any]]:
                 "data_available": entry.get("data_available"),
                 "rank_ic": entry.get("rank_ic"),
                 "rank_icir": entry.get("rank_icir"),
+                # The factor gate's verdict.  Evidence, not a filter: the search
+                # admits a factor on data availability alone, so a rejected
+                # factor is still in the set below and still has a reading.
+                "gate_status": entry.get("gate_status"),
+                "gate_failures": list(entry.get("gate_failures") or ()),
             }
         )
     return records
@@ -295,6 +300,11 @@ def build_report(state: SidecarState, *, run_frequency: str = "monthly") -> dict
             "every Q, RankIC and gate verdict below describes the effective window",
             "ranking is per branch and truncated nowhere; the plan defers final selection",
             "a factor reported as data-available is not a factor that passed a return threshold",
+            (
+                "the per-factor gate column is the *factor* gate's verdict and is informational: "
+                "the search admits factors on data completeness and never screens on it; the "
+                "gate on a leaf's own line is the *strategy* gate of that node"
+            ),
         ],
     }
 
@@ -402,7 +412,7 @@ def _leaf_lines(index: int, leaf: Mapping[str, Any]) -> list[str]:
         f"- intuition: `{leaf.get('intuition_id') or 'not on record'}` {leaf.get('intuition_title') or ''} "
         f"(from the {leaf.get('intuition_source', 'branch')})",
         "",
-        "Factors:",
+        "Factors (the gate column is the factor gate's verdict; the search does not screen on it):",
     ]
     if not leaf["factors"]:
         lines.append("- none on record")
@@ -416,6 +426,15 @@ def _leaf_lines(index: int, leaf: Mapping[str, Any]) -> list[str]:
             extras.append(f"rank_ic {_number(factor['rank_ic'])}")
         if factor["rank_icir"] is not None:
             extras.append(f"rank_icir {_number(factor['rank_icir'])}")
+        gate_status = factor.get("gate_status")
+        failures = factor.get("gate_failures") or ()
+        if gate_status:
+            extras.append(
+                f"factor gate {gate_status}"
+                + (f" ({', '.join(str(item) for item in failures)})" if failures else "")
+            )
+        else:
+            extras.append("factor gate not on record")
         lines.append(f"- `{factor['name']}`: {', '.join(extras)}")
     strategy = leaf["strategy"]
     lines.append("")
