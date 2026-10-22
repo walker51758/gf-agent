@@ -358,19 +358,24 @@ def test_strategy_registry_upsert_and_query(tmp_path) -> None:
     assert [record.name for record in registry.list(status="retired")] == [candidate.name]
     assert registry.list(status="accepted") == []
 
-    with pytest.raises(Exception):
-        # Names are unique, mirroring the factor registry contract.
-        registry.upsert(
-            StrategyRecord(
-                strategy_id="gf_strategy_other",
-                name=candidate.name,
-                universe=stored.universe,
-                rule=stored.rule,
-                spec_json=stored.spec_json,
-                factor_names=stored.factor_names,
-                status="accepted",
-            )
+    # A name is a label, not an identity: the same name under a different
+    # strategy_id is a second version of that strategy and is stored beside the
+    # first rather than refused.  See test_registry_migration.py for the schema
+    # that makes it possible.
+    sibling = registry.upsert(
+        StrategyRecord(
+            strategy_id="gf_strategy_other",
+            name=candidate.name,
+            universe=stored.universe,
+            rule=stored.rule,
+            spec_json=stored.spec_json,
+            factor_names=stored.factor_names,
+            status="accepted",
         )
+    )
+    assert sibling.strategy_id == "gf_strategy_other"
+    assert {record.strategy_id for record in registry.list()} == {strategy_id, "gf_strategy_other"}
+    assert registry.get_by_name(candidate.name) is not None
 
 
 # ---- acceptance service ----------------------------------------------------

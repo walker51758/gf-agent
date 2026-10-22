@@ -1,6 +1,6 @@
 # GF 量化搜索的工程陷阱
 
-行号对应提交 `0d6512f` 的代码。
+行号对应 `feat/intuition-proposal-tree` 上本次注册表改动之后的代码。
 
 ## 一、评测窗口：请求的区间和打分的区间不是同一个
 
@@ -61,22 +61,36 @@ Q 与门槛并列、从不相乘（`evaluator.py:19-23`）。背测算出数就�
 
 ### 症状
 
-改了因子的表达式、名字没动，注册时抛 `sqlite3.IntegrityError: UNIQUE constraint failed: factors.name`；或者反过来，同名在库里只有一行，新版本把旧的覆盖掉，历史结果指不回去。
+改了因子的表达式、名字没动，注册时抛 `sqlite3.IntegrityError: UNIQUE constraint failed: factors.name`——报错里的约束是 `name`，而代码以为自己按 `factor_id` 写入。策略表同一个形状，同一个错。
 
 ### 根因
 
-身份键换了，约束没跟着撤。因子身份现在是 `(name, expression)` 的哈希（`registry.py:152-156`，唯一取值处是 `service.py:439`），写入的冲突键也换成了 `factor_id`（`registry.py:98`），但建表语句里 `name TEXT NOT NULL UNIQUE` 还在（`registry.py:51`）。`CREATE TABLE IF NOT EXISTS` 不改已存在的库，所以这条约束在老库和新库里都活着。策略那边刻意是另一张表、另一个文件（`strategy/registry.py:1-8`），形状一样：`strategy_id` 按哈希（`:169`），`name` 同样 UNIQUE（`:59`）——只修一边，另一个还留着同一个洞。
+身份键换了，表上的约束没跟着撤。因子身份是 `(name, expression)` 的哈希，策略身份是 `(name, spec)` 的哈希（`registry.py:194`、`strategy/registry.py:207`），写入的冲突键也早就换成了 `factor_id` / `strategy_id`；但两张表建表时都写着 `name TEXT NOT NULL UNIQUE`。插入先撞 `name` 的唯一索引，`ON CONFLICT(factor_id)` 根本没机会生效。`CREATE TABLE IF NOT EXISTS` 只保证表存在，不修改已有表的定义，所以老库会一直带着这条约束，光改建表语句治不了。
 
 ### 现在的做法
 
-一半。`factor_id` 已按 `(name, expression)` 版本化，同名不同表达式得到两个 id，`upsert` 走 `ON CONFLICT(factor_id)` 能就地更新同一版本。但 `name` 的 UNIQUE 仍在 schema 里，同名新表达式照样撞。要真版本化，得撤掉那条约束，或把名字拆成显示名加版本号，这一步没做。
+两张表的 `name` 都不带唯一约束（`registry.py:26`、`strategy/registry.py:31`），身份只认哈希 id：同名不同表达式是两个 id、两行并存；同名同表达式再写一次落到 `ON CONFLICT(<id>)`，就地更新而不是插第二行。
+
+老库不用手动处理。构造注册表时会检测 `name` 上的唯一索引，发现就重建表搬数据（`registry.py:79`、`strategy/registry.py:91`），两个表走同一个助手（`sqlite_migration.py:54`）。SQLite 没有 `ALTER TABLE ... DROP CONSTRAINT`，所以是「建新表 → 按列拷行 → 校验行数 → 删旧表 → 改名」。拷贝前后比对行数（`sqlite_migration.py:99`），不一致就回滚并抛 `RegistryMigrationError`；重建后再跑 `PRAGMA foreign_key_check`，`dedup_of` 悬空的库同样回滚，宁可失败也不留半张表。约束已经不在时直接返回、不写数据，所以每次构造都可以放心调用。
+
+迁移后的表与新库逐字相同：两边共用同一份列定义常量，测试里有一条专门比对括号内的定义体。
+
+`get_by_name` 的语义跟着变了。名字不再唯一，它返回最近更新的那一行（`registry.py:162`、`strategy/registry.py:181`），按名字问的调用方拿到的仍是这个名字当前的状态。
 
 ### 实测
 
-探针对同名 `momentum_20`、表达式分别取 20 日与 60 日均值：两个 id 不同（`gf_3c2732f717b641b5` 与 `gf_2261260a3d7e6c7a`），第二次写入抛 `IntegrityError: UNIQUE constraint failed: factors.name`，库里仍是 1 行。
+迁移前，探针对同名 `momentum_20` 的两条表达式（20 日与 60 日均值）写入第二条时抛 `IntegrityError: UNIQUE constraint failed: factors.name`，库里 1 行。现在同样的两步写入，两个 id（`gf_3c2732f717b641b5` 与 `gf_2261260a3d7e6c7a`）都在，`list()` 返回 2 行。
+
+真实归档库副本（`search_archive_2223_budget12` 下那份 `factor_registry.sqlite`）：迁移前 53 行且带唯一约束，迁移后仍是 53 行、逐行内容一致、约束消失。
 
 ### 怎么快速识别它又回来了
 
-- `sqlite3 .schema factors` 里还能看到 `name TEXT NOT NULL UNIQUE`。
-- `SELECT name, COUNT(*) FROM factors GROUP BY name HAVING COUNT(*) > 1` 恒为空——不是没有重名，是重名写不进来。
-- 拿同名不同表达式的两条记录连续 `upsert` 一次，抛 `IntegrityError` 就是它。
+- `sqlite3 .schema factors` 里又出现 `name TEXT NOT NULL UNIQUE`。
+- `SELECT name, COUNT(*) FROM factors GROUP BY name HAVING COUNT(*) > 1` 返回空——这条查询现在本来就该有结果，空说明版本化没生效。
+- 同名不同表达式连续 `upsert` 一次，抛 `IntegrityError` 就是它。
+
+### 已知限制
+
+- 并发首次打开同一个旧库：重建走 `BEGIN IMMEDIATE`，两个进程不会同时改；后到者拿到锁后可能再重建一次，行不会丢，只是白做一遍。等锁超时会抛 `database is locked`，重开一次即可。这一条没有实测。
+- 数据库必须可写。只读介质上打开旧库会在重建时报错，不会退化成「只读也能用」。
+- 重建失败一律抛 `RegistryMigrationError`，不回退到「同名加版本后缀」的临时方案：改名会污染身份，宁可失败让人看见。
