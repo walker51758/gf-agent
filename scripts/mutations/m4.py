@@ -11,7 +11,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(r"D:\BigFiles\gf-agent")
+# The repository root, derived from this file instead of being spelled out.  A
+# root baked in here means the list only works on the checkout it was written on,
+# and -- worse -- a runner that resolves these paths against a copy still writes
+# to the absolute path, so the mutation lands in the real repository while pytest
+# runs somewhere else.  This file lives at <repo>/scripts/mutations/<name>.py.
+ROOT = Path(__file__).resolve().parents[2]
 PYTHON = r"D:\python_envs\gf_agent\Scripts\python.exe"
 TESTS = ROOT / "test" / "scenarios" / "gf_quant"
 
