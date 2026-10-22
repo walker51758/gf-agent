@@ -637,6 +637,221 @@ def _last_trading_day(prices: pd.DataFrame) -> str:
     return pd.to_datetime(prices["dt"]).max().strftime("%Y-%m-%d")
 
 
+def _instrument_field(record: Any, *names: str) -> Any:
+    """Read a field from an Instrument object or from a mapping."""
+
+    for name in names:
+        if isinstance(record, Mapping) and name in record:
+            return record[name]
+        value = getattr(record, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+def _as_date(value: Any) -> pd.Timestamp | None:
+    """A date from the vendor, or ``None`` when it is not a usable date.
+
+    rqdatac reports a live instrument's delisting as ``0000-00-00``, which
+    pandas turns into a year-0 timestamp.  Treating that as a real date would
+    make every live name look delisted in antiquity.
+    """
+
+    if value is None:
+        return None
+    try:
+        stamp = pd.Timestamp(value)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(stamp) or getattr(stamp, "year", 0) <= 1900:
+        return None
+    return stamp.normalize()
+
+
+def diagnose_symbols(
+    rqdatac: Any,
+    symbols: Sequence[str],
+    *,
+    start: str = PRICE_START,
+    end: str = PRICE_END,
+) -> dict[str, dict[str, Any]]:
+    """Classify each symbol by whether it can serve the requested window.
+
+    One ``instruments`` call for the whole list.  Statuses:
+
+    * ``serves_window`` -- listed at or before the start and not delisted inside.
+    * ``late_listing`` -- lists inside the window.  **Usable**: its rows begin at
+      the listing date and that date is recorded; nothing is filled backwards.
+    * ``not_found`` -- the vendor has no record for the code.  Not usable.
+    * ``delisted_before_window`` / ``listed_after_window`` -- not usable.
+
+    A diagnosis that cannot run -- the call raises, or it returns no record for
+    *any* symbol, which means the endpoint answered with nothing useful rather
+    than that every code is invalid -- is reported as ``undiagnosed`` and marked
+    usable, so an endpoint problem never silently rewrites the universe.
+    """
+
+    wanted = [str(symbol) for symbol in symbols]
+    if not wanted:
+        return {}
+    try:
+        payload = rqdatac.instruments(wanted)
+    except Exception as exc:  # noqa: BLE001 - recorded, not raised
+        return {
+            symbol: {
+                "status": "undiagnosed",
+                "usable": True,
+                "reason": f"instruments() raised {type(exc).__name__}",
+            }
+            for symbol in wanted
+        }
+
+    table: dict[str, Any] = {}
+    if payload is None:
+        table = {}
+    elif isinstance(payload, pd.DataFrame):
+        for index, row in payload.iterrows():
+            table[str(_instrument_field(row.to_dict(), "order_book_id", "symbol") or index)] = row.to_dict()
+    elif isinstance(payload, (list, tuple)):
+        for item in payload:
+            key = _instrument_field(item, "order_book_id", "symbol")
+            if key is not None:
+                table[str(key)] = item
+    else:
+        key = _instrument_field(payload, "order_book_id", "symbol")
+        if key is not None:
+            table[str(key)] = payload
+
+    contract_start, contract_end = pd.Timestamp(start), pd.Timestamp(end)
+    records: dict[str, dict[str, Any]] = {}
+    for symbol in wanted:
+        record = table.get(symbol)
+        if record is None:
+            records[symbol] = {
+                "status": "not_found",
+                "usable": False,
+                "reason": "the vendor has no instrument record for this code",
+            }
+            continue
+        listed = _as_date(_instrument_field(record, "listed_date"))
+        delisted = _as_date(_instrument_field(record, "de_listed_date", "delisted_date"))
+        base = {
+            "listed_date": listed.strftime("%Y-%m-%d") if listed is not None else None,
+            "de_listed_date": delisted.strftime("%Y-%m-%d") if delisted is not None else None,
+        }
+        if delisted is not None and delisted < contract_start:
+            records[symbol] = {
+                **base,
+                "status": "delisted_before_window",
+                "usable": False,
+                "reason": f"delisted {base['de_listed_date']}, before the window starts",
+            }
+        elif listed is not None and listed > contract_end:
+            records[symbol] = {
+                **base,
+                "status": "listed_after_window",
+                "usable": False,
+                "reason": f"lists {base['listed_date']}, after the window ends",
+            }
+        elif listed is not None and listed > contract_start:
+            records[symbol] = {
+                **base,
+                "status": "late_listing",
+                "usable": True,
+                "actual_start": base["listed_date"],
+                "reason": f"lists {base['listed_date']}; rows begin there and nothing is filled back",
+            }
+        else:
+            records[symbol] = {**base, "status": "serves_window", "usable": True, "reason": ""}
+
+    if all(record["status"] == "not_found" for record in records.values()):
+        return {
+            symbol: {
+                "status": "undiagnosed",
+                "usable": True,
+                "reason": "instruments() answered with no record for any symbol; the diagnosis is not trusted",
+            }
+            for symbol in wanted
+        }
+    return records
+
+
+def backfill_unusable_symbols(
+    universe: Sequence[str],
+    diagnosis: dict[str, dict[str, Any]],
+    *,
+    members: Sequence[str],
+    industries: Mapping[str, str],
+    diagnose: Any,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Replace names that cannot serve the window with same-industry names.
+
+    Candidates come from the pool the draw was made from, are restricted to the
+    failed symbol's own level-1 group, are taken in code order, and must
+    themselves be usable -- otherwise a bad name would just trade places with
+    another bad name.  Symbols already in the universe are never chosen twice.
+
+    A failure with no usable candidate is recorded in ``unfilled`` rather than
+    dropped: the run still has to say that a slot is empty.
+    """
+
+    result = [str(symbol) for symbol in universe]
+    taken = set(result)
+    failed = [symbol for symbol in result if not diagnosis.get(symbol, {}).get("usable", True)]
+    if not failed:
+        return tuple(result), {"replaced": [], "unfilled": []}
+
+    # Gather every candidate window in one diagnosis call rather than one per
+    # candidate: the pool can be large and the question is identical.
+    candidates: dict[str, list[str]] = {}
+    pool: list[str] = []
+    for symbol in failed:
+        industry = industries.get(symbol)
+        picks = sorted(
+            str(candidate)
+            for candidate in members
+            if industries.get(str(candidate)) == industry and str(candidate) not in taken
+        )
+        candidates[symbol] = picks
+        pool.extend(name for name in picks if name not in pool)
+    if pool:
+        diagnosis.update(diagnose(pool))
+
+    replaced: list[dict[str, Any]] = []
+    unfilled: list[dict[str, Any]] = []
+    for index, symbol in enumerate(result):
+        record = diagnosis.get(symbol, {})
+        if record.get("usable", True):
+            continue
+        chosen = next(
+            (name for name in candidates.get(symbol, []) if diagnosis.get(name, {}).get("usable", False)),
+            None,
+        )
+        if chosen is None:
+            unfilled.append(
+                {
+                    "symbol": symbol,
+                    "industry": industries.get(symbol),
+                    "reason": record.get("reason", ""),
+                    "candidates_tried": len(candidates.get(symbol, [])),
+                }
+            )
+            continue
+        result[index] = chosen
+        taken.discard(symbol)
+        taken.add(chosen)
+        replaced.append(
+            {
+                "removed": symbol,
+                "reason": record.get("reason", ""),
+                "industry": industries.get(symbol),
+                "substitute": chosen,
+                "substitute_status": diagnosis.get(chosen, {}).get("status"),
+            }
+        )
+    return tuple(result), {"replaced": replaced, "unfilled": unfilled}
+
+
 def price_pull_plan(
     universe: Sequence[str],
     local: pd.DataFrame | None,
@@ -1391,6 +1606,18 @@ def prepare(
         industries = industry_of(rqdatac, members, date=PRICE_END)
         calls += 1
         sample = stratified_sample(members, industries)
+        # A drawn name that cannot serve the window is not a name this cache can
+        # hold.  Diagnose the whole draw in one call, then fill each hole from
+        # the same industry so the stratification survives the substitution.
+        diagnosis = diagnose_symbols(rqdatac, sample["symbols"])
+        calls += 1
+        sample["symbols"], backfill = backfill_unusable_symbols(
+            sample["symbols"],
+            diagnosis,
+            members=members,
+            industries=industries,
+            diagnose=lambda names: diagnose_symbols(rqdatac, names),
+        )
         carried = sorted(set(sample["symbols"]) & set(local_symbols))
         new = sorted(set(sample["symbols"]) - set(local_symbols))
         universe_plan = {
@@ -1399,10 +1626,18 @@ def prepare(
             "reason": "",
             "carried_from_local": carried,
             "pulled_from_vendor": new,
-            # Names the local caches hold but the draw did not select.  Their
-            # panels are dropped from this cache on purpose: keeping them would
-            # make the number of symbols in a file disagree with the manifest.
             "local_but_dropped": sorted(set(local_symbols) - set(sample["symbols"])),
+            # What the draw produced is not always what can be served.  Both
+            # lists are on the record so a reader can see a name was replaced and
+            # why, and which names kept a late start instead of being replaced.
+            "diagnosis": diagnosis,
+            "replaced": backfill["replaced"],
+            "unfilled": backfill["unfilled"],
+            "kept_with_late_listing": sorted(
+                symbol
+                for symbol, record in diagnosis.items()
+                if record.get("status") == "late_listing" and symbol in sample["symbols"]
+            ),
         }
     resolved_universe = sample["symbols"]
     # Everything is written into ``staged`` first and moved into place only after

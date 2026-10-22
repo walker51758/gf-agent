@@ -160,10 +160,26 @@ class _StubRqdatac:
     __version__ = "stub"
 
     def __init__(
-        self, *, drop: str | None = None, nan_field: str | None = None, nan_row: tuple[str, str] | None = None
+        self,
+        *,
+        drop: str | None = None,
+        nan_field: str | None = None,
+        nan_row: tuple[str, str] | None = None,
+        instruments_absent: set[str] | None = None,
+        instruments_raise: bool = False,
+        listed_on: dict[str, str] | None = None,
+        delisted_on: dict[str, str] | None = None,
     ) -> None:
         self.drop = drop
         self.nan_field = nan_field
+        # Instrument metadata, as ``instruments()`` would report it.  A code in
+        # ``instruments_absent`` has no record at all; ``listed_on`` overrides
+        # the default listing date so a late listing can be expressed.
+        self.instruments_absent = instruments_absent or set()
+        self.instruments_raise = instruments_raise
+        self.listed_on = listed_on or {}
+        self.delisted_on = delisted_on or {}
+        self.instruments_calls: list[list[str]] = []
         # ``nan_row`` blanks one (symbol, ISO date) so the close itself is
         # missing inside the vendor window -- the only shape that can tell a
         # drop apart from a forward-fill.
@@ -179,6 +195,28 @@ class _StubRqdatac:
         if order_book_id == "000300.XSHG":
             return MEMBERS[:76]
         return MEMBERS[60:]
+
+    def instruments(self, order_book_ids):
+        """Mirrors rqdatac: a list of records for a list of codes."""
+
+        self.instruments_calls.append(list(order_book_ids))
+        if self.instruments_raise:
+            raise TimeoutError("timed out")
+        records = []
+        for symbol in order_book_ids:
+            if symbol in self.instruments_absent:
+                continue
+            records.append(
+                types.SimpleNamespace(
+                    order_book_id=symbol,
+                    listed_date=self.listed_on.get(symbol, "2000-01-01"),
+                    # rqdatac reports a live instrument as 0000-00-00, which is
+                    # not a date; the default keeps that shape so the parser is
+                    # exercised on the ordinary path too.
+                    de_listed_date=self.delisted_on.get(symbol, "0000-00-00"),
+                )
+            )
+        return records
 
     def get_instrument_industry(self, order_book_ids, source="citics_2019", level=1, date=None, market="cn"):  # noqa: ANN001
         """Mirrors rqdatac 3.6.2: no ``expect_df``, no ``**kwargs``."""
@@ -455,6 +493,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, stub: _StubRqdatac) -> None:
             get_instrument_industry=stub.get_instrument_industry,
             get_price=stub.get_price,
             get_factor=stub.get_factor,
+            instruments=stub.instruments,
         ),
     )
 
@@ -1836,6 +1875,219 @@ def test_the_pull_plan_reaches_the_vendor_through_prepare(tmp_path: Path, monkey
     )
 
     assert (prep.PRICE_START, prep.PRICE_END) in seen, seen
+
+
+# --- a drawn name that cannot serve the window ------------------------------
+
+
+def _records(**overrides):
+    """A minimal instrument record, as ``instruments()`` would hand it over."""
+
+    base = {"order_book_id": "600000.XSHG", "listed_date": "2000-01-01", "de_listed_date": "0000-00-00"}
+    base.update(overrides)
+    return types.SimpleNamespace(**base)
+
+
+def test_a_symbol_listing_inside_the_window_is_kept_with_its_actual_start() -> None:
+    """Late listing is not a defect: the rows start there and nothing is filled.
+
+    The distinction matters because the two outcomes differ.  A late listing is
+    kept and reports the real start; only a name that cannot serve the window at
+    all is replaced.
+    """
+
+    stub = types.SimpleNamespace(
+        instruments=lambda symbols: [_records(order_book_id="LATE.XSHE", listed_date="2022-03-07")]
+    )
+
+    diagnosis = prep.diagnose_symbols(stub, ["LATE.XSHE"])
+
+    record = diagnosis["LATE.XSHE"]
+    assert record["status"] == "late_listing"
+    assert record["usable"] is True, "a late listing must be kept, not replaced"
+    assert record["actual_start"] == "2022-03-07"
+
+
+def test_a_live_instrument_is_not_read_as_delisted_in_antiquity() -> None:
+    """Two shapes both mean "still listed", and neither is a real date.
+
+    ``0000-00-00`` is the vendor's own spelling; pandas refuses to parse it, so
+    it arrives as no date at all.  A date that *does* parse but sits before any
+    listing -- ``0001-01-01`` here -- has to be discarded too, or every live name
+    would look delisted in antiquity and be swapped out.
+    """
+
+    stub = types.SimpleNamespace(instruments=lambda symbols: [_records(order_book_id="LIVE.XSHG")])
+    zero = prep.diagnose_symbols(stub, ["LIVE.XSHG"])["LIVE.XSHG"]
+
+    assert zero["status"] == "serves_window"
+    assert zero["de_listed_date"] is None, "0000-00-00 must not become a year-0 timestamp"
+
+    parseable = types.SimpleNamespace(
+        instruments=lambda symbols: [_records(order_book_id="LIVE.XSHG", de_listed_date="0001-01-01")]
+    )
+    early = prep.diagnose_symbols(parseable, ["LIVE.XSHG"])["LIVE.XSHG"]
+
+    assert early["de_listed_date"] is None, "a parseable year-1 date is not a delisting"
+    assert early["status"] == "serves_window"
+    assert early["usable"] is True
+
+
+def test_a_symbol_the_vendor_has_no_record_for_is_replaced_from_its_industry() -> None:
+    """The substitute comes from the same level-1 group, in code order."""
+
+    members = ["A1.XSHG", "GONE.XSHG", "B1.XSHG"]
+    industries = {"A1.XSHG": "40", "GONE.XSHG": "40", "B1.XSHG": "40"}
+    diagnosis = {"GONE.XSHG": {"status": "not_found", "usable": False, "reason": "no record"}}
+    probes: list[list[str]] = []
+
+    def diagnose(names):
+        probes.append(list(names))
+        return {name: {"status": "serves_window", "usable": True} for name in names}
+
+    universe, plan = prep.backfill_unusable_symbols(
+        ["A1.XSHG", "GONE.XSHG"], diagnosis, members=members, industries=industries, diagnose=diagnose
+    )
+
+    assert universe == ("A1.XSHG", "B1.XSHG")
+    assert plan["replaced"] == [
+        {
+            "removed": "GONE.XSHG",
+            "reason": "no record",
+            "industry": "40",
+            "substitute": "B1.XSHG",
+            "substitute_status": "serves_window",
+        }
+    ]
+    assert probes, "candidates must be diagnosed before being chosen"
+
+
+def test_a_delisted_symbol_is_replaced_and_the_reason_names_the_date() -> None:
+    stub = types.SimpleNamespace(
+        instruments=lambda symbols: [_records(order_book_id="DEAD.XSHG", de_listed_date="2015-06-30")]
+    )
+
+    record = prep.diagnose_symbols(stub, ["DEAD.XSHG"])["DEAD.XSHG"]
+
+    assert record["status"] == "delisted_before_window"
+    assert record["usable"] is False
+    assert "2015-06-30" in record["reason"]
+
+
+def test_a_substitute_that_is_itself_unusable_is_skipped() -> None:
+    """Swapping a dead name for another dead name would leave the hole open."""
+
+    members = ["A1.XSHG", "GONE.XSHG", "B1.XSHG", "B2.XSHG"]
+    industries = {name: "40" for name in members}
+    diagnosis = {"GONE.XSHG": {"status": "not_found", "usable": False, "reason": "no record"}}
+
+    def diagnose(names):
+        # B1 is absent too; B2 is the first that can serve.
+        return {
+            name: (
+                {"status": "not_found", "usable": False, "reason": "no record"}
+                if name == "B1.XSHG"
+                else {"status": "serves_window", "usable": True}
+            )
+            for name in names
+        }
+
+    universe, plan = prep.backfill_unusable_symbols(
+        ["A1.XSHG", "GONE.XSHG"], diagnosis, members=members, industries=industries, diagnose=diagnose
+    )
+
+    assert universe == ("A1.XSHG", "B2.XSHG")
+    assert plan["replaced"][0]["substitute"] == "B2.XSHG"
+
+
+def test_no_usable_candidate_is_recorded_as_unfilled_not_dropped() -> None:
+    """A slot that cannot be filled has to be visible, not silently shortened."""
+
+    members = ["A1.XSHG", "GONE.XSHG"]
+    industries = {"A1.XSHG": "40", "GONE.XSHG": "40"}
+    diagnosis = {"GONE.XSHG": {"status": "not_found", "usable": False, "reason": "no record"}}
+
+    def diagnose(names):
+        return {name: {"status": "not_found", "usable": False} for name in names}
+
+    universe, plan = prep.backfill_unusable_symbols(
+        ["A1.XSHG", "GONE.XSHG"], diagnosis, members=members, industries=industries, diagnose=diagnose
+    )
+
+    assert plan["replaced"] == []
+    assert plan["unfilled"][0]["symbol"] == "GONE.XSHG"
+    assert plan["unfilled"][0]["candidates_tried"] == 0
+    # The slot keeps its place.  Dropping it would deliver a shorter universe
+    # than the manifest declares, which is the "one name quietly missing" the
+    # rule forbids; an unfilled entry is how the gap stays visible instead.
+    assert len(universe) == 2
+    assert "GONE.XSHG" in universe
+
+
+def test_a_failed_diagnosis_leaves_the_universe_alone() -> None:
+    """An endpoint problem must not be mistaken for "every code is invalid"."""
+
+    def explode(symbols):
+        raise TimeoutError("timed out")
+
+    diagnosis = prep.diagnose_symbols(types.SimpleNamespace(instruments=explode), ["A.XSHG", "B.XSHG"])
+
+    assert all(record["status"] == "undiagnosed" for record in diagnosis.values())
+    assert all(record["usable"] for record in diagnosis.values())
+
+    universe, plan = prep.backfill_unusable_symbols(
+        ["A.XSHG", "B.XSHG"], diagnosis, members=["A.XSHG", "B.XSHG"], industries={"A.XSHG": "40", "B.XSHG": "40"}, diagnose=explode
+    )
+    assert universe == ("A.XSHG", "B.XSHG")
+    assert plan["replaced"] == []
+
+
+def test_a_diagnosis_that_finds_nothing_for_anyone_is_not_trusted() -> None:
+    """An empty answer from the endpoint is not evidence that all codes are bad."""
+
+    stub = types.SimpleNamespace(instruments=lambda symbols: [])
+
+    diagnosis = prep.diagnose_symbols(stub, ["A.XSHG", "B.XSHG"])
+
+    assert all(record["status"] == "undiagnosed" for record in diagnosis.values())
+    assert all(record["usable"] for record in diagnosis.values()), "no name may be replaced on this evidence"
+
+
+def test_prepare_replaces_a_drawn_name_that_cannot_serve_the_window(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The whole path: a drawn name with no record is swapped and recorded.
+
+    The draw is computed first so the test can name the exact symbol that will
+    be drawn -- ``prepare`` re-runs the same seeded draw.
+    """
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    members = prep.base_members(stub, prep.BASE_INDICES, date=prep.PRICE_END)
+    industries = prep.industry_of(stub, members, date=prep.PRICE_END)
+    drawn = prep.stratified_sample(members, industries)["symbols"]
+    victim = drawn[0]
+
+    stub.instruments_absent = {victim}
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS)
+    target = tmp_path / "search_cache"
+    prep.prepare(
+        target,
+        force=True,
+        local_root=source,
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+    payload = _manifest(target)
+
+    assert victim not in payload["symbols"], "a name with no record must not be delivered"
+    assert len(payload["symbols"]) == 60, "the slot is filled, not dropped"
+    replaced = payload["universe_plan"]["replaced"]
+    assert [entry["removed"] for entry in replaced] == [victim]
+    assert replaced[0]["industry"] == industries[victim]
+    assert replaced[0]["substitute"] in payload["symbols"]
+    assert payload["universe_plan"]["unfilled"] == []
 
 
 # --- CLI exit codes and the reuse path --------------------------------------
