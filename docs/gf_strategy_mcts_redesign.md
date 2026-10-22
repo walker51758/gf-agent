@@ -126,6 +126,31 @@ score  = q_norm + c · φ · (1/k) · sqrt(N父) / (1 + N子)
 
 界面读的是同一份 sidecar：`/api/tree` 在原始键旁边多带一份按节点组装的卡片，页面只做渲染，不自己算任何指标。
 
+## 界面
+
+搜索是黑箱的时候，人没法判断这棵树在找好东西还是在乱撞，所以有了这一层。静态树看形状，动态树看它正在怎么长；两个视图读的是同一份 sidecar 加同一份 journal，卡片在服务端组装，页面只负责画。前端一旦自己算指标，屏幕上那个数和报告里那个数就会各走各的。
+
+两条路由分工清楚。`/api/tree`（`viewer/server.py:646`）给树与节点，`/api/cards`（`viewer/server.py:650`）只给卡片，两者用的是同一份东西：`node_cards()`（`viewer/server.py:103`）为每个节点组装一张卡，`build_cards()`（`viewer/cards.py:251`）把它变成 `node_id → 卡片`；`/api/tree` 顺手把这份卡片放进 payload（`viewer/server.py:721`），静态页因此不用再发一次请求。
+
+运行中的节点也有卡片。sidecar 是循环结束之后才写的，实时期间节点的唯一记录是 journal 里的 `expand` 与 `evaluate` 事件，引擎把子节点的 payload 抄进这两个事件，服务端再从 `taken.node` 或 `node` 字段把节点补出来（`_nodes_from_journal()`，`viewer/server.py:58`）。合并时 sidecar 优先、journal 补缺（`viewer/server.py:113-121`）：落过盘的节点用 sidecar 那份，此后新冒出来、sidecar 还没写到的节点用事件那份；同一节点后到的事件覆盖先到的，一个节点评估之后，`evaluate` 里那份才是完成态。少了这一步，刚跑出来的节点点开只有兜底面板，看到的是展开时的半截记录。
+
+卡片里固定六项，都在 `node_card()`（`viewer/cards.py:224`）里拼：
+
+- 直觉原文与机制标签：`_intuition()`（`viewer/cards.py:115`），并带一个 `source` 说明这份直觉读自节点自己还是所在分支。
+- 边类型：`_edge()`（`viewer/cards.py:102`）与 `_label()`（`viewer/cards.py:107`），联合改动显示成一条 `joint_edit`，不拆成两条单边。
+- 两个意见框：`card["boxes"]`（`viewer/cards.py:159`）分别取批评里的 `factor_directive` 与 `strategy_directive`，画法在 `policy.js:48` 的 `boxStates()`。
+- 节点指标：`metrics`（`viewer/cards.py:236`）原样带出回测指标，界面不做二次计算。
+- 因子统计：`_factors()`（`viewer/cards.py:166`）把每个因子的可用性与 RankIC 分成两列——可用性来自因子闸门的裁决，RankIC 来自因子统计；混成一列之后只剩一个数，读不出「数据够不够」与「有没有用」的区别。
+- 调仓频率：`_cadence()`（`viewer/cards.py:182`）先看节点自己选的频率，没有才落回运行级默认，卡片上写明来源是哪一个。
+
+两个意见框始终是两个。批评只填了因子框的时候，策略框照样画出来，写「未填」。把空行抽掉之后，「只提了因子改动」和「根本没走到策略层」在屏幕上长得一样。画法在 `policy.js:48`，面板在 `viewer.js:1785`，两条测试钉住它：`test_the_two_boxes_are_reported_apart_from_the_diagnosis` 与 `test_both_directive_boxes_are_drawn_and_the_empty_one_says_so`。
+
+树上的 Q 与卡片里的 Q 是同一个数。两边都走 `policy.js:28` 的 `qValue(node, card)`：有卡片读卡片的 `own_q`，没有读节点自己的 `own_q`，两个值都由引擎写下。门槛没过不影响显示，它作为旁边一个独立标记存在；`q_sum` 与 `q_valid` 不再拿来现算——现算出来的数和报告里对不上，门槛失败还会让整棵树的 Q 一起消失。取数在 `viewer.js:472`。
+
+直觉来源只有一套判据，即 `intuition_reading.py:37` 的 `intuition_source()`：叶子自带的直觉与分支根不同时为 `node`，相同算 `branch`（提案者会把分支的直觉原样下传，子节点上那份是副本），缺失也算 `branch`。报告（`report.py:33`）与卡片（`viewer/cards.py:123`）都调这一个函数；各写一份的话，同一份 sidecar 在两处会给出不同答案。
+
+什么时候重取卡片，看事件序号，不看节点个数。能改卡片的事件只有 `expand` 与 `evaluate`（`viewer.js:357`），轮询把它们里最大的 `seq` 记成 `seenCardSeq`，与已经取过卡的 `cardSeq` 比较，后者小就重取（`policy.js:68`、`viewer.js:401`）。按节点个数判会漏掉最要紧的一种情形：一个节点被展开又被评估，节点数始终是一，它的卡片却必须从展开时的记录换成评估完的记录，否则打开就一直看不到 `own_q`。取卡本身（`viewer.js:359`）只在请求拿到一份合法 JSON 对象时推进标记，不论里面有没有 `cards` 键——一份没有 `cards` 的 200 就是「没有新增」，不推进等于每 1.5 秒重拉一次；请求抛错则不推进，留给下一拍重试，页面因此能自己恢复。
+
 ## 与初版方案的偏差
 
 初版设计把这套协作画成一颗「因子动作 / 策略动作」的联合动作树。实现下来有四处实质改动：
@@ -139,7 +164,7 @@ score  = q_norm + c · φ · (1/k) · sqrt(N父) / (1 + N子)
 
 ## 尚未演示的验收项
 
-真实 72 额度运行、缓存覆盖到 2020 年起、两项 AB（机制清单的、纯叶扩展与内部节点再扩展的）都还没有演示，逐条状态与原因在 `docs/gf_intuition_tree_validation.md`，这里不重复列。
+真实 72 额度运行、两项 AB（机制清单的、纯叶扩展与内部节点再扩展的）、连续三轮的直觉重复率都还没有演示，缓存覆盖到 2020 年起同样没有补齐；逐条状态与原因在 `docs/gf_intuition_tree_validation.md`，这里不重复列。整份测试已跑，结果见 `docs/gf_intuition_tree_validation.md` 的 M6 一节。
 
 ## 退路：bandit 调度式协同
 

@@ -4,7 +4,7 @@
 
 「改坏必须变红」是每次扫查现跑出来的观测，不是一次性结论：扫查本身不可信时，红和绿都会长得像真的。它失灵过三次、三次都给出过像样的数字，口径与重建后的事实见下一节。
 
-计划原文见 `docs/gf_intuition_tree_plan.md`，下表按里程碑逐条对它的验收行。
+计划原文见 `docs/gf_intuition_tree_plan.md`，下表按里程碑逐条对它的验收行。M6 的「测试全绿」那一行记的是一次实际运行的结果，不属于上面三类证据，单独说明。
 
 ## 固定件的效力取决于扫查本身
 
@@ -59,9 +59,9 @@
 
 | 验收项 | 状态 | 证据 / 原因 |
 | --- | --- | --- |
-| 测试全绿 | 未演示 | 全量 1783 条可收集（`pytest --collect-only -q` 6.3 秒，导入期没有网络行为）。已测得：13 个受影响文件 190 条 45.4 秒全过；四个含 `rqdatac` 字样的文件逐个跑 —— `test_fundamental_cache.py` 6 passed/1.8 秒、`test_search_cache_prep.py` 90 passed/85.7 秒、`test_strategy_mcts_chain.py` 41 passed/15.3 秒、`test_strategy_mcts_search.py` 26 passed/5.2 秒，四者都在 `sys.modules` 里放了桩，不碰真实客户端，「裸调 rqdatac 死在 TCP 超时上」这个假设不成立。全量单轮仍未跑完：一次并发运行 48 分钟累计 1943 秒 CPU 未结束，一次 40 分钟累计 650 秒 CPU 未结束，两轮同时在跑同一套件。耗时的来源指向套件体量（仅 `test_search_cache_prep.py` 就 86 秒）与并发，最慢的那个文件还没定位。这里不拿「跳过」当绿。 |
+| 测试全绿 | 已跑（一项既有失败） | 整份 `test/scenarios/gf_quant` 在提交 `7e473c0` 上单轮跑完：**1786 passed, 1 failed in 26:08**，无并发、无残留变异，运行前后 `git diff HEAD` 都只有用户自己那处 plan 文档改动。唯一失败是 `test_calibration.py::test_orientation_sign_and_direction_adjusted_profile_metrics`（`sharpe` 为 `nan`，`assert 0.0 == 0.0` 之外的那条）；同一用例在 M0 基线 tag `105174d` 的隔离副本上同样失败（21 passed / 1 failed），不是本分支引入。此前两次「全量跑不完」的成因是两轮同一套件并发、外加工作区带着一条残留变异；单轮独占机器 26 分钟即可跑完。 |
 | AB 表能回答「叶扩展和宽扩展哪个好」 | 未演示 | 纯叶扩展与「内部节点再扩展一次」两臂都没跑。 |
 | 旧分支可以独立复现旧结果 | 未演示 | 旧链条（M0）的基线产物已有，独立复现这一步没做。 |
 | 机制清单 AB 的结论并入对照表 | 未演示 | 同 M2 那一行，AB 没跑。 |
-| `docs/gf_strategy_mcts_redesign.md` 写进新流程 | 未写 | 还没动。 |
-| `docs/engineering_pitfalls.md` 补窗口、门槛、注册表三件事 | 已写 | 随提交 `20b6787` 落盘。 |
+| `docs/gf_strategy_mcts_redesign.md` 写进新流程 | 已写 | 从直觉、查重、因子、策略、批评、定向改进到选择、Q 与门槛、额度、报告逐段对上实现；另补「界面」一节，写清卡片在服务端组装、运行中的节点由 journal 补出、卡片固定六项、两个意见框始终是两个、树上的 Q 与卡片同读 `own_q`、直觉来源只有一套判据、重取按事件序号而不是节点个数。 |
+| `docs/engineering_pitfalls.md` 补窗口、门槛、注册表三件事 | 已写 | 随提交 `20b6787` 落盘；后又补「变异扫查本身也会骗人」一节（三种形态、各自怎么发现、现在拦在哪）与「副本里 `rdagent` 仍是命名空间包」这条残留限制。 |
