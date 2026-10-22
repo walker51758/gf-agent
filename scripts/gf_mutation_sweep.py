@@ -70,6 +70,30 @@ def _copy_tree(destination: Path) -> None:
     if destination.exists():
         shutil.rmtree(destination)
     shutil.copytree(ROOT, destination, ignore=shutil.ignore_patterns(*SKIP_DIRS, "*.pyc"))
+    converted = _normalize_line_endings(destination)
+    if converted:
+        print(f"normalised {converted} files from CRLF to LF in the copy", flush=True)
+
+
+#: Files whose anchors can carry a newline.  A checkout on a machine with
+#: ``core.autocrlf=true`` writes CRLF even though the blob in git is LF, and an
+#: anchor holding ``"\n"`` then matches nothing -- four mutations reported SKIP
+#: for that reason alone.  The copy is normalised rather than the anchors being
+#: made line-ending agnostic, so a list written once behaves the same in the
+#: working tree and in an archive extracted from a commit.
+LINE_ENDING_SUFFIXES = {".py", ".js", ".css", ".html", ".md", ".json", ".txt", ".toml", ".cfg"}
+
+
+def _normalize_line_endings(base: Path) -> int:
+    changed = 0
+    for path in base.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in LINE_ENDING_SUFFIXES:
+            continue
+        data = path.read_bytes()
+        if b"\r\n" in data:
+            path.write_bytes(data.replace(b"\r\n", b"\n"))
+            changed += 1
+    return changed
 
 
 def _relative(path: Path) -> Path:
@@ -82,6 +106,72 @@ def _relative(path: Path) -> Path:
         return resolved
 
 
+def _node_under_base(node: str, base: Path) -> str:
+    """The pytest node id, resolved against the copy exactly once.
+
+    Lists are written two ways -- ``test_x.py::test_y`` and
+    ``test/scenarios/gf_quant/test_x.py::test_y`` -- and the runner used to add
+    the directory prefix to both, which turned the second form into
+    ``test/scenarios/gf_quant/test/scenarios/gf_quant/...``.  pytest exits 4 on a
+    path that does not exist, and every such run was scored as "the test went
+    red".  The candidate is used only when the file is actually there.
+    """
+
+    head, _, tail = node.partition("::")
+    for candidate in (head, (TESTS / head).as_posix()):
+        if (base / candidate).exists():
+            return f"{candidate}::{tail}" if tail else candidate
+    return node
+
+
+#: pytest exits a test run as failed with 1.  2 (interrupted), 3 (internal
+#: error), 4 (usage error, including a path that does not exist) and 5 (nothing
+#: collected) all mean the node never ran, so a non-zero exit other than 1 is an
+#: invalid check rather than a guard.
+PYTEST_FAILED = 1
+
+#: The two probes the harness runs on itself before a sweep is believed.
+SELF_CHECK_WHITESPACE = (
+    "self-check: a whitespace-only edit",
+    Path("rdagent/scenarios/gf_quant/strategy/search/intuition_reading.py"),
+    'NODE_SOURCE = "node"',
+    'NODE_SOURCE  =  "node"',
+    "test/scenarios/gf_quant/test_m5_viewer_cards.py"
+    "::test_the_report_and_the_card_agree_on_where_the_intuition_came_from",
+)
+SELF_CHECK_MISSING_NODE = (
+    "self-check: a node that does not exist",
+    Path("rdagent/scenarios/gf_quant/strategy/search/intuition_reading.py"),
+    'NODE_SOURCE = "node"',
+    'NODE_SOURCE = "node"',
+    "test/scenarios/gf_quant/test_m5_viewer_cards.py::test_this_node_does_not_exist",
+)
+
+
+def _self_check(base: Path) -> bool:
+    """Prove the runner can tell a guarded test from a test that never ran."""
+
+    label, path, old, new, node = SELF_CHECK_WHITESPACE
+    verdict, status = _run_one(label, _relative(path), old, new, node, base)
+    print(verdict, flush=True)
+    if status != "survived":
+        print(
+            "self-check FAILED: a whitespace-only edit must leave the test green "
+            f"(got {status})",
+            flush=True,
+        )
+        return False
+
+    label, path, old, new, node = SELF_CHECK_MISSING_NODE
+    verdict, status = _run_one(label, _relative(path), old, new, node, base)
+    print(verdict, flush=True)
+    if status != "invalid":
+        print("self-check FAILED: a node that cannot exist was not reported as invalid", flush=True)
+        return False
+    print("self-check ok: whitespace stayed green, a missing node was invalid", flush=True)
+    return True
+
+
 def _run_one(
     label: str,
     relative: Path,
@@ -89,15 +179,22 @@ def _run_one(
     new: str,
     node: str,
     base: Path,
-) -> tuple[str, bool]:
-    """Apply, run, restore.  Returns ``(verdict, survived)``."""
+) -> tuple[str, str]:
+    """Apply, run, restore.  Returns ``(verdict_line, status)``.
+
+    ``status`` is ``"guarded"`` (the test went red), ``"survived"`` (it stayed
+    green), ``"skipped"`` (the anchor is not in the file) or ``"invalid"`` (pytest
+    never ran the node).  Only ``guarded`` is evidence, and only exit code 1
+    counts: a run that never reached the test is not a passing check either way.
+    """
 
     target = base / relative
     original = target.read_bytes()
     old_bytes = old.encode("utf-8")
     if original.count(old_bytes) != 1:
-        return f"[SKIP] {label}: anchor found {original.count(old_bytes)} times in {relative.name}", True
+        return f"[SKIP] {label}: anchor found {original.count(old_bytes)} times in {relative.name}", "skipped"
     target.write_bytes(original.replace(old_bytes, new.encode("utf-8"), 1))
+    resolved_node = _node_under_base(node, base)
     try:
         environment = dict(os.environ)
         environment.setdefault("PYTHONIOENCODING", "utf-8")
@@ -107,7 +204,7 @@ def _run_one(
                 PYTHON,
                 "-m",
                 "pytest",
-                str(TESTS / node),
+                resolved_node,
                 "-q",
                 "--no-header",
                 "-p",
@@ -123,8 +220,13 @@ def _run_one(
     finally:
         target.write_bytes(original)
     if completed.returncode == 0:
-        return f"[GREEN -- assertion does not guard this] {label} -> {node}", True
-    return f"[red (guarded)] {label} -> {node}", False
+        return f"[GREEN -- assertion does not guard this] {label} -> {resolved_node}", "survived"
+    if completed.returncode == PYTEST_FAILED:
+        return f"[red (guarded)] {label} -> {resolved_node}", "guarded"
+    return (
+        f"[INVALID -- pytest never ran the test (exit {completed.returncode})] {label} -> {resolved_node}",
+        "invalid",
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -174,24 +276,44 @@ def main(argv: list[str]) -> int:
         _copy_tree(cleanup)
         base = cleanup
 
+    # The harness proves itself before it is believed.  A whitespace-only edit
+    # changes nothing a test can notice, so it must come back green; a node id
+    # that names no test must come back INVALID rather than red.  Without both,
+    # "the test went red" would be an unverified claim about the runner.
+    if not _self_check(base):
+        if cleanup is not None:
+            shutil.rmtree(cleanup, ignore_errors=True)
+        if args.in_place:
+            MARKER.unlink(missing_ok=True)
+        return 3
+
     survived: list[str] = []
+    invalid: list[str] = []
     try:
         for label, path, old, new, node in wanted:
-            verdict, lost = _run_one(label, _relative(path), old, new, node, base)
+            verdict, status = _run_one(label, _relative(path), old, new, node, base)
             print(verdict, flush=True)
-            if lost:
+            if status == "survived":
                 survived.append(label)
+            elif status == "invalid":
+                invalid.append(label)
     finally:
         if args.in_place:
             MARKER.unlink(missing_ok=True)
         elif cleanup is not None:
             shutil.rmtree(cleanup, ignore_errors=True)
 
+    guarded = len(wanted) - len(survived) - len(invalid)
     print()
-    print(f"mutations run: {len(wanted)} of {len(entries)}, survived: {len(survived)}")
+    print(
+        f"mutations run: {len(wanted)} of {len(entries)}, "
+        f"guarded: {guarded}, survived: {len(survived)}, invalid: {len(invalid)}"
+    )
     for label in survived:
         print(f"  survived: {label}")
-    return 0 if not survived else 1
+    for label in invalid:
+        print(f"  invalid: {label}")
+    return 0 if not survived and not invalid else 1
 
 
 if __name__ == "__main__":
