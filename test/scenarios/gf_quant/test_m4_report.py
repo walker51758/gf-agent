@@ -37,6 +37,14 @@ INTUITION_B = {
     "mechanism": "attention decay",
     "mechanism_tags": ["volume"],
 }
+# A leaf that carries an intuition of its own rather than inheriting the branch's.
+INTUITION_C = {
+    "intuition_id": "int-c",
+    "title": "Client orders recover before revenue is booked",
+    "thesis": "Order intake turns before the revenue line does, and the market waits for the line.",
+    "mechanism": "lead-lag between order intake and recognition",
+    "mechanism_tags": ["fundamental", "lead_lag"],
+}
 
 
 def _node(
@@ -46,6 +54,7 @@ def _node(
     depth: int,
     factor_names: tuple[str, ...],
     own_q: float | None = None,
+    measurement_valid: bool | None = None,
     metrics: dict | None = None,
     gate_passed: bool = False,
     gate_failures: tuple[str, ...] = (),
@@ -74,7 +83,7 @@ def _node(
         children=dict(children or {}),
         child_labels=dict(child_labels or {}),
         own_q=own_q,
-        measurement_valid=own_q is not None,
+        measurement_valid=(own_q is not None) if measurement_valid is None else bool(measurement_valid),
         q_valid=1 if own_q is not None else 0,
         q_sum=float(own_q or 0.0),
         metrics=dict(metrics or {}),
@@ -130,8 +139,20 @@ def _sidecar(tmp_path: Path) -> object:
             factor_stats=stats,
             intuition=INTUITION_A,
             credits_charged=1,
-            children={"0": "root/a/0", "1": "root/a/1", "2": "root/a/2", "3": "root/a/3"},
-            child_labels={"root/a/0": "0", "root/a/1": "1", "root/a/2": "2", "root/a/3": "3"},
+            children={
+                "0": "root/a/0",
+                "1": "root/a/1",
+                "2": "root/a/2",
+                "3": "root/a/3",
+                "4": "root/a/4",
+            },
+            child_labels={
+                "root/a/0": "0",
+                "root/a/1": "1",
+                "root/a/2": "2",
+                "root/a/3": "3",
+                "root/a/4": "4",
+            },
         ),
         "root/b": _node(
             "root/b",
@@ -161,7 +182,7 @@ def _sidecar(tmp_path: Path) -> object:
             parent="root/a",
             depth=2,
             factor_names=("inv_mom_20",),
-            own_q=0.44,
+            own_q=0.31,
             metrics={"annual_return": 0.15, "max_drawdown": -0.09},
             gate_passed=True,
             factor_stats=stats,
@@ -184,12 +205,13 @@ def _sidecar(tmp_path: Path) -> object:
             parent="root/a",
             depth=2,
             factor_names=("inv_mom_20",),
-            own_q=0.31,
+            own_q=0.44,
             metrics={"annual_return": 0.11},
             factor_stats=stats,
             intuition=INTUITION_A,
-            credits_charged=1,
+            credits_charged=3,
         ),
+        # The leaf that carries an intuition of its own instead of the branch's.
         "root/a/2": _node(
             "root/a/2",
             parent="root/a",
@@ -197,6 +219,20 @@ def _sidecar(tmp_path: Path) -> object:
             factor_names=("inv_mom_20",),
             own_q=0.2,
             metrics={"annual_return": 0.07},
+            factor_stats=stats,
+            intuition=INTUITION_C,
+            credits_charged=7,
+        ),
+        # A reading the evaluator wrote on a sample too thin to annualise.  It has
+        # a Q -- the highest in the branch -- and may not be read.
+        "root/a/4": _node(
+            "root/a/4",
+            parent="root/a",
+            depth=2,
+            factor_names=("inv_mom_20",),
+            own_q=0.5,
+            measurement_valid=False,
+            metrics={"annual_return": 0.2, "observations": 9},
             factor_stats=stats,
             intuition=INTUITION_A,
             credits_charged=1,
@@ -219,11 +255,15 @@ def _sidecar(tmp_path: Path) -> object:
         nodes=nodes,
         root_id="root",
         runs_completed=1,
-        # Six charges: the two branch roots and the three ranked leaves of branch
-        # A plus the one leaf under branch B each ran one backtest.  The failed
-        # leaf never reached the ledger, which is what makes the reconciliation a
-        # real check rather than a tautology.
-        credits_spent_total=6,
+        # Seven charges: the two branch roots, the four leaves of branch A and the
+        # one leaf under branch B each ran one backtest.  The leaf that raised
+        # before its backtest never reached the ledger, which is what makes the
+        # reconciliation a real check rather than a tautology.  The ranked leaves
+        # are charged 1, 3 and 7 on purpose: in their order by Q those credits run
+        # 3, 1, 7, which is neither ascending nor descending, so a report that
+        # ranked by what a leaf cost would come out in a different order than one
+        # that ranks by Q.
+        credits_spent_total=15,
         evaluation_start="2020-01-01",
         evaluation_end="2024-12-31",
         effective_evaluation_start="2020-01-01",
@@ -237,6 +277,13 @@ def test_every_leaf_of_a_branch_is_listed_in_descending_q(tmp_path: Path) -> Non
     branch = next(item for item in report["branches"] if item["root_node"] == "root/a")
     qs = [leaf["own_q"] for leaf in branch["leaves"]]
     assert qs == sorted(qs, reverse=True)
+    # The order itself, not only its monotonicity.  The fixture puts the leaves'
+    # ids out of their own order and charges them 1, 3 and 7, so in Q order the
+    # credits run 3, 1, 7 -- neither ascending nor descending.  A report that
+    # ranked by node id or by what a leaf cost would have to produce a different
+    # list than this one; only ``own_q`` produces it.
+    assert [leaf["node_id"] for leaf in branch["leaves"]] == ["root/a/1", "root/a/0", "root/a/2"]
+    assert [leaf["credits_charged"] for leaf in branch["leaves"]] == [3, 1, 7]
     # Three ranked leaves, listed whole: the plan forbids a top-2 cut.
     assert len(branch["leaves"]) == 3
     assert {leaf["node_id"] for leaf in branch["leaves"]} == {"root/a/0", "root/a/1", "root/a/2"}
@@ -246,7 +293,7 @@ def test_a_leaf_without_a_reading_is_listed_apart_and_says_what_is_missing(tmp_p
     report = build_report(_sidecar(tmp_path))
     branch = next(item for item in report["branches"] if item["root_node"] == "root/a")
     failed_ids = [leaf["node_id"] for leaf in branch["failed_leaves"]]
-    assert failed_ids == ["root/a/3"]
+    assert failed_ids == ["root/a/3", "root/a/4"]
     assert "root/a/3" not in {leaf["node_id"] for leaf in branch["leaves"]}
     failed = branch["failed_leaves"][0]
     assert "ValueError" in failed["error"]
@@ -280,6 +327,46 @@ def test_a_leaf_without_its_own_intuition_reads_the_branch_it_descends_from(tmp_
     assert child["intuition_source"] == "branch"
     assert child["intuition_id"] == INTUITION_B["intuition_id"]
     assert f"intuition: `{INTUITION_B['intuition_id']}`" in render_markdown(report)
+
+
+def test_a_leaf_that_carries_its_own_intuition_is_read_from_the_node(tmp_path: Path) -> None:
+    report = build_report(_sidecar(tmp_path))
+    branch = next(item for item in report["branches"] if item["root_node"] == "root/a")
+    leaf = next(item for item in branch["leaves"] if item["node_id"] == "root/a/2")
+    assert leaf["intuition_source"] == "node"
+    assert leaf["intuition_id"] == INTUITION_C["intuition_id"]
+    assert leaf["intuition_title"] == INTUITION_C["title"]
+    # A sibling that was handed the branch's own intuition reads as carrying it
+    # too: the record held one, so "node" is what the report says.  The branch
+    # keeps its own either way.
+    sibling = next(item for item in branch["leaves"] if item["node_id"] == "root/a/1")
+    assert sibling["intuition_source"] == "node"
+    assert sibling["intuition_id"] == INTUITION_A["intuition_id"]
+    assert branch["intuition"]["intuition_id"] == INTUITION_A["intuition_id"]
+    assert f"intuition: `{INTUITION_C['intuition_id']}`" in render_markdown(report)
+
+
+def test_a_leaf_whose_sample_is_too_thin_is_not_ranked(tmp_path: Path) -> None:
+    """A Q on too few observations is a reading nobody may read.
+
+    The fixture's ``root/a/4`` carries the highest Q in its branch and is marked
+    unusable.  It must not take the top place, and the report has to say why it
+    is out rather than drop a number without a word.
+    """
+
+    report = build_report(_sidecar(tmp_path))
+    branch = next(item for item in report["branches"] if item["root_node"] == "root/a")
+    assert "root/a/4" not in {leaf["node_id"] for leaf in branch["leaves"]}
+    assert branch["leaves"][0]["node_id"] == "root/a/1", "the unusable Q must not take the top place"
+    failed = next(item for item in branch["failed_leaves"] if item["node_id"] == "root/a/4")
+    # The number is still reported; what it does not have is a place in the order.
+    assert failed["own_q"] == 0.5
+    assert failed["measurement_valid"] is False
+    assert any("thin sample" in item for item in failed["missing"])
+    markdown = render_markdown(report)
+    # The markdown names the same reason the JSON record carries.
+    assert "thin sample" in markdown
+    assert "root/a/4" in markdown
 
 
 def test_the_per_leaf_credits_reconcile_with_the_sidecar_total(tmp_path: Path) -> None:

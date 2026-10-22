@@ -14,10 +14,12 @@ second source -- every number in it was in the dictionary first, and a number
 that is missing from the dictionary is printed as absent rather than filled in.
 
 Ranking is per branch and is never truncated (plan M4).  ``own_q`` orders a
-branch's leaves from high to low.  A leaf without a usable reading is not given a
-place in that order: it goes after the ranked ones with its error and the fields
-it could not fill, because a missing Q sorted as a zero would read as a bad
-strategy rather than an unfinished one.
+branch's leaves from high to low, and only a reading that may be read buys a
+place in that order: a leaf with no Q, or with a Q the evaluator marked
+``measurement_valid=False`` because the sample was too thin to annualise, goes
+after the ranked ones with its error and the fields it could not fill, because a
+missing or unusable Q sorted as a zero would read as a bad strategy rather than
+an unfinished one.
 """
 
 from __future__ import annotations
@@ -38,6 +40,11 @@ REPORT_MARKDOWN_FILENAME = "run_report.md"
 # default would say "no transform" in twenty ways; the report names only what the
 # node's strategy actually changed.
 _SIGNAL_DEFAULTS = SignalSpec().as_payload()
+
+# What the report says about a Q the evaluator wrote on a sample too thin to
+# annualise.  Named once because the JSON record and the markdown both carry it,
+# and two wordings for one reason is how a reader ends up with two stories.
+THIN_SAMPLE_REASON = "own_q thin sample (measured, but not a usable reading)"
 
 CRITIQUE_FIELDS = (
     "source",
@@ -177,6 +184,13 @@ def _missing(node: TreeNode) -> list[str]:
     missing: list[str] = []
     if node.own_q is None:
         missing.append("own_q")
+    elif not node.measurement_valid:
+        # The evaluator writes a Q for a short sample and marks the sample too
+        # thin to read.  That leaf is not ranked, and the reader has to be told
+        # which of the two it is: a number that is absent, or a number that is
+        # there and may not be read.  Without this the Q simply goes missing from
+        # the order with no line saying why.
+        missing.append(THIN_SAMPLE_REASON)
     if not node.metrics:
         missing.append("metrics")
     if not node.evaluated:
@@ -199,6 +213,11 @@ def _leaf(node: TreeNode, chain: _Chain, run_frequency: str) -> dict[str, Any]:
         "gate": dict(node.gate or {}),
         "metrics": dict(node.metrics or {}),
         "factor_names": list(node.factor_names),
+        # The leaf's own intuition, when the proposer gave it one.  It is carried
+        # verbatim rather than resolved here: which intuition the leaf is read
+        # under is a question ``build_report`` answers once for the whole record,
+        # and it can only answer it if the record still holds what the node said.
+        "intuition": dict(node.intuition or {}),
         "factors": _factors(node),
         "strategy": _strategy(node, run_frequency),
         "provenance": dict(node.provenance or {}),
@@ -210,7 +229,15 @@ def _leaf(node: TreeNode, chain: _Chain, run_frequency: str) -> dict[str, Any]:
 
 
 def _ranked(leaf: Mapping[str, Any]) -> bool:
-    return leaf.get("own_q") is not None
+    """Whether this leaf takes a place in its branch's order.
+
+    A number is not enough.  The evaluator also writes ``own_q`` for a sample too
+    thin to annualise and marks it ``measurement_valid=False``; ranking that leaf
+    on the number would put an unfinished measurement among the finished ones,
+    where it reads as a worse strategy.
+    """
+
+    return leaf.get("own_q") is not None and bool(leaf.get("measurement_valid"))
 
 
 def build_report(state: SidecarState, *, run_frequency: str = "monthly") -> dict[str, Any]:
@@ -553,9 +580,18 @@ def render_markdown(report: Mapping[str, Any]) -> str:
 
 
 def _missing_from_record(leaf: Mapping[str, Any]) -> list[str]:
+    """What stopped this leaf from being ranked, read off the record itself.
+
+    Used for the leaves that hang from no branch: they are built by the same
+    ``_leaf`` helper and so carry the same fields, but they never pass through
+    the ranking loop that stamps ``missing`` onto a record.
+    """
+
     missing: list[str] = []
     if leaf.get("own_q") is None:
         missing.append("own_q")
+    elif not leaf.get("measurement_valid"):
+        missing.append(THIN_SAMPLE_REASON)
     if not leaf.get("metrics"):
         missing.append("metrics")
     if not leaf.get("evaluated"):
