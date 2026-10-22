@@ -427,6 +427,13 @@ def _build_backend(args: argparse.Namespace) -> tuple[Any, str]:
     try:
         from rdagent.oai.llm_utils import APIBackend
 
+        # The search wires DeepSeek into RD-Agent before it builds a backend
+        # (``runner.py`` calls this at import).  A bare ``APIBackend()`` here keeps
+        # the default ``gpt-4-turbo`` with an empty key, so the A/B would fail on
+        # auth instead of measuring the prompt.
+        from rdagent.app.gf_rd_loop.conf import configure_gf_llm_backend
+
+        configure_gf_llm_backend()
         backend = APIBackend()
 
         class _RepoBackend:
@@ -466,11 +473,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if backend_error:
         print(backend_error, file=sys.stderr)
 
-    def generate_call(*, user_prompt: str, system_prompt: str) -> str:
-        return backend.create(user_prompt=user_prompt, system_prompt=system_prompt, temperature=GENERATION_TEMPERATURE)
+    # The agent picks its own temperature (``IntuitionAgent`` passes 1.2) and the
+    # reviewer is called without one, so the adapter has to accept the keyword
+    # either way -- without it every group dies with a TypeError before a single
+    # token is requested, and the sweep reports "no reviewed group" instead of the
+    # signature error.
+    def generate_call(*, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
+        return backend.create(
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            temperature=GENERATION_TEMPERATURE if temperature is None else temperature,
+        )
 
-    def review_call(*, user_prompt: str, system_prompt: str) -> str:
-        return backend.create(user_prompt=user_prompt, system_prompt=system_prompt, temperature=REVIEW_TEMPERATURE)
+    def review_call(*, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
+        return backend.create(
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            temperature=REVIEW_TEMPERATURE if temperature is None else temperature,
+        )
 
     results: list[GroupResult] = []
     for arm in ARMS:

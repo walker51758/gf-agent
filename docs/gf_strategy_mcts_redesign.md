@@ -164,7 +164,7 @@ score  = q_norm + c · φ · (1/k) · sqrt(N父) / (1 + N子)
 
 ## 尚未演示的验收项
 
-真实 72 额度运行、两项 AB（机制清单的、纯叶扩展与内部节点再扩展的）、连续三轮的直觉重复率都还没有演示，缓存覆盖到 2020 年起同样没有补齐；逐条状态与原因在 `docs/gf_intuition_tree_validation.md`，这里不重复列。整份测试已跑，结果见 `docs/gf_intuition_tree_validation.md` 的 M6 一节。
+真实 72 额度运行、纯叶扩展与内部节点再扩展的 AB、连续三轮的直觉重复率都还没有演示，缓存覆盖到 2020 年起同样没有补齐；逐条状态与原因在 `docs/gf_intuition_tree_validation.md`，这里不重复列。整份测试已跑，结果见 `docs/gf_intuition_tree_validation.md` 的 M6 一节。
 
 ## 退路：bandit 调度式协同
 

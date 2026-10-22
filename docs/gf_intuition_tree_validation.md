@@ -23,7 +23,7 @@
 | 每个策略带回测期内的调仓频率 | 固定件 | `test_m2bii_root_chain.py::test_every_cadence_is_a_legal_frequency`、`::test_the_strategy_agent_output_carries_the_cadence`、`::test_a_factor_edit_keeps_the_cadence_the_strategy_chose`；频率进 `report.json` 与卡片。 |
 | 报告里能看到每个根的直觉原文和因子表现统计 | 固定件 | `test_m4_report.py::test_both_branches_and_their_intuitions_reach_the_report`、`::test_the_factor_gate_verdict_is_reported_and_marked_informational`；`test_m5_viewer_cards.py` 的卡片字段。 |
 | 价格与财务缓存覆盖 2020-01-01 至 2024-12-31 | 未演示 | 尚未重建。`git_ignore_folder/gf_quant/search_cache/` 里只有价量与日历（`adjclose`、`close`、`volume`、`amount`、`turnover`、`calendar` 与一份 manifest），manifest 记的区间是 2020-09-21 至 2026-09-18、60 只标的，起点不是 2020-01-01；财务与行业文件不在该目录。`rqdatac` 配额不可用，拉不动补齐所需的日线区间。 |
-| 机制清单的 AB 有保留或撤掉的结论 | 未演示 | AB 没跑。清单块能整体撤掉这个开关已验（`test_search_intuition.py::test_taxonomy_block_can_be_removed_for_the_ab`），但两侧各三组、每组五个直觉的产出与比较需要真实模型调用，没有做。 |
+| 机制清单的 AB 有保留或撤掉的结论 | 真实数据 | **几次小样本互相矛盾，数据未定论**，任何一次的「撤掉」都不当结论用。产出都在 `git_ignore_folder/gf_quant/ab_taxonomy/` 下，一次一个子目录（json 与 markdown，外加当次运行日志）：① `20261022_223338_wired/`——每臂 3 组 × 5 条，生成温度 1.2、评审温度 0.2，模型 `deepseek/deepseek-flash`，组洞见度 3.33 对 3.50（-0.17），评审归类机制族数 5.00 对 4.67（+0.33），脚本判定 remove；② `20261022_224900_g3/`——同参数，改用修好适配器签名与后端接线的脚本重跑，组洞见度 3.67 对 3.70（-0.03），机制族数 5.00 对 4.33（+0.67），判定 remove，但洞见度差落在噪声级别。另有一次更早的 3+3 跑，结论是「未见下降」，它的产出我在这台机器上没找到，路径待补。三组对三组只能看方向，差值不当效应量引用。机制清单目前在代码里是**保留**状态——这一轮没有删清单块，也没有加开关——改不改属于产品判断，不由这次 AB 代表。 |
 
 ## M3 · 批评与定向扩展（计划第 594 行）
 
