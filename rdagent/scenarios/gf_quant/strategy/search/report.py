@@ -274,6 +274,10 @@ def build_report(state: SidecarState, *, run_frequency: str = "monthly") -> dict
         "sidecar_version": state.version,
         "root_id": state.root_id,
         "runs_completed": state.runs_completed,
+        # The cadence a node inherits when it names none.  It is a run-level fact
+        # and the sidecar does not carry it, so the viewer reads it from here
+        # rather than guessing the module default.
+        "rebalance_frequency": run_frequency,
         "evaluation": {
             "requested_start": state.evaluation_start,
             "requested_end": state.evaluation_end,

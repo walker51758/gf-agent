@@ -46,7 +46,38 @@ from rdagent.scenarios.gf_quant.strategy.search.journal import (
     journal_path,
     read_events,
 )
+from rdagent.scenarios.gf_quant.strategy.search.node_policy import DEFAULT_REBALANCE_FREQUENCY
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import SIDECAR_FILENAME
+from rdagent.scenarios.gf_quant.strategy.search.viewer.cards import build_cards
+
+#: Written beside the sidecar by a finished run (M4).  The viewer reads the
+#: run-level cadence from it, because the sidecar itself does not carry one.
+REPORT_FILENAME = "report.json"
+
+
+def _run_cadence(entry: RunEntry) -> str:
+    """The cadence a node inherits when it names none, as the run recorded it.
+
+    The sidecar holds every node's own cadence but not the run's, so the number
+    lives in ``report.json``.  A run from before that file existed, or a sidecar
+    copied without it, falls back to the module default -- the same value the
+    engine would have used, so the card never invents a cadence the search did not
+    run at.
+    """
+
+    if entry.sidecar is None:
+        return DEFAULT_REBALANCE_FREQUENCY
+    report = entry.sidecar.parent / REPORT_FILENAME
+    if not report.exists():
+        return DEFAULT_REBALANCE_FREQUENCY
+    try:
+        payload = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_REBALANCE_FREQUENCY
+    if isinstance(payload, Mapping) and payload.get("rebalance_frequency"):
+        return str(payload["rebalance_frequency"])
+    return DEFAULT_REBALANCE_FREQUENCY
+
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 
@@ -581,6 +612,16 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as error:
             self._json(500, {"error": f"unreadable sidecar: {error}"})
             return
+        # The node cards the detail panel renders, assembled here so the page does
+        # no arithmetic of its own and so the shape can be tested without a DOM.
+        # Carried beside the sidecar's own keys rather than inside them: the file
+        # on disk stays the file the search wrote.
+        if isinstance(payload, dict) and isinstance(payload.get("nodes"), list):
+            payload["cards"] = build_cards(
+                payload["nodes"],
+                run_default=_run_cadence(entry),
+                credits_spent_total=payload.get("credits_spent_total"),
+            )
         self._json(200, payload)
 
     @staticmethod

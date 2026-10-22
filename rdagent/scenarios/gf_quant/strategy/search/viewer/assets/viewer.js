@@ -160,6 +160,7 @@ const state = {
   runMeta: null,
   sidecar: null,          // parsed /api/tree payload
   sidecarNodes: null,     // node_id -> sidecar node
+  cards: {},              // node_id -> the server's card for it (no local maths)
   events: [],             // every event ever seen for the current run
   lastSeq: -1,
   status: null,
@@ -277,6 +278,7 @@ async function selectRun(runId) {
   state.runMeta = state.runs.find((run) => str(run.id) === runId) || null;
   state.sidecar = null;
   state.sidecarNodes = null;
+  state.cards = {};
   state.events = [];
   state.lastSeq = -1;
   state.status = null;
@@ -313,6 +315,7 @@ async function refresh() {
     if (isObj(payload)) {
       state.sidecar = payload;
       state.sidecarNodes = sidecarNodeMap(payload);
+      state.cards = isObj(payload.cards) ? payload.cards : {};
       ok = true;
     }
   } catch (error) {
@@ -1659,6 +1662,27 @@ function buildDetail(panel, view, node) {
   const q = nodeQ(node);
   panel.appendChild(headline(node, q, verdict));
 
+  // The server's card, when it has one.  Everything below it that used to be
+  // composed here -- identity, factors, metrics, gating, composition, signal --
+  // is already in the card, and printing both would be two sources for one
+  // number.  The card is absent for a node the sidecar does not hold yet (the
+  // newest nodes of a live run), and only then does this panel build itself from
+  // the node model, which is the older path kept for exactly that case.
+  const card = isObj(state.cards[str(node.node_id)]) ? state.cards[str(node.node_id)] : null;
+  if (card) {
+    panel.appendChild(renderCard(card));
+  } else {
+    renderLocalDetail(panel, view, node, q);
+  }
+
+  panel.appendChild(renderOfferedActions(view, node));
+  panel.appendChild(renderSelectionBreakdown(view, node));
+}
+
+// Everything the panel shows when the server has no card for the node.  Kept
+// whole rather than deleted: a live run's newest node exists in the journal
+// before it exists in the sidecar, and that node still has to be inspectable.
+function renderLocalDetail(panel, view, node, q) {
   // Identity first, then the configuration, then the payloads.  The factors a node
   // carries sit with the identity block because a reader comparing two nodes wants
   // the same four rows in the same place under each.
@@ -1704,9 +1728,153 @@ function buildDetail(panel, view, node) {
   panel.appendChild(section('gating', specRows(node.gating, 0), 'is-secondary'));
   panel.appendChild(section('composition', specRows(node.composition, 0), 'is-secondary'));
   panel.appendChild(section('signal', specRows(node.signal, 0), 'is-secondary'));
+}
 
-  panel.appendChild(renderOfferedActions(view, node));
-  panel.appendChild(renderSelectionBreakdown(view, node));
+// ---- the server's card ------------------------------------------------------
+// Rendered as given.  No field here is derived: the differences and the roll-ups
+// were computed on the Python side, where they can be tested without a DOM, and a
+// page that recomputed them would be a second opinion about the same numbers.
+
+const CARD_CRITIQUE_ORDER = [
+  'source', 'diagnosis', 'evidence', 'factor_directive', 'strategy_directive',
+  'must_keep', 'success_criterion', 'confidence', 'issues', 'reading_rule',
+];
+
+function critiqueTable(critique) {
+  const rows = [];
+  for (const key of CARD_CRITIQUE_ORDER) {
+    const field = critique[key];
+    if (!isObj(field)) continue;
+    if (Array.isArray(field.items)) {
+      if (!field.items.length) continue;
+      rows.push([str(field.title), field.items.join('; ')]);
+      continue;
+    }
+    const value = field.value;
+    if (value === null || value === undefined || value === '') continue;
+    rows.push([str(field.title), typeof value === 'number' ? fmtScalar(value) : str(value)]);
+  }
+  return rows.length ? kvTable(rows) : el('p', 'note', 'the critique recorded no fields');
+}
+
+function cardFactors(card) {
+  const factors = arr(card.factors);
+  if (!factors.length) return section('factors', el('p', 'note', 'no factors carried'));
+  const columns = [
+    { label: 'factor' },
+    { label: 'expression' },
+    { label: 'data available' },
+    { label: 'rank ic', numeric: true },
+    { label: 'rank icir', numeric: true },
+    { label: 'coverage', numeric: true },
+    { label: 'turnover', numeric: true },
+    { label: 'factor gate' },
+  ];
+  const rows = factors.map((factor) => {
+    const failures = arr(factor.gate_failures);
+    const gate = factor.gate_status
+      ? `${str(factor.gate_status)}${failures.length ? ` (${failures.join(', ')})` : ''}`
+      : DASH;
+    return {
+      cells: [
+        { text: str(factor.name) },
+        { text: factor.expression ? str(factor.expression) : DASH },
+        { text: factor.data_available === true ? TICK : factor.data_available === false ? CROSS : DASH },
+        { text: fmtQ(factor.rank_ic) },
+        { text: fmtQ(factor.rank_icir) },
+        { text: fmtQ(factor.coverage) },
+        { text: fmtQ(factor.turnover) },
+        { text: gate },
+      ],
+    };
+  });
+  const body = el('div');
+  body.appendChild(dataTable(columns, rows));
+  body.appendChild(el('p', 'note',
+    'The gate column is the factor gate\u2019s verdict. The search admits a factor on data availability and never screens on it; the gate on the node itself is the strategy gate.'));
+  return section(`factors (${factors.length})`, body);
+}
+
+function cardHistory(card) {
+  const steps = arr(card.history);
+  const body = el('div', 'card-history');
+  if (!steps.length) {
+    body.appendChild(el('p', 'note', 'no history on record'));
+    return section('change history', body);
+  }
+  steps.forEach((step, index) => {
+    const block = el('div', 'card-step');
+    const head = el('div', 'card-step-head');
+    head.appendChild(el('span', 'card-step-id', str(step.node_id)));
+    head.appendChild(el('span', 'chip', str(isObj(step.edge) ? step.edge.title : '')));
+    head.appendChild(el('span', 'card-step-q', `own Q ${fmtQ(step.own_q)}`));
+    const change = step.own_q_change;
+    if (typeof change === 'number' && Number.isFinite(change)) {
+      const sign = change > 0 ? '+' : '';
+      head.appendChild(el('span', change >= 0 ? 'card-step-up' : 'card-step-down',
+        `${sign}${change.toFixed(4)} vs parent`));
+    }
+    block.appendChild(head);
+
+    const credits = num(step.credits_charged, 0);
+    if (credits > 0) block.appendChild(el('p', 'note', `${plural(credits, 'credit')} charged`));
+    const critique = isObj(step.critique) ? step.critique : null;
+    if (critique) {
+      block.appendChild(critiqueTable(critique));
+    } else if (index > 0) {
+      block.appendChild(el('p', 'note', 'no critique recorded for this edit'));
+    }
+    if (step.error) block.appendChild(el('p', 'note', `error: ${str(step.error)}`));
+    body.appendChild(block);
+  });
+  return section('change history (parent reading \u2192 critique \u2192 directive \u2192 result)', body);
+}
+
+function renderCard(card) {
+  const holder = el('div', 'card');
+  const intuition = isObj(card.intuition) ? card.intuition : {};
+  const intuitionRows = [
+    ['title', intuition.title],
+    ['thesis', intuition.thesis],
+    ['mechanism', intuition.mechanism],
+    ['mechanism tags', arr(intuition.mechanism_tags).join(', ')],
+    ['signal source', intuition.signal_source],
+    ['horizon (days)', intuition.signal_horizon_days],
+    ['direction', intuition.direction],
+    ['failure mode', intuition.failure_mode],
+    ['read from', intuition.source],
+  ].filter((row) => row[1] !== null && row[1] !== undefined && row[1] !== '');
+
+  holder.appendChild(section('edge', kvTable([
+    ['kind', str(isObj(card.edge) ? card.edge.kind : '')],
+    ['label', card.edge_label ? str(card.edge_label) : DASH],
+    ['depth', has(card.depth, DASH)],
+  ])));
+  holder.appendChild(section('intuition',
+    intuitionRows.length ? kvTable(intuitionRows) : el('p', 'note', 'no intuition on record')));
+  holder.appendChild(section('critique',
+    isObj(card.critique) ? critiqueTable(card.critique) : el('p', 'note',
+      'this node was never critiqued (the first expansion of a branch fills both boxes without a critique)')));
+
+  holder.appendChild(cardFactors(card));
+  holder.appendChild(section('metrics', specRows(isObj(card.metrics) ? card.metrics : {}), 'is-secondary'));
+
+  const cadence = isObj(card.cadence) ? card.cadence : {};
+  const credits = isObj(card.credits) ? card.credits : {};
+  const failures = arr(card.gate_failures);
+  holder.appendChild(section('cadence, gate and credits', kvTable([
+    ['cadence', cadence.frequency ? `${str(cadence.frequency)} (from the ${str(cadence.source)})` : DASH],
+    ['run default', cadence.run_default ? str(cadence.run_default) : DASH],
+    ['strategy gate', card.gate_passed
+      ? `passed${failures.length ? ` (${failures.join(', ')})` : ''}`
+      : `failed${failures.length ? ` (${failures.join(', ')})` : ''}`],
+    ['measurement', card.measurement_valid ? 'usable' : 'not usable'],
+    ['credits this node', has(credits.node, DASH)],
+    ['credits this run', has(credits.run_spent, DASH)],
+  ])));
+
+  holder.appendChild(cardHistory(card));
+  return holder;
 }
 
 // The action menu the node's parent was offered, with the one entry that was

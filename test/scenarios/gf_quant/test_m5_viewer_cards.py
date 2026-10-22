@@ -1,0 +1,366 @@
+"""M5: the per-node card the viewer renders, and the server that serves it.
+
+The card is built on the Python side so that "the page shows what the sidecar
+says" is a testable statement rather than a claim about JavaScript.  These tests
+therefore assert two things over and over: that every field the plan lists reaches
+the card, and that changing the sidecar changes the card.  The second one is the
+guard against a card that fills itself in from the code instead of from the file.
+
+The last test goes through the HTTP route, because the wiring -- sidecar on disk,
+discoverable run, ``/api/tree`` response -- is where a card would be silently
+dropped without any of the unit assertions noticing.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.request
+from pathlib import Path
+
+from rdagent.scenarios.gf_quant.strategy.candidate import CompositionSpec, GatingSpec, SignalSpec
+from rdagent.scenarios.gf_quant.strategy.search.report import build_report, write_report
+from rdagent.scenarios.gf_quant.strategy.search.sidecar import load_state, sidecar_path, write_state
+from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode
+from rdagent.scenarios.gf_quant.strategy.search.viewer.cards import build_cards
+from rdagent.scenarios.gf_quant.strategy.search.viewer.server import make_server
+
+INTUITION = {
+    "intuition_id": "int-m5",
+    "title": "营运资本占用上升预示毛利率下滑",
+    "thesis": "存货与应收吸收现金时，下一期报表往往下调预期。",
+    "mechanism": "营运资本占用上升意味着现金流质量下降，分析师反应迟缓。",
+    "mechanism_tags": ["earnings_quality", "inventory_cycle"],
+    "signal_source": "财报科目",
+    "signal_horizon_days": 60,
+    "direction": "short high working-capital names",
+    "failure_mode": "若收入同步扩张则占用属于正常经营",
+}
+
+FACTOR_STATS = {
+    "wc_gap_20": {
+        "expression": "ts_delta(inventory_to_sales, 20)",
+        "family": "fundamental",
+        "status": "data_available",
+        "data_available": True,
+        "rank_ic": 0.0311,
+        "rank_icir": 0.42,
+        "coverage": 0.8712,
+        "turnover": 0.3314,
+        "gate_status": "rejected",
+        "gate_failures": ["min_abs_rank_ic"],
+    },
+    "turnover_pressure_20": {
+        "expression": "ts_mean(turnover, 20)",
+        "family": "price_volume",
+        "status": "data_available",
+        "data_available": True,
+        "rank_ic": -0.0042,
+        "rank_icir": -0.08,
+        "coverage": 1.0,
+        "turnover": 0.5123,
+        "gate_status": "accepted",
+        "gate_failures": [],
+    },
+}
+
+CRITIQUE = {
+    "source": "agent",
+    "diagnosis": "超额来自一个月内的反转，换手吃掉了成本",
+    "evidence": ["annual_turnover 8.4 > 6.0", "rank_ic 0.0311 是当前读数"],
+    "must_keep": ["wc_gap_20"],
+    "success_criterion": "净超额提高且年化换手低于 6",
+    "confidence": 0.62,
+    "issues": [],
+    "reading_rule": "",
+    "factor_directive": "把 wc_gap_20 的窗口从 20 日拉长到 60 日",
+    "strategy_directive": "把 top_n 提到 12 并加单票上限",
+}
+
+
+def _node(
+    node_id: str,
+    *,
+    parent: str | None,
+    depth: int,
+    kind: str,
+    factor_names: tuple[str, ...] = (),
+    own_q: float | None = None,
+    metrics: dict | None = None,
+    factor_stats: dict | None = None,
+    intuition: dict | None = None,
+    critique: dict | None = None,
+    factor_directive: str | None = None,
+    strategy_directive: str | None = None,
+    credits_charged: int = 0,
+    rebalance_frequency: str | None = None,
+    children: dict | None = None,
+    child_labels: dict | None = None,
+    gate_passed: bool = False,
+    gate_failures: tuple[str, ...] = (),
+    error: str | None = None,
+    evaluated: bool = True,
+) -> TreeNode:
+    return TreeNode(
+        node_id=node_id,
+        path=(node_id,) if parent is None else (parent, node_id),
+        factor_names=factor_names,
+        signal=SignalSpec(),
+        gating=GatingSpec(),
+        composition=CompositionSpec(top_n=8),
+        config_hash=f"hash-{node_id}",
+        depth=depth,
+        parent=parent,
+        children=dict(children or {}),
+        child_labels=dict(child_labels or {}),
+        own_q=own_q,
+        measurement_valid=own_q is not None,
+        q_valid=1 if own_q is not None else 0,
+        q_sum=float(own_q or 0.0),
+        metrics=dict(metrics or {}),
+        gate_passed=gate_passed,
+        gate_failures=gate_failures,
+        factor_stats=dict(factor_stats or {}),
+        intuition=intuition,
+        critique=dict(critique or {}),
+        factor_directive=factor_directive,
+        strategy_directive=strategy_directive,
+        credits_charged=credits_charged,
+        rebalance_frequency=rebalance_frequency,
+        node_kind=kind,
+        error=error,
+        evaluated=evaluated,
+    )
+
+
+def _fixture(tmp_path: Path, *, cadence: str = "biweekly") -> tuple[Path, str]:
+    """One run directory with a three-node chain and the M4 report beside it."""
+
+    directory = tmp_path / "runs" / "demo"
+    directory.mkdir(parents=True)
+    nodes = {
+        "root": _node(
+            "root",
+            parent=None,
+            depth=0,
+            kind="manual",
+            evaluated=False,
+            children={"0": "root/a"},
+            child_labels={"root/a": "0"},
+        ),
+        "root/a": _node(
+            "root/a",
+            parent="root",
+            depth=1,
+            kind="intuition_root",
+            factor_names=("wc_gap_20", "turnover_pressure_20"),
+            own_q=0.04,
+            metrics={"annual_turnover": 9.1, "sharpe": 0.11},
+            factor_stats=FACTOR_STATS,
+            intuition=INTUITION,
+            credits_charged=1,
+            children={"0": "root/a/0"},
+            child_labels={"root/a/0": "0"},
+        ),
+        "root/a/0": _node(
+            "root/a/0",
+            parent="root/a",
+            depth=2,
+            kind="joint_edit",
+            factor_names=("wc_gap_20", "turnover_pressure_20"),
+            own_q=0.09,
+            metrics={"annual_turnover": 4.2, "sharpe": 0.55, "max_drawdown": -0.08},
+            factor_stats=FACTOR_STATS,
+            critique=CRITIQUE,
+            factor_directive=CRITIQUE["factor_directive"],
+            strategy_directive=CRITIQUE["strategy_directive"],
+            credits_charged=1,
+            rebalance_frequency="weekly",
+            gate_passed=True,
+        ),
+    }
+    write_state(
+        sidecar_path(directory),
+        run_id="run-m5",
+        nodes=nodes,
+        root_id="root",
+        runs_completed=1,
+        credits_spent_total=3,
+        evaluation_start="2020-01-01",
+        evaluation_end="2024-12-31",
+        effective_evaluation_start="2020-01-01",
+        effective_evaluation_end="2024-12-31",
+    )
+    state = load_state(sidecar_path(directory))
+    write_report(directory, build_report(state, run_frequency=cadence))
+    return tmp_path / "runs", "demo"
+
+
+def _cards(tmp_path: Path) -> dict:
+    root, run = _fixture(tmp_path)
+    payload = json.loads((root / run / "mcts_tree.json").read_text(encoding="utf-8"))
+    return build_cards(
+        payload["nodes"],
+        run_default="biweekly",
+        credits_spent_total=payload.get("credits_spent_total"),
+    )
+
+
+def _one_box_card(tmp_path: Path) -> dict:
+    """The leaf's card with its strategy directive blanked, so only one box is asked for."""
+
+    root, run = _fixture(tmp_path)
+    sidecar = root / run / "mcts_tree.json"
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    for node in payload["nodes"]:
+        if node["node_id"] == "root/a/0":
+            node["strategy_directive"] = ""
+            node["critique"]["strategy_directive"] = ""
+    return build_cards(
+        payload["nodes"],
+        run_default="biweekly",
+        credits_spent_total=payload.get("credits_spent_total"),
+    )["root/a/0"]
+
+
+def test_the_card_carries_the_intuitions_own_words_and_its_tags(tmp_path: Path) -> None:
+    card = _cards(tmp_path)["root/a/0"]
+    assert card["intuition"]["title"] == INTUITION["title"]
+    assert card["intuition"]["thesis"] == INTUITION["thesis"]
+    assert card["intuition"]["mechanism"] == INTUITION["mechanism"]
+    assert card["intuition"]["mechanism_tags"] == INTUITION["mechanism_tags"]
+    # The child carries no intuition of its own, so the card reads the branch's and
+    # says which of the two it read.
+    assert card["intuition"]["source"] == "branch"
+
+
+def test_a_joint_edit_is_named_as_one(tmp_path: Path) -> None:
+    card = _cards(tmp_path)["root/a/0"]
+    assert card["edge"]["kind"] == "joint_edit"
+    assert "joint" in card["edge"]["title"]
+    assert card["history"][-1]["edge"]["kind"] == "joint_edit"
+
+
+def test_the_two_boxes_are_reported_apart_from_the_diagnosis(tmp_path: Path) -> None:
+    card = _cards(tmp_path)["root/a/0"]
+    critique = card["critique"]
+    assert critique["diagnosis"]["value"] == CRITIQUE["diagnosis"]
+    assert critique["evidence"]["items"] == CRITIQUE["evidence"]
+    assert critique["success_criterion"]["value"] == CRITIQUE["success_criterion"]
+    assert critique["confidence"]["value"] == CRITIQUE["confidence"]
+    assert critique["factor_directive"]["value"] == CRITIQUE["factor_directive"]
+    assert critique["strategy_directive"]["value"] == CRITIQUE["strategy_directive"]
+    assert critique["boxes"] == {"factor": True, "strategy": True}
+
+    # One box at a time.  A critique that only asked for a factor edit must leave
+    # the strategy box dark; both boxes lit off the same field is the failure this
+    # asserts against.
+    lone = _one_box_card(tmp_path / "lone")
+    assert lone["critique"]["factor_directive"]["value"] == CRITIQUE["factor_directive"]
+    assert lone["critique"]["strategy_directive"]["value"] == ""
+    assert lone["critique"]["boxes"] == {"factor": True, "strategy": False}
+
+
+def test_factors_report_availability_and_rank_ic_as_separate_fields(tmp_path: Path) -> None:
+    card = _cards(tmp_path)["root/a/0"]
+    by_name = {row["name"]: row for row in card["factors"]}
+    good = by_name["wc_gap_20"]
+    assert good["data_available"] is True
+    assert good["rank_ic"] == FACTOR_STATS["wc_gap_20"]["rank_ic"]
+    assert good["coverage"] == FACTOR_STATS["wc_gap_20"]["coverage"]
+    assert good["turnover"] == FACTOR_STATS["wc_gap_20"]["turnover"]
+    assert good["gate_status"] == "rejected"
+    assert good["gate_failures"] == ["min_abs_rank_ic"]
+    # A near-zero RankIC beside a full-coverage factor is the case the two columns
+    # exist for: available, and not predictive.
+    weak = by_name["turnover_pressure_20"]
+    assert weak["data_available"] is True
+    assert weak["rank_ic"] < 0
+
+
+def test_the_history_runs_from_the_branch_root_to_the_node(tmp_path: Path) -> None:
+    card = _cards(tmp_path)["root/a/0"]
+    history = card["history"]
+    assert [step["node_id"] for step in history] == ["root", "root/a", "root/a/0"]
+    root_step, branch_step, leaf_step = history
+    assert root_step["critique"] is None, "the run root was never critiqued"
+    assert branch_step["critique"] is None
+    assert leaf_step["critique"]["boxes"] == {"factor": True, "strategy": True}
+    assert leaf_step["own_q_change"] == round(0.09 - 0.04, 10)
+    assert branch_step["credits_charged"] == 1
+    assert branch_step["own_q_change"] is None, "nothing to compare the first branch root with"
+    assert card["credits"] == {"node": 1, "run_spent": 3}
+
+
+def test_the_cadence_is_the_nodes_own_then_the_runs(tmp_path: Path) -> None:
+    cards = _cards(tmp_path)
+    assert cards["root/a/0"]["cadence"] == {
+        "frequency": "weekly",
+        "source": "strategy",
+        "run_default": "biweekly",
+    }
+    # The branch root names none, so it inherits, and the card says so.
+    assert cards["root/a"]["cadence"]["frequency"] == "biweekly"
+    assert cards["root/a"]["cadence"]["source"] == "run"
+
+
+def test_changing_a_sidecar_value_changes_the_card(tmp_path: Path) -> None:
+    """The guard against a card that fills itself in from the code."""
+
+    before = _cards(tmp_path)["root/a/0"]
+    assert before["metrics"]["annual_turnover"] == 4.2
+
+    root, run = _fixture(tmp_path / "changed")
+    sidecar = root / run / "mcts_tree.json"
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    for node in payload["nodes"]:
+        if node["node_id"] == "root/a/0":
+            node["metrics"]["annual_turnover"] = 1.25
+            node["own_q"] = 0.33
+            node["factor_stats"]["wc_gap_20"]["coverage"] = 0.6123
+            node["critique"]["diagnosis"] = "改写后的诊断"
+    sidecar.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    after = build_cards(
+        json.loads(sidecar.read_text(encoding="utf-8"))["nodes"],
+        run_default="biweekly",
+        credits_spent_total=payload.get("credits_spent_total"),
+    )["root/a/0"]
+    assert after["metrics"]["annual_turnover"] == 1.25
+    assert after["own_q"] == 0.33
+    assert after["factors"][0]["coverage"] == 0.6123
+    assert after["critique"]["diagnosis"]["value"] == "改写后的诊断"
+
+
+def test_the_server_serves_the_cards_with_the_tree(tmp_path: Path) -> None:
+    root, run = _fixture(tmp_path)
+    server = make_server(root=root, host="127.0.0.1", port=0)
+    host, port = server.server_address[:2]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/tree?run={run}", timeout=10) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        cards = payload["cards"]
+        assert set(cards) == {"root", "root/a", "root/a/0"}
+        assert cards["root/a/0"]["critique"]["diagnosis"]["value"] == CRITIQUE["diagnosis"]
+        # The run's cadence comes from report.json rather than from a module default.
+        assert cards["root/a"]["cadence"]["run_default"] == "biweekly"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_run_cadence_falls_back_when_the_report_is_missing(tmp_path: Path) -> None:
+    root, run = _fixture(tmp_path)
+    (root / run / "report.json").unlink()
+    server = make_server(root=root, host="127.0.0.1", port=0)
+    host, port = server.server_address[:2]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/tree?run={run}", timeout=10) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        assert payload["cards"]["root/a"]["cadence"]["run_default"] == "monthly"
+    finally:
+        server.shutdown()
+        server.server_close()

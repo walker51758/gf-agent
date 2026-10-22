@@ -905,3 +905,41 @@ tr.is-not-taken td:first-child { color: #9aa7b8; }
   vertical-align: middle;
   margin-right: 5px;
 }
+
+/* ---- the node card ------------------------------------------------------ */
+/* One block per step of the change history: the reading that prompted the edit,
+   what the critique asked for, and what the child came back with.  The left rule
+   is what makes the chain read as a chain rather than as a stack of tables. */
+.card-step {
+  border-left: 2px solid var(--line, #2a2a2a);
+  padding: 2px 0 6px 10px;
+  margin-bottom: 10px;
+}
+
+.card-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.card-step-id {
+  font-family: var(--mono, monospace);
+  font-size: 12px;
+}
+
+.card-step-q {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.card-step-up {
+  color: var(--good, #4caf7d);
+  font-variant-numeric: tabular-nums;
+}
+
+.card-step-down {
+  color: var(--bad, #d9534f);
+  font-variant-numeric: tabular-nums;
+}
