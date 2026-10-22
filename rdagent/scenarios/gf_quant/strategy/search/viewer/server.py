@@ -26,7 +26,7 @@ import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, urlparse
 
 from rdagent.scenarios.gf_quant.strategy.search.control import (
@@ -55,6 +55,82 @@ from rdagent.scenarios.gf_quant.strategy.search.viewer.cards import build_cards
 REPORT_FILENAME = "report.json"
 
 
+def _nodes_from_journal(events: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Every node the journal recorded, in the shape the sidecar would write it.
+
+    A run writes its sidecar after the loop, so during a live run the nodes the
+    page is looking at exist only as journal lines.  The engine copies each
+    child's payload into its ``expand`` and ``evaluate`` event for exactly this
+    reader: the events arrive in order, so a later record of the same node
+    replaces the earlier one, and an evaluated node's record is the finished one.
+    """
+
+    nodes: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if not isinstance(event, Mapping):
+            continue
+        candidate: Mapping[str, Any] | None = None
+        taken = event.get("taken")
+        if isinstance(taken, Mapping) and isinstance(taken.get("node"), Mapping):
+            candidate = taken["node"]
+        elif isinstance(event.get("node"), Mapping):
+            candidate = event["node"]
+        if candidate is None:
+            continue
+        node_id = candidate.get("node_id")
+        if node_id is None:
+            continue
+        nodes[str(node_id)] = dict(candidate)
+    return nodes
+
+
+def _sidecar_nodes(entry: RunEntry) -> tuple[list[dict[str, Any]], int | None]:
+    """The nodes a run's sidecar holds, and its credit total.  Empty when there is none."""
+
+    if entry.sidecar is None or not entry.sidecar.exists():
+        return [], None
+    try:
+        payload = json.loads(entry.sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], None
+    if not isinstance(payload, Mapping):
+        return [], None
+    nodes = [dict(node) for node in payload.get("nodes") or () if isinstance(node, Mapping)]
+    total = payload.get("credits_spent_total")
+    return nodes, total if isinstance(total, int) else None
+
+
+def node_cards(entry: RunEntry) -> dict[str, dict[str, Any]]:
+    """One card per node the run can describe, from the same builder either way.
+
+    The sidecar is the finished record and wins for every node it holds.  The
+    journal fills in the nodes it does not: those are the ones a live run added
+    since the last write, and they would otherwise reach the page with no card at
+    all -- which is how the newest node of a live run ended up rendered by the
+    older, thinner fallback panel.
+    """
+
+    entries = journal_events(entry.journal) if entry.has_journal else []
+    sidecar_nodes, sidecar_total = _sidecar_nodes(entry)
+    merged: dict[str, dict[str, Any]] = {}
+    for node in sidecar_nodes:
+        node_id = node.get("node_id")
+        if node_id is not None:
+            merged[str(node_id)] = node
+    for node_id, node in _nodes_from_journal(entries).items():
+        merged.setdefault(node_id, node)
+    spent = sidecar_total
+    for event in entries:
+        value = event.get("credits_spent") if isinstance(event, Mapping) else None
+        if isinstance(value, int) and (spent is None or value > spent):
+            spent = value
+    return build_cards(
+        list(merged.values()),
+        run_default=_run_cadence(entry),
+        credits_spent_total=spent,
+    )
+
+
 def _run_cadence(entry: RunEntry) -> str:
     """The cadence a node inherits when it names none, as the run recorded it.
 
@@ -81,12 +157,13 @@ def _run_cadence(entry: RunEntry) -> str:
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 
-# The only three files this server will hand out.  An allow-list rather than a
+# The only files this server will hand out.  An allow-list rather than a
 # path join, because a join is how a local server grows a path-traversal hole.
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/viewer.css": ("viewer.css", "text/css; charset=utf-8"),
+    "/policy.js": ("policy.js", "application/javascript; charset=utf-8"),
     "/viewer.js": ("viewer.js", "application/javascript; charset=utf-8"),
 }
 
@@ -570,6 +647,10 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self._tree()
             return
 
+        if route == "/api/cards":
+            self._cards()
+            return
+
         if route == "/api/events":
             self._events()
             return
@@ -583,6 +664,25 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         self._control()
 
     # ---- handlers ----------------------------------------------------------
+
+    def _cards(self) -> None:
+        """Every node's card, whether or not the run has written a sidecar yet.
+
+        The page asks for this on its own so that a live run's newest nodes get
+        the same card as a finished run's, without pulling the tree again.
+        """
+
+        entry = self._entry_or_404()
+        if entry is None:
+            return
+        self._json(
+            200,
+            {
+                "run_id": entry.run_id,
+                "available": entry.sidecar is not None and entry.sidecar.exists(),
+                "cards": node_cards(entry),
+            },
+        )
 
     def _tree(self) -> None:
         entry = self._entry_or_404()
@@ -615,13 +715,10 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         # The node cards the detail panel renders, assembled here so the page does
         # no arithmetic of its own and so the shape can be tested without a DOM.
         # Carried beside the sidecar's own keys rather than inside them: the file
-        # on disk stays the file the search wrote.
+        # on disk stays the file the search wrote.  The same builder answers
+        # /api/cards, which is what the page polls while a run is live.
         if isinstance(payload, dict) and isinstance(payload.get("nodes"), list):
-            payload["cards"] = build_cards(
-                payload["nodes"],
-                run_default=_run_cadence(entry),
-                credits_spent_total=payload.get("credits_spent_total"),
-            )
+            payload["cards"] = node_cards(entry)
         self._json(200, payload)
 
     @staticmethod

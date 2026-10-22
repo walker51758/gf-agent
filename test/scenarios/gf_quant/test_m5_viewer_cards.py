@@ -19,6 +19,12 @@ import urllib.request
 from pathlib import Path
 
 from rdagent.scenarios.gf_quant.strategy.candidate import CompositionSpec, GatingSpec, SignalSpec
+from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    EVENT_EVALUATE,
+    EVENT_RUN_START,
+    EventJournal,
+    journal_path,
+)
 from rdagent.scenarios.gf_quant.strategy.search.report import build_report, write_report
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import load_state, sidecar_path, write_state
 from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode
@@ -364,3 +370,224 @@ def test_the_run_cadence_falls_back_when_the_report_is_missing(tmp_path: Path) -
     finally:
         server.shutdown()
         server.server_close()
+
+# ---- S2: the report and the card answer "where did this intuition come from"
+# the same way ---------------------------------------------------------------
+
+OWN_INTUITION = {
+    "intuition_id": "int-own",
+    "title": "客户订单回暖先于收入确认",
+    "thesis": "订单先转向，收入确认滞后一个季度。",
+    "mechanism": "订单到收入的确认时滞",
+    "mechanism_tags": ["lead_lag"],
+    "signal_source": "订单数据",
+    "signal_horizon_days": 60,
+    "direction": "long names with rising order intake",
+    "failure_mode": "若订单只是提前开票则无效",
+}
+
+
+def _three_sources(tmp_path: Path) -> tuple[Path, str]:
+    """One branch, three leaves: own intuition, a copy of the branch's, and none."""
+
+    directory = tmp_path / "runs" / "sources"
+    directory.mkdir(parents=True)
+    nodes = {
+        "root": _node("root", parent=None, depth=0, kind="manual", evaluated=False,
+                      children={"a": "root/a"}, child_labels={"root/a": "a"}),
+        "root/a": _node(
+            "root/a", parent="root", depth=1, kind="intuition_root",
+            factor_names=("wc_gap_20",), own_q=0.02, metrics={"annual_turnover": 8.0},
+            factor_stats=FACTOR_STATS, intuition=INTUITION,
+            children={"0": "root/a/0", "1": "root/a/1", "2": "root/a/2"},
+            child_labels={"root/a/0": "0", "root/a/1": "1", "root/a/2": "2"},
+        ),
+        "root/a/0": _node("root/a/0", parent="root/a", depth=2, kind="factor_edit",
+                          factor_names=("wc_gap_20",), own_q=0.11,
+                          factor_stats=FACTOR_STATS, intuition=OWN_INTUITION),
+        "root/a/1": _node("root/a/1", parent="root/a", depth=2, kind="strategy_edit",
+                          factor_names=("wc_gap_20",), own_q=0.07,
+                          factor_stats=FACTOR_STATS, intuition=INTUITION),
+        "root/a/2": _node("root/a/2", parent="root/a", depth=2, kind="joint_edit",
+                          factor_names=("wc_gap_20",), own_q=0.05,
+                          factor_stats=FACTOR_STATS),
+    }
+    write_state(
+        sidecar_path(directory),
+        run_id="run-sources",
+        nodes=nodes,
+        root_id="root",
+        runs_completed=1,
+        credits_spent_total=3,
+        evaluation_start="2020-01-01",
+        evaluation_end="2024-12-31",
+        effective_evaluation_start="2020-01-01",
+        effective_evaluation_end="2024-12-31",
+    )
+    return tmp_path / "runs", "sources"
+
+
+def test_the_report_and_the_card_agree_on_where_the_intuition_came_from(tmp_path: Path) -> None:
+    """Three leaves, three answers, read the same way on both sides.
+
+    ① a leaf with an intuition of its own -> ``node``
+    ② a leaf carrying a copy of the branch's own intuition -> ``branch``
+    ③ a leaf carrying none -> ``branch``
+    """
+
+    root, run = _three_sources(tmp_path)
+    sidecar = sidecar_path(root / run)
+    state = load_state(sidecar)
+    cards = build_cards(
+        json.loads(sidecar.read_text(encoding="utf-8"))["nodes"],
+        run_default="monthly",
+        credits_spent_total=state.credits_spent_total,
+    )
+    report = build_report(state)
+    branch = next(item for item in report["branches"] if item["root_node"] == "root/a")
+    leaves = {leaf["node_id"]: leaf for leaf in branch["leaves"] + branch["failed_leaves"]}
+
+    expected = {"root/a/0": "node", "root/a/1": "branch", "root/a/2": "branch"}
+    for node_id, source in expected.items():
+        leaf = leaves[node_id]
+        assert leaf["intuition_source"] == source, node_id
+        assert cards[node_id]["intuition"]["source"] == source, node_id
+        # The two readers have to agree on the content as well as on the label.
+        assert cards[node_id]["intuition"]["intuition_id"] == leaf["intuition_id"]
+        assert cards[node_id]["intuition"]["title"] == leaf["intuition_title"]
+
+    # ② really is a copy, and ③ really is empty: without that the two cases above
+    # would only be checking the fixture.
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    by_id = {node["node_id"]: node for node in payload["nodes"]}
+    assert by_id["root/a/1"]["intuition"] == INTUITION
+    assert by_id["root/a/2"]["intuition"] is None
+
+
+# ---- S3 / S4: a live run's nodes get the same card as a finished run's -----
+
+LIVE_CHILD = {
+    "node_id": "root/a",
+    "parent": "root",
+    "path": ("root", "root/a"),
+    "depth": 1,
+    "factor_names": ("wc_gap_20",),
+    "config_hash": "hash-live-a",
+    "signal": SignalSpec(),
+    "gating": GatingSpec(),
+    "composition": CompositionSpec(top_n=8),
+    "intuition": INTUITION,
+    "critique": {"diagnosis": "换手过高", "factor_directive": "把窗口拉长到 60 日",
+                 "strategy_directive": ""},
+    "factor_directive": "把窗口拉长到 60 日",
+    "strategy_directive": "",
+    "factor_stats": FACTOR_STATS,
+    "rebalance_frequency": "weekly",
+    "node_kind": "joint_edit",
+    "credits_charged": 1,
+}
+
+
+def _live_run(tmp_path: Path) -> tuple[Path, str]:
+    """A run that has written a journal and no sidecar -- the mid-run state."""
+
+    runs = tmp_path / "runs"
+    directory = runs / "live"
+    directory.mkdir(parents=True)
+    child = TreeNode(
+        node_id="root/a",
+        path=("root", "root/a"),
+        factor_names=LIVE_CHILD["factor_names"],
+        signal=LIVE_CHILD["signal"],
+        gating=LIVE_CHILD["gating"],
+        composition=LIVE_CHILD["composition"],
+        config_hash=LIVE_CHILD["config_hash"],
+        depth=1,
+        parent="root",
+        intuition=INTUITION,
+        critique=LIVE_CHILD["critique"],
+        factor_directive=LIVE_CHILD["factor_directive"],
+        strategy_directive=LIVE_CHILD["strategy_directive"],
+        factor_stats=FACTOR_STATS,
+        rebalance_frequency="weekly",
+        node_kind="joint_edit",
+        credits_charged=1,
+    )
+    journal = EventJournal(journal_path(directory), run_id="run-live")
+    journal.emit(EVENT_RUN_START, root_id="root", total_credits=72)
+    # The expand event carries the child before it was measured; the evaluate
+    # event carries it afterwards.  The card has to be built from the later one.
+    journal.emit_expand(
+        parent_id="root",
+        node_id="root/a",
+        depth=1,
+        taken={"label": "0", "kind": "joint_edit", "detail": "", "prior": 0.5,
+               "node": child.as_payload()},
+        offered=[],
+    )
+    evaluated = child.as_payload()
+    evaluated.update({"own_q": 0.31, "measurement_valid": True, "gate_passed": True,
+                      "evaluated": True, "metrics": {"annual_turnover": 4.2}})
+    journal.emit(
+        EVENT_EVALUATE,
+        node_id="root/a",
+        own_q=0.31,
+        q=0.31,
+        measurement_valid=True,
+        gate_passed=True,
+        valid_q=True,
+        gate_failures=[],
+        cached=False,
+        error=None,
+        credits_spent=1,
+        phi=0.98,
+        metrics={"annual_turnover": 4.2},
+        gate={"passed": True, "failures": [], "skipped": []},
+        node=evaluated,
+    )
+    journal.close()
+    return runs, "live"
+
+
+def _get(host: str, port: int, path: str) -> dict:
+    with urllib.request.urlopen(f"http://{host}:{port}{path}", timeout=10) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def test_a_live_runs_node_gets_a_card_before_the_sidecar_exists(tmp_path: Path) -> None:
+    """The poll that sees a new node also gets its card, with all six blocks.
+
+    A run writes its sidecar after the loop, so mid-run the journal is the only
+    record.  The tree route answers "no persisted tree yet" and the card route
+    still has to describe every node the journal knows, built by the same
+    server-side builder a finished run uses.
+    """
+
+    root, run = _live_run(tmp_path)
+    server = make_server(root=root, host="127.0.0.1", port=0)
+    host, port = server.server_address[:2]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        tree = _get(host, port, f"/api/tree?run={run}")
+        assert tree["available"] is False, "this fixture is the mid-run state on purpose"
+        payload = _get(host, port, f"/api/cards?run={run}")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    card = payload["cards"]["root/a"]
+    # The six blocks the fallback panel used to drop.
+    assert card["intuition"]["title"] == INTUITION["title"]
+    assert card["intuition"]["mechanism_tags"] == INTUITION["mechanism_tags"]
+    assert card["edge"]["kind"] == "joint_edit"
+    assert "joint" in card["edge"]["title"]
+    assert card["critique"]["boxes"] == {"factor": True, "strategy": False}
+    assert card["metrics"]["annual_turnover"] == 4.2
+    assert card["factors"][0]["data_available"] is True
+    assert card["factors"][0]["rank_ic"] == FACTOR_STATS["wc_gap_20"]["rank_ic"]
+    assert card["cadence"]["frequency"] == "weekly"
+    # The evaluate event superseded the expand event, so the card is the measured
+    # one rather than the node as it looked before its backtest.
+    assert card["own_q"] == 0.31
+    assert card["measurement_valid"] is True

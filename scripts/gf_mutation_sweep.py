@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PYTHON = r"D:\python_envs\gf_agent\Scripts\python.exe"
 MARKER = ROOT / ".mutation-in-progress"
 TESTS = Path("test") / "scenarios" / "gf_quant"
-DEFAULT_LISTS = ("temp/_m3_mutations.py", "temp/_m4_mutations.py", "temp/_m5_mutations.py")
+DEFAULT_LISTS = ("scripts/mutations",)
 
 SKIP_DIRS = {
     ".git",
@@ -138,12 +138,21 @@ def main(argv: list[str]) -> int:
     if not lists:
         print("no mutation list found; pass --list")
         return 2
-    entries: list[tuple[str, Path, str, str, str]] = []
+    # A directory means every list in it, sorted, so the repository's lists are
+    # found without naming each one here -- a new file is picked up by existing.
+    expanded: list[Path] = []
     for path in lists:
-        if not Path(path).exists():
+        candidate = Path(path)
+        if candidate.is_dir():
+            expanded.extend(sorted(child for child in candidate.glob("*.py") if child.is_file()))
+        else:
+            expanded.append(candidate)
+    entries: list[tuple[str, Path, str, str, str]] = []
+    for path in expanded:
+        if not path.exists():
             print(f"missing list: {path}")
             return 2
-        entries.extend(_load_list(Path(path)))
+        entries.extend(_load_list(path))
     wanted = [item for item in entries if not args.only or args.only in item[0]]
     if not wanted:
         print("no mutation matched")

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from rdagent.scenarios.gf_quant.strategy.candidate import CompositionSpec, GatingSpec, SignalSpec
 from rdagent.scenarios.gf_quant.strategy.search.report import (
+    THIN_SAMPLE_REASON,
     build_report,
     render_markdown,
     report_json_path,
@@ -461,3 +462,23 @@ def test_writing_leaves_two_files_beside_the_sidecar(tmp_path: Path) -> None:
     assert json.loads(json_path.read_text(encoding="utf-8"))["run_id"] == state.run_id
     assert markdown_path.read_text(encoding="utf-8").startswith("# Search run")
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_a_re_rendered_report_names_a_thin_sample_with_the_one_wording(tmp_path: Path) -> None:
+    """The markdown and the record name the same reason for the same refusal.
+
+    ``build_report`` never ranks a leaf whose reading is unusable, so the
+    ``_leaf_lines`` branch that reports one is only reachable when an older
+    report dictionary is rendered again.  Flipping the flag here reproduces that
+    case, and the line has to read as the shared constant rather than as a second
+    sentence about the same thing.
+    """
+
+    report = build_report(_sidecar(tmp_path))
+    branch = next(item for item in report["branches"] if item["root_node"] == "root/a")
+    leaf = branch["leaves"][0]
+    leaf["measurement_valid"] = False
+
+    markdown = render_markdown(report)
+    assert f"- measurement: {THIN_SAMPLE_REASON}" in markdown
+    assert "not usable (thin sample)" not in markdown

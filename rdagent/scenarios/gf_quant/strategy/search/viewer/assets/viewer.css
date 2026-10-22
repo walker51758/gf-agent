@@ -943,3 +943,43 @@ tr.is-not-taken td:first-child { color: #9aa7b8; }
   color: var(--bad, #d9534f);
   font-variant-numeric: tabular-nums;
 }
+
+/* ---- the two directive boxes -------------------------------------------- */
+/* Side by side, both always present.  An unfilled box is a reading ("nothing
+   was asked of this layer"), so it keeps its frame and says so rather than
+   collapsing the row the way a filtered table row would. */
+.card-boxes {
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.card-box {
+  flex: 1 1 180px;
+  border: 1px solid var(--line, #2a2a2a);
+  border-radius: 4px;
+  padding: 6px 8px;
+  min-width: 160px;
+}
+
+.card-box.is-filled {
+  border-color: var(--accent, #4a7fb5);
+}
+
+.card-box.is-empty .card-box-body {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.card-box-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.card-box-body {
+  white-space: pre-wrap;
+}

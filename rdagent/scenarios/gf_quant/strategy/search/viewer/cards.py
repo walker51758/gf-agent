@@ -28,6 +28,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Sequence
 
+from rdagent.scenarios.gf_quant.strategy.search.intuition_reading import intuition_source
+
 EDGE_TITLES = {
     "intuition_root": "root of an intuition branch",
     "factor_edit": "factor edit",
@@ -111,13 +113,14 @@ def _label(node: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]]) -> s
 
 
 def _intuition(node: Mapping[str, Any], root: Mapping[str, Any] | None) -> dict[str, Any]:
-    own = _mapping(node.get("intuition"))
-    if own.get("intuition_id") or own.get("title"):
-        chosen, source = own, "node"
-    elif root is not None:
-        chosen, source = _mapping(root.get("intuition")), "branch"
-    else:
-        chosen, source = own, "missing"
+    """The intuition this node is read under, by the rule the report uses.
+
+    The choice of source is not decided here: :func:`intuition_source` holds it,
+    and the report calls the same function, so a leaf cannot come out as ``node``
+    in the card and ``branch`` in ``report.json``.
+    """
+
+    chosen, source = intuition_source(node.get("intuition"), (root or {}).get("intuition"))
     return {
         "intuition_id": chosen.get("intuition_id"),
         "title": chosen.get("title"),

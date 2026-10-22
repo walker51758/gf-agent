@@ -161,6 +161,8 @@ const state = {
   sidecar: null,          // parsed /api/tree payload
   sidecarNodes: null,     // node_id -> sidecar node
   cards: {},              // node_id -> the server's card for it (no local maths)
+  cardNodeCount: 0,       // how many nodes the last card fetch was asked about
+  seenNodes: new Set(),   // every node id the event stream has mentioned
   events: [],             // every event ever seen for the current run
   lastSeq: -1,
   status: null,
@@ -279,6 +281,8 @@ async function selectRun(runId) {
   state.sidecar = null;
   state.sidecarNodes = null;
   state.cards = {};
+  state.cardNodeCount = 0;
+  state.seenNodes = new Set();
   state.events = [];
   state.lastSeq = -1;
   state.status = null;
@@ -338,6 +342,25 @@ async function refresh() {
 // `idle`: a continuation run may be resumed onto the same sidecar at any moment,
 // and the only state that ends a watch is `stopped`.  Clicking the badge re-arms
 // a watch that `stopped` ended, which is cheaper than a second control button.
+//
+// The event stream is polled every tick; the card set only when a tick brought a
+// node the previous card fetch did not cover.  A run writes its sidecar after the
+// loop, so during a live run the cards for everything the page is looking at come
+// from /api/cards, which builds them from the journal -- the same server-side
+// builder, so a live node's card holds what a finished run's card holds.
+
+async function refreshCards() {
+  try {
+    const payload = await apiGet(`/api/cards?run=${encodeURIComponent(state.runId)}`);
+    if (isObj(payload) && isObj(payload.cards)) state.cards = payload.cards;
+  } catch (error) {
+    showError(describeError('cards', error));
+  }
+  // The count is recorded whether or not the fetch succeeded: a failed fetch is
+  // retried when the next node appears rather than on every tick, and an
+  // endpoint that stays broken shows one strip instead of a stream of them.
+  state.cardNodeCount = state.seenNodes.size;
+}
 
 function schedulePoll() {
   clearTimeout(state.pollTimer);
@@ -353,6 +376,9 @@ async function poll() {
       for (const event of incoming) {
         state.events.push(event);
         state.lastSeq = Math.max(state.lastSeq, num(event.seq, state.lastSeq));
+        if (event.node_id !== undefined && event.node_id !== null) {
+          state.seenNodes.add(str(event.node_id));
+        }
       }
       state.events.sort((a, b) => num(a.seq, 0) - num(b.seq, 0));
       if (isObj(payload.status)) state.status = payload.status;
@@ -361,6 +387,9 @@ async function poll() {
       }
       const liveState = str(state.status && state.status.state, 'idle');
       if (liveState === 'stopped') state.watching = false;
+      if (ViewerPolicy.shouldRefreshCards(state.cardNodeCount, state.seenNodes.size)) {
+        await refreshCards();
+      }
     }
     clearError();
     render();
@@ -409,6 +438,9 @@ function blankNode(id, depth) {
     composition: null,
     q_sum: null,
     q_valid: null,
+    // The engine's own reading, carried by the sidecar and by the evaluate
+    // event.  The tree shows this, not an average recomputed from q_sum/q_valid.
+    own_q: null,
   };
 }
 
@@ -423,18 +455,12 @@ function ensureNode(nodes, id, depth) {
   return node;
 }
 
-// The engine's own rule, read straight off tree.py: a Q is only meaningful once
-// the boolean gate passed, and a node with no valid draw has no Q at all rather
-// than a zero that a ranking could mistake for a score.
+// The Q a reader sees for a node, decided in policy.js so the tree and the card
+// cannot disagree.  Both numbers come from the engine's own reading; the gate is
+// shown beside it as its own marker.
 function nodeQ(node) {
-  if (!node || node.gate_passed !== true) return null;
-  if (typeof node.q_value === 'number' && Number.isFinite(node.q_value)) return node.q_value;
-  const valid = num(node.q_valid, 0);
-  if (valid > 0) {
-    const sum = num(node.q_sum, 0);
-    return Number.isFinite(sum / valid) ? sum / valid : null;
-  }
-  return null;
+  const card = ViewerPolicy.cardFor(node && node.node_id, state.cards);
+  return ViewerPolicy.qValue(node, card);
 }
 
 function nodeQText(node) {
@@ -538,6 +564,7 @@ function replayEvents(events, upto, rootHint) {
         node.gate_failures = arr(event.gate_failures).map((value) => str(value));
         const q = typeof event.q === 'number' && Number.isFinite(event.q) ? event.q : null;
         node.q_value = valid ? q : null;
+        if (typeof event.own_q === 'number' && Number.isFinite(event.own_q)) node.own_q = event.own_q;
         node.cached = event.cached === true;
         node.credits_spent = num(event.credits_spent, 0);
         if (typeof event.phi === 'number' && Number.isFinite(event.phi)) {
@@ -622,6 +649,7 @@ function sidecarNodeMap(payload) {
     node.visits = num(raw.visits, 0);
     node.q_sum = num(raw.q_sum, 0);
     node.q_valid = num(raw.q_valid, 0);
+    node.own_q = typeof raw.own_q === 'number' && Number.isFinite(raw.own_q) ? raw.own_q : null;
     node.factor_names = arr(raw.factor_names).map((value) => str(value));
     node.config_hash = str(raw.config_hash);
     node.path = arr(raw.path).map((value) => str(value));
@@ -1665,10 +1693,9 @@ function buildDetail(panel, view, node) {
   // The server's card, when it has one.  Everything below it that used to be
   // composed here -- identity, factors, metrics, gating, composition, signal --
   // is already in the card, and printing both would be two sources for one
-  // number.  The card is absent for a node the sidecar does not hold yet (the
-  // newest nodes of a live run), and only then does this panel build itself from
-  // the node model, which is the older path kept for exactly that case.
-  const card = isObj(state.cards[str(node.node_id)]) ? state.cards[str(node.node_id)] : null;
+  // number.  A live run's nodes get cards from /api/cards as soon as the poll
+  // sees them, so the fallback is left for a node the server has never described.
+  const card = ViewerPolicy.cardFor(node.node_id, state.cards);
   if (card) {
     panel.appendChild(renderCard(card));
   } else {
@@ -1736,9 +1763,24 @@ function renderLocalDetail(panel, view, node, q) {
 // page that recomputed them would be a second opinion about the same numbers.
 
 const CARD_CRITIQUE_ORDER = [
-  'source', 'diagnosis', 'evidence', 'factor_directive', 'strategy_directive',
+  'source', 'diagnosis', 'evidence',
   'must_keep', 'success_criterion', 'confidence', 'issues', 'reading_rule',
 ];
+
+// The two directive boxes, drawn as two boxes.  Which one the critique filled is
+// the server's answer (``boxes``); an unfilled box says so instead of vanishing,
+// because "nothing was asked of the strategy layer" is the fact that explains why
+// the next child changed only factors.
+function directiveBoxes(critique) {
+  const wrap = el('div', 'card-boxes');
+  for (const state of ViewerPolicy.boxStates(critique)) {
+    const box = el('div', state.filled ? 'card-box is-filled' : 'card-box is-empty');
+    box.appendChild(el('div', 'card-box-title', state.title));
+    box.appendChild(el('div', 'card-box-body', state.filled ? state.text : 'not filled'));
+    wrap.appendChild(box);
+  }
+  return wrap;
+}
 
 function critiqueTable(critique) {
   const rows = [];
@@ -1754,7 +1796,7 @@ function critiqueTable(critique) {
     if (value === null || value === undefined || value === '') continue;
     rows.push([str(field.title), typeof value === 'number' ? fmtScalar(value) : str(value)]);
   }
-  return rows.length ? kvTable(rows) : el('p', 'note', 'the critique recorded no fields');
+  return rows.length ? kvTable(rows) : null;
 }
 
 function cardFactors(card) {
@@ -1820,7 +1862,9 @@ function cardHistory(card) {
     if (credits > 0) block.appendChild(el('p', 'note', `${plural(credits, 'credit')} charged`));
     const critique = isObj(step.critique) ? step.critique : null;
     if (critique) {
-      block.appendChild(critiqueTable(critique));
+      const table = critiqueTable(critique);
+      if (table) block.appendChild(table);
+      block.appendChild(directiveBoxes(critique));
     } else if (index > 0) {
       block.appendChild(el('p', 'note', 'no critique recorded for this edit'));
     }
@@ -1852,9 +1896,16 @@ function renderCard(card) {
   ])));
   holder.appendChild(section('intuition',
     intuitionRows.length ? kvTable(intuitionRows) : el('p', 'note', 'no intuition on record')));
-  holder.appendChild(section('critique',
-    isObj(card.critique) ? critiqueTable(card.critique) : el('p', 'note',
+  if (isObj(card.critique)) {
+    const critique = el('div');
+    const table = critiqueTable(card.critique);
+    if (table) critique.appendChild(table);
+    critique.appendChild(directiveBoxes(card.critique));
+    holder.appendChild(section('critique', critique));
+  } else {
+    holder.appendChild(section('critique', el('p', 'note',
       'this node was never critiqued (the first expansion of a branch fills both boxes without a critique)')));
+  }
 
   holder.appendChild(cardFactors(card));
   holder.appendChild(section('metrics', specRows(isObj(card.metrics) ? card.metrics : {}), 'is-secondary'));

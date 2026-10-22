@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from rdagent.scenarios.gf_quant.strategy.candidate import SignalSpec
+from rdagent.scenarios.gf_quant.strategy.search.intuition_reading import intuition_source
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import SidecarState
 from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode
 
@@ -267,22 +268,12 @@ def build_report(state: SidecarState, *, run_frequency: str = "monthly") -> dict
         branch_intuition = dict(branch_root.intuition or {})
         records = [_leaf(node, chains[node.node_id], run_frequency) for node in leaves]
         for record in records:
-            # The proposer hands the branch's own intuition down to every child it
-            # opens, so a leaf carrying a copy of it carries nothing of its own.
-            # The column answers the question a reader has -- does this leaf argue
-            # from something other than its branch's premise -- which is why a
-            # copy is reported as the branch's and only a different intuition is
-            # reported as the leaf's.
-            own = record.get("intuition") or {}
-            carries_one = bool(own.get("intuition_id") or own.get("title"))
-            same_as_branch = own.get("intuition_id") == branch_intuition.get("intuition_id") and own.get(
-                "title"
-            ) == branch_intuition.get("title")
-            from_node = carries_one and not same_as_branch
-            chosen = own if from_node else branch_intuition
+            # Which intuition this leaf is read under is decided in one place, so
+            # the report and the viewer's card cannot answer it differently.
+            chosen, source = intuition_source(record.get("intuition"), branch_intuition)
             record["intuition_id"] = chosen.get("intuition_id")
             record["intuition_title"] = chosen.get("title")
-            record["intuition_source"] = "node" if from_node else "branch"
+            record["intuition_source"] = source
         ranked = sorted(
             (record for record in records if _ranked(record)),
             key=lambda record: (-float(record["own_q"]), str(record["node_id"])),
@@ -442,7 +433,11 @@ def _leaf_lines(index: int, leaf: Mapping[str, Any]) -> list[str]:
     lines = [
         f"### {index}. `{leaf['node_id']}` — own Q {_number(leaf['own_q'])}",
         "",
-        f"- measurement: {'valid' if leaf['measurement_valid'] else 'not usable (thin sample)'}",
+        # Only readable leaves reach this function, so the second branch is the
+        # one a re-rendered older report can still hit.  It reads the same
+        # constant the record's ``missing`` entry uses, so one reason never gets
+        # two wordings.
+        f"- measurement: {'valid' if leaf['measurement_valid'] else THIN_SAMPLE_REASON}",
         f"- gate: {'passed' if leaf['gate_passed'] else 'failed'}"
         + (f" ({', '.join(str(item) for item in leaf['gate_failures'])})" if leaf["gate_failures"] else ""),
         f"- depth: {leaf['depth']}, credits charged: {leaf['credits_charged']}",

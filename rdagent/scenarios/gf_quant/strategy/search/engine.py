@@ -512,6 +512,10 @@ class SearchEngine:
                     "kind": proposal.kind,
                     "detail": proposal.detail,
                     "prior": prior,
+                    # Same reason as the expansion path below: a seeded root is a
+                    # node the page has to describe from the journal alone until
+                    # the run writes its sidecar.
+                    "node": child.as_payload(),
                 },
                 offered=described,
             )
@@ -948,6 +952,11 @@ class SearchEngine:
                     "kind": proposal.kind,
                     "detail": proposal.detail,
                     "prior": prior,
+                    # The child as the sidecar would write it.  The sidecar is
+                    # written after the loop, so during a live run this event is
+                    # the only record of the node that exists anywhere; the viewer
+                    # builds the same card for it from here as for a finished run.
+                    "node": child.as_payload(),
                 },
                 offered=described,
             )
@@ -1180,6 +1189,10 @@ class SearchEngine:
             phi=self.ledger.phi,
             metrics=dict(outcome.metrics) if outcome.metrics else {},
             gate=dict(child.gate),
+            # The node as the sidecar would write it, after the outcome was
+            # recorded.  A live viewer reads node cards from the journal, and a
+            # card is only worth showing if it carries what the sidecar would.
+            node=child.as_payload(),
         )
         self.backpropagate(child, outcome)
         self.journal.emit(EVENT_BACKPROP, node_id=child.node_id, visited=self._ancestor_snapshot(child))
