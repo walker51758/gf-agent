@@ -10,9 +10,11 @@ CARDS = Path("rdagent/scenarios/gf_quant/strategy/search/viewer/cards.py")
 SERVER = Path("rdagent/scenarios/gf_quant/strategy/search/viewer/server.py")
 REPORT = Path("rdagent/scenarios/gf_quant/strategy/search/report.py")
 POLICY = Path("rdagent/scenarios/gf_quant/strategy/search/viewer/assets/policy.js")
+VIEWER = Path("rdagent/scenarios/gf_quant/strategy/search/viewer/assets/viewer.js")
 
 CARDS_TESTS = "test/scenarios/gf_quant/test_m5_viewer_cards.py"
 POLICY_TESTS = "test/scenarios/gf_quant/test_m5_viewer_policy.py"
+WIRING_TESTS = "test/scenarios/gf_quant/test_m5_viewer_wiring.py"
 REPORT_TESTS = "test/scenarios/gf_quant/test_m4_report.py"
 
 MUTATIONS = [
@@ -38,6 +40,19 @@ MUTATIONS = [
         "    return next > previous;",
         "    return false;",
         f"{POLICY_TESTS}::test_the_card_set_is_refetched_when_a_node_is_measured_not_only_when_one_arrives",
+    ),
+    (
+        # The decision and the wiring are two layers, and the defect lived in the
+        # second one: the rule kept saying "refetch" while the page handed it a
+        # node count, so an evaluation under the same id never triggered anything.
+        # Breaking the rule catches the first layer; breaking the hand-off is what
+        # catches the page.
+        "S4 the wiring hands the refetch decision a node count",
+        VIEWER,
+        "      if (ViewerPolicy.shouldRefreshCards(state.cardSeq, state.seenCardSeq)) {",
+        "      if (ViewerPolicy.shouldRefreshCards(state.cards ? Object.keys(state.cards).length : 0,"
+        "\n          new Set(state.events.map((e) => str(e && e.node))).size)) {",
+        f"{WIRING_TESTS}::test_a_measured_node_refetches_its_card_and_the_node_count_stays_one",
     ),
     (
         "S5 an empty directive box is dropped from the card",
