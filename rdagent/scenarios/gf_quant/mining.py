@@ -9,7 +9,10 @@ from typing import Any, Protocol
 
 from rdagent.log import rdagent_logger as logger
 from rdagent.scenarios.gf_quant.conf import FACTOR_PROPOSAL_LOGGER_TAG
-from rdagent.scenarios.gf_quant.developer.coder import describe_operators
+# ``describe_operators`` pulls in the developer package, which imports the
+# LLM backend at module level.  The field vocabulary below is data, and the
+# cache checks that read it must not require a language model to be
+# installed, so the import happens where the prompt is built instead.
 from rdagent.scenarios.gf_quant.metrics import format_factor_feedback
 from rdagent.scenarios.gf_quant.service import FactorAcceptanceService, FactorCandidate, ProcessingResult
 
@@ -56,6 +59,14 @@ PROMPT_FIELDS: dict[str, tuple[str, ...]] = {
     "price_volume": PRICE_VOLUME_FIELDS,
     "fundamental": FUNDAMENTAL_FIELDS,
 }
+
+
+def _describe_operators() -> str:
+    """The operator catalogue, imported lazily (see the note by ``PROMPT_FIELDS``)."""
+
+    from rdagent.scenarios.gf_quant.developer.coder import describe_operators
+
+    return describe_operators()
 
 
 def prompt_fields(family: str, fields: object = None) -> tuple[str, ...]:
@@ -108,7 +119,7 @@ class RDAGentDSLProposer:
 Propose 1-3 causal China A-share {family} factor candidates.
 Available fields: {fields_text}.
 Safe operators, one group per line:
-{describe_operators()}
+{_describe_operators()}
 plus numeric arithmetic +, -, *, /, ** and parentheses. Windows and shifts must
 be positive integer literals and the winsorize quantile a literal in (0, 0.5).
 Financial fields are point-in-time and become available on announcement date.

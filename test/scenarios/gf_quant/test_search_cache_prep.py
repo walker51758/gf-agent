@@ -1694,6 +1694,150 @@ def test_the_manifest_records_which_account_was_used_not_the_credentials(
         assert name not in blob, f"the manifest must not even name {name}"
 
 
+# --- a cache only covers the symbols it actually holds ----------------------
+
+
+def _price_panel(rows: list[tuple[str, str]]) -> pd.DataFrame:
+    """A minimal wide price frame from (dt, symbol) pairs."""
+
+    return pd.DataFrame(
+        {
+            "dt": pd.to_datetime([row[0] for row in rows]),
+            "symbol": [row[1] for row in rows],
+            "adjclose": 1.0,
+        }
+    )
+
+
+def test_a_symbol_the_local_cache_never_held_is_pulled_for_the_whole_span() -> None:
+    """The edge arithmetic said "covered" for a name the cache did not contain.
+
+    The local panel here reaches well past the contract end, exactly like the
+    22-23 cache that runs to 2026.  Under the old rule that meant no vendor
+    request at all for anything inside the edges.  A symbol absent from the
+    panel must ask for 2020-01-02..2024-12-31 regardless.
+    """
+
+    local = _price_panel([("2020-01-05", "HELD"), ("2026-09-18", "HELD")])
+
+    plan = prep.price_pull_plan(["HELD", "MISSING"], local)
+
+    assert "full" in plan, "a symbol the cache never held must be pulled in full"
+    assert plan["full"]["symbols"] == ["MISSING"]
+    assert tuple(plan["full"]["window"]) == (prep.PRICE_START, prep.PRICE_END)
+    # HELD is in a *different* group with a head gap only -- it is never asked
+    # for the whole span, which is the distinction that matters.
+    assert "MISSING" not in plan.get("before", {}).get("symbols", [])
+
+
+def test_a_held_symbol_only_needs_the_edge_it_lacks() -> None:
+    """Partial coverage asks for the missing edge, not the whole span."""
+
+    local = _price_panel([("2020-06-01", "HELD"), ("2024-12-31", "HELD")])
+
+    plan = prep.price_pull_plan(["HELD"], local)
+
+    assert "full" not in plan
+    assert tuple(plan["before"]["window"]) == (prep.PRICE_START, "2020-05-31")
+    assert "after" not in plan, "the local panel already reaches the contract end"
+
+
+def test_a_fully_held_symbol_asks_for_nothing() -> None:
+    local = _price_panel([(prep.PRICE_START, "HELD"), (prep.PRICE_END, "HELD")])
+
+    assert prep.price_pull_plan(["HELD"], local) == {}
+
+
+def test_symbols_sharing_a_window_are_grouped_into_one_request() -> None:
+    """Grouping is what keeps the call count at the number of windows."""
+
+    local = _price_panel([(prep.PRICE_START, "A"), (prep.PRICE_END, "A")])
+
+    plan = prep.price_pull_plan(["A", "B", "C"], local)
+
+    assert plan["full"]["symbols"] == ["B", "C"], "two absent names, one window"
+    assert len(plan) == 1, "one window, one group, one request"
+
+
+def test_financials_judge_the_quarter_per_symbol_not_per_frame() -> None:
+    """An interior hole must survive even when another symbol holds the quarter.
+
+    ``RICH`` carries every contracted quarter and ``THIN`` misses exactly one in
+    the middle.  Judged frame-wide, that quarter looks present -- someone in the
+    frame has it -- and nothing is requested; judged per symbol it is a hole and
+    has to be filled.  This is the case that tells the two rules apart: a test
+    built on a *trailing* gap passes under both.
+    """
+
+    every_quarter = pd.to_datetime(
+        prep.quarter_range(prep.FINANCIAL_START_QUARTER, prep.FINANCIAL_END_QUARTER)
+    )
+    hole = every_quarter[20]
+    thin_quarters = [stamp for stamp in every_quarter if stamp != hole]
+    local = pd.DataFrame(
+        {
+            "symbol": ["RICH"] * len(every_quarter) + ["THIN"] * len(thin_quarters),
+            "report": list(every_quarter) + list(thin_quarters),
+        }
+    )
+
+    gap, plan = prep.financial_pull_plan(["RICH", "THIN"], local)
+
+    period = pd.Period(hole, freq="Q")
+    expected = f"{period.year}q{period.quarter}"
+    assert plan["symbols_complete"] == 1, "only RICH holds every quarter"
+    assert plan["symbols_partial"] == 1
+    assert gap is not None, "the interior hole must be requested"
+    assert gap == (expected, expected), f"expected only {expected}, got {gap}"
+
+
+def test_a_symbol_absent_from_the_local_financials_asks_for_the_whole_range() -> None:
+    every_quarter = pd.to_datetime(
+        prep.quarter_range(prep.FINANCIAL_START_QUARTER, prep.FINANCIAL_END_QUARTER)
+    )
+    local = pd.DataFrame({"symbol": ["RICH"], "report": every_quarter[:1]})
+    full = pd.DataFrame({"symbol": ["RICH"] * len(every_quarter), "report": every_quarter})
+
+    gap_only_rich, _ = prep.financial_pull_plan(["RICH"], full)
+    assert gap_only_rich is None, "a symbol holding every quarter needs nothing"
+
+    gap_with_absent, plan = prep.financial_pull_plan(["RICH", "ABSENT"], full)
+    assert plan["symbols_absent_from_local"] == 1
+    assert gap_with_absent == (prep.FINANCIAL_START_QUARTER, prep.FINANCIAL_END_QUARTER)
+
+
+def test_the_pull_plan_reaches_the_vendor_through_prepare(tmp_path: Path, monkeypatch) -> None:
+    """The plan is not just computed -- ``prepare`` has to act on it.
+
+    A symbol absent from the local cache must appear in a vendor request for the
+    whole contract span.  This asserts on the window the pull actually received.
+    """
+
+    stub = _StubRqdatac()
+    _install(monkeypatch, stub)
+    source = _write_local_source(tmp_path / "local", symbols=LOCAL_SYMBOLS[:1])
+    unusual = [LOCAL_SYMBOLS[0], "999999.XSHE"]
+
+    seen: list[tuple[str, str]] = []
+    real_pull = prep.pull_prices
+
+    def watch(rqdatac, universe, window=None):
+        seen.append(tuple(window) if window else ("default", "default"))
+        return real_pull(rqdatac, universe, window)
+
+    monkeypatch.setattr(prep, "pull_prices", watch)
+    prep.prepare(
+        tmp_path / "cache",
+        force=True,
+        local_root=source,
+        universe=tuple(unusual),
+        fundamental_pull=_stub_financial_pull([]),
+        industry_pull=_stub_industry_pull([]),
+    )
+
+    assert (prep.PRICE_START, prep.PRICE_END) in seen, seen
+
+
 # --- CLI exit codes and the reuse path --------------------------------------
 
 

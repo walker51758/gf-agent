@@ -629,6 +629,120 @@ def local_price_window(source_root: str | Path | None) -> tuple[str, str] | None
     return dates.min().strftime("%Y-%m-%d"), dates.max().strftime("%Y-%m-%d")
 
 
+def _last_trading_day(prices: pd.DataFrame) -> str:
+    """The last date actually present in the merged price panel."""
+
+    if prices.empty:
+        return PRICE_END
+    return pd.to_datetime(prices["dt"]).max().strftime("%Y-%m-%d")
+
+
+def price_pull_plan(
+    universe: Sequence[str],
+    local: pd.DataFrame | None,
+    *,
+    start: str = PRICE_START,
+    end: str = PRICE_END,
+) -> dict[str, dict[str, Any]]:
+    """Which window each symbol needs from the vendor, grouped so one call serves many.
+
+    Returns ``{group: {"window": (start, end), "symbols": [...]}}`` with up to
+    three groups:
+
+    * ``full`` -- the local cache has no row for this symbol at all.  A cache
+      that does not hold a name cannot be said to cover any of its dates, so the
+      whole contract span is requested.
+    * ``before`` -- the local cache holds the symbol but starts later than the
+      contract, so only the head gap is requested.
+    * ``after`` -- the local cache holds it but stops before the contract ends.
+
+    Symbols the local cache covers edge to edge appear in no group: there is
+    nothing to ask for.  Grouping by identical window keeps the request count at
+    the number of *distinct* windows rather than the number of symbols.
+    """
+
+    contract_start, contract_end = pd.Timestamp(start), pd.Timestamp(end)
+    held: dict[str, tuple[pd.Timestamp, pd.Timestamp]] = {}
+    if local is not None and not local.empty:
+        dates = pd.to_datetime(local["dt"])
+        for symbol, part in dates.groupby(local["symbol"].astype(str)):
+            held[str(symbol)] = (part.min(), part.max())
+
+    groups: dict[str, dict[str, Any]] = {}
+
+    def add(name: str, window: tuple[pd.Timestamp, pd.Timestamp], symbol: str) -> None:
+        key = (window[0].strftime("%Y-%m-%d"), window[1].strftime("%Y-%m-%d"))
+        bucket = groups.setdefault(name, {"window": key, "symbols": []})
+        bucket["symbols"].append(symbol)
+
+    for symbol in (str(s) for s in universe):
+        span = held.get(symbol)
+        if span is None:
+            add("full", (contract_start, contract_end), symbol)
+            continue
+        local_start, local_end = span
+        if local_start > contract_start:
+            add("before", (contract_start, local_start - pd.Timedelta(days=1)), symbol)
+        if local_end < contract_end:
+            add("after", (local_end + pd.Timedelta(days=1), contract_end), symbol)
+    return groups
+
+
+def financial_pull_plan(
+    universe: Sequence[str],
+    local: pd.DataFrame | None,
+    *,
+    start_quarter: str = FINANCIAL_START_QUARTER,
+    end_quarter: str = FINANCIAL_END_QUARTER,
+) -> tuple[tuple[str, str] | None, dict[str, Any]]:
+    """The quarter range the vendor must supply, judged per symbol.
+
+    ``gap_quarters`` asked "does the local frame hold this quarter anywhere", so
+    one symbol with 2016q4 made the quarter look covered for all of them.  Here
+    the question is asked per symbol: a name the local financials never mention
+    contributes the whole contracted range, and a name that is present
+    contributes only the quarters it lacks.  The union is then expressed as one
+    contiguous range, because the endpoint takes a range rather than a list.
+
+    Returns ``(range, provenance)``; the range is ``None`` when every symbol
+    already holds every contracted quarter.
+    """
+
+    requested = quarter_range(start_quarter, end_quarter)
+    symbols = [str(s) for s in universe]
+    have: dict[str, set[pd.Timestamp]] = {symbol: set() for symbol in symbols}
+    if local is not None and not local.empty:
+        stamps = pd.to_datetime(local["report"]).dt.normalize()
+        for symbol, part in stamps.groupby(local["symbol"].astype(str)):
+            if symbol in have:
+                have[symbol] = set(part.unique())
+
+    complete = [symbol for symbol in symbols if all(q in have[symbol] for q in requested)]
+    absent = [symbol for symbol in symbols if not have[symbol]]
+    partial = [symbol for symbol in symbols if have[symbol] and symbol not in complete]
+
+    missing: list[pd.Timestamp] = []
+    for symbol in symbols:
+        missing.extend(q for q in requested if q not in have[symbol])
+    provenance = {
+        "symbols": len(symbols),
+        "symbols_complete": len(complete),
+        "symbols_absent_from_local": len(absent),
+        "symbols_partial": len(partial),
+        "absent": absent[:20],
+        "partial": partial[:20],
+    }
+    if not missing:
+        return None, provenance
+    earliest = min(missing)
+    latest = max(missing)
+    def label(stamp: pd.Timestamp) -> str:
+        period = pd.Period(stamp, freq="Q")
+        return f"{period.year}q{period.quarter}"
+
+    return (label(earliest), label(latest)), provenance
+
+
 def price_request_windows(local: tuple[str, str] | None) -> dict[str, tuple[str, str] | None]:
     """What to pull from the vendor given what the local cache already holds.
 
@@ -1301,24 +1415,49 @@ def prepare(
     staged.mkdir(parents=True)
     target = staged
 
-    # --- prices: local first, vendor for the head/tail gap -------------------
-    windows = price_request_windows(local_price_window(local_root))
+    # --- prices: per symbol, because a cache only covers what it holds -------
+    # The old arithmetic compared the local cache's *date edges* with the
+    # contract and concluded that everything inside those edges was covered.
+    # That is true for the names the cache holds and false for every other name:
+    # the drawn universe overlaps the local cache by a handful of symbols, so
+    # most of it got a few days from the vendor and nothing else.  The plan is
+    # now built per symbol and grouped by identical window, so the request count
+    # stays at the number of distinct windows rather than the symbol count.
+    price_plan = price_pull_plan(resolved_universe, local_prices)
     pulled_frames: list[pd.DataFrame] = []
     pulled_calls = 0
     pulled_dates: list[str] = []
-    for side in ("before", "after"):
-        window = windows.get(side)
-        if window is None or not window[0] or not window[1]:
+    pull_report: list[dict[str, Any]] = []
+    for group in ("full", "before", "after"):
+        entry = price_plan.get(group)
+        if entry is None:
             continue
-        frame, manifest_part = price_pull(rqdatac, resolved_universe, window)
+        window = entry["window"]
+        symbols = sorted(entry["symbols"])
+        frame, manifest_part = price_pull(rqdatac, symbols, window)
         pulled_frames.append(frame)
         pulled_calls += manifest_part.api_calls
         pulled_dates.append(f"{window[0]}..{window[1]}")
+        pull_report.append(
+            {"group": group, "window": list(window), "symbols": len(symbols), "api_calls": manifest_part.api_calls}
+        )
     calls += pulled_calls
+    windows = {
+        "full": price_plan.get("full", {}).get("window"),
+        "before": price_plan.get("before", {}).get("window"),
+        "after": price_plan.get("after", {}).get("window"),
+    }
     if pulled_frames:
         vendor_prices = pd.concat(pulled_frames, ignore_index=True)
     else:
         vendor_prices = None
+
+    # A symbol the local cache cannot serve is recorded, not silently dropped:
+    # the later report says which names still have no rows after the pull.
+    local_held = set()
+    if local_prices is not None and not local_prices.empty:
+        local_held = {str(s) for s in local_prices["symbol"].unique()}
+    symbols_not_in_local = sorted(set(resolved_universe) - local_held)
 
     prices = merge_price_frames(_subset(local_prices, resolved_universe), vendor_prices)
     # The contract is a closed window.  The 22-23 source cache runs to 2026, and
@@ -1329,6 +1468,18 @@ def prepare(
         & (pd.to_datetime(prices["dt"]) <= pd.Timestamp(PRICE_END))
     ].reset_index(drop=True)
     calendar = pd.DatetimeIndex(sorted(pd.to_datetime(prices["dt"]).unique()))
+    # Per-symbol actual span, so the report can say whether any name falls short
+    # of the window instead of only reporting a pooled missing rate.
+    spans: dict[str, dict[str, Any]] = {}
+    if not prices.empty:
+        by_symbol = prices.assign(dt=pd.to_datetime(prices["dt"])).groupby(prices["symbol"].astype(str))
+        for symbol, part in by_symbol:
+            spans[str(symbol)] = {
+                "start": part["dt"].min().strftime("%Y-%m-%d"),
+                "end": part["dt"].max().strftime("%Y-%m-%d"),
+                "rows": int(len(part)),
+            }
+    empty_symbols = sorted(set(resolved_universe) - set(spans))
 
     price_fields = {
         name: price_coverage(prices, symbols=resolved_universe, calendar=calendar, field=name)
@@ -1389,9 +1540,9 @@ def prepare(
     pulled_quarters: tuple[str, str] | None = None
     local_financials, local_financial_provenance = load_local_financials(local_root)
     local_financials = _subset(local_financials, resolved_universe)
-    gap = gap_quarters(
-        local_financials, start_quarter=FINANCIAL_START_QUARTER, end_quarter=FINANCIAL_END_QUARTER
-    )
+    # Per symbol for the same reason as prices: a quarter that one symbol holds
+    # is not evidence that another symbol holds it.
+    gap, financial_plan = financial_pull_plan(resolved_universe, local_financials)
     vendor_financials = None
     vendor_financial_calls = 0
     vendor_rows: dict[str, int] = {}
@@ -1512,8 +1663,10 @@ def prepare(
             # about the credentials, only that an account was supplied.
             "account": account,
             "price_windows": pulled_dates,
+            "price_pull_groups": pull_report,
             "financial_quarters": list(gap) if gap else [],
             "financial_pull_quarters": list(pulled_quarters) if pulled_quarters else [],
+            "financial_plan": financial_plan,
             "industry_window": list(industry_gap) if industry_gap else [],
             "api_calls": calls,
         },
@@ -1521,6 +1674,39 @@ def prepare(
             "price": [calendar.min().strftime("%Y-%m-%d"), calendar.max().strftime("%Y-%m-%d")],
             "financial_reports": list(financial_report_window),
             "financial_tables_empty": empty_tables,
+        },
+        "price_coverage": {
+            # A pooled missing rate hides the shape; these say which names have
+            # no rows at all and which fall short of the window.
+            "symbols": len(spans),
+            "symbols_with_no_rows": empty_symbols,
+            "symbols_not_in_local_cache": symbols_not_in_local,
+            "earliest_start": min((s["start"] for s in spans.values()), default=None),
+            "latest_end": max((s["end"] for s in spans.values()), default=None),
+            "short_of_window": sorted(
+                {
+                    symbol
+                    for symbol, span in spans.items()
+                    if span["start"] > PRICE_START or span["end"] < _last_trading_day(prices)
+                }
+            ),
+            "spans": {symbol: spans[symbol] for symbol in sorted(spans)},
+        },
+        "financial_report_ranges": {
+            table: (
+                {
+                    "report_start": pd.to_datetime(
+                        financials.loc[financials["table"] == table, "report"]
+                    ).min().strftime("%Y-%m-%d"),
+                    "report_end": pd.to_datetime(
+                        financials.loc[financials["table"] == table, "report"]
+                    ).max().strftime("%Y-%m-%d"),
+                    "rows": int((financials["table"] == table).sum()),
+                }
+                if not financials.loc[financials["table"] == table].empty
+                else {"report_start": None, "report_end": None, "rows": 0}
+            )
+            for table in FINANCIAL_TABLES
         },
     }
 
