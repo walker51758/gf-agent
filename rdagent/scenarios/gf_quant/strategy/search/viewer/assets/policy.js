@@ -59,12 +59,15 @@
   }
 
   // Whether the card set has to be refetched.  Polling reads the event stream and
-  // nothing else, so a node that just appeared has no card until this says so.
-  // Comparing counts keeps a run with no new nodes from pulling the whole card
-  // set on every tick.
-  function shouldRefreshCards(previousCount, nextCount) {
-    const previous = isNumber(previousCount) ? previousCount : 0;
-    const next = isNumber(nextCount) ? nextCount : 0;
+  // nothing else, so a card is stale as soon as an event that can change it
+  // arrives.  The mark is the sequence number of the last such event, not a count
+  // of nodes: a single node's evaluation produces no new node and is exactly the
+  // moment its card has to stop saying "no result yet".  Comparing sequence
+  // numbers keeps a run whose events are all critique or backprop from pulling
+  // the whole card set on every tick.
+  function shouldRefreshCards(previousSeq, nextSeq) {
+    const previous = isNumber(previousSeq) ? previousSeq : 0;
+    const next = isNumber(nextSeq) ? nextSeq : 0;
     return next > previous;
   }
 

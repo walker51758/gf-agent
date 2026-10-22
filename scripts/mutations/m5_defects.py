@@ -37,7 +37,7 @@ MUTATIONS = [
         POLICY,
         "    return next > previous;",
         "    return false;",
-        f"{POLICY_TESTS}::test_the_card_set_is_refetched_only_when_a_node_appears",
+        f"{POLICY_TESTS}::test_the_card_set_is_refetched_when_a_node_is_measured_not_only_when_one_arrives",
     ),
     (
         "S5 an empty directive box is dropped from the card",

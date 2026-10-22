@@ -102,25 +102,28 @@ def test_both_directive_boxes_are_drawn_and_the_empty_one_says_so() -> None:
     assert [box["filled"] for box in both] == [False, False]
 
 
-def test_the_card_set_is_refetched_only_when_a_node_appears() -> None:
-    """Polling reads events every tick; the cards are pulled when a node is new.
+def test_the_card_set_is_refetched_when_a_node_is_measured_not_only_when_one_arrives() -> None:
+    """Polling reads events every tick; the cards are pulled when a card can change.
 
-    The page has to see a live run's newest node as a card, and it must not pull
-    the whole card set on every tick to do it.
+    The mark is a sequence number, so the case that broke the page is covered: a
+    node is expanded at seq 4 and evaluated at seq 5 without any new node, and the
+    card still has to be refetched -- otherwise the node the reader just opened
+    shows the expand-time record with no own_q at all.  Events that cannot change
+    a card leave the mark alone.
     """
 
     result = _evaluate(
         "({"
-        " grew: policy.shouldRefreshCards(3, 4),"
-        " same: policy.shouldRefreshCards(4, 4),"
-        " shrunk: policy.shouldRefreshCards(4, 3),"
-        " first: policy.shouldRefreshCards(0, 1)"
+        " same_node_measured: policy.shouldRefreshCards(4, 5),"
+        " nothing_new: policy.shouldRefreshCards(5, 5),"
+        " out_of_order: policy.shouldRefreshCards(5, 4),"
+        " first_card: policy.shouldRefreshCards(0, 1)"
         "})"
     )
-    assert result["grew"] is True
-    assert result["same"] is False
-    assert result["shrunk"] is False
-    assert result["first"] is True
+    assert result["same_node_measured"] is True, "an evaluation alone must refetch that node's card"
+    assert result["nothing_new"] is False
+    assert result["out_of_order"] is False
+    assert result["first_card"] is True
 
 
 def test_a_node_the_server_described_is_rendered_from_its_card() -> None:

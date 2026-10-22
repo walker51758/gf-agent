@@ -161,8 +161,8 @@ const state = {
   sidecar: null,          // parsed /api/tree payload
   sidecarNodes: null,     // node_id -> sidecar node
   cards: {},              // node_id -> the server's card for it (no local maths)
-  cardNodeCount: 0,       // how many nodes the last card fetch was asked about
-  seenNodes: new Set(),   // every node id the event stream has mentioned
+  cardSeq: 0,             // the last card-changing event the cards were built from
+  seenCardSeq: 0,         // the last card-changing event the stream has shown
   events: [],             // every event ever seen for the current run
   lastSeq: -1,
   status: null,
@@ -281,8 +281,8 @@ async function selectRun(runId) {
   state.sidecar = null;
   state.sidecarNodes = null;
   state.cards = {};
-  state.cardNodeCount = 0;
-  state.seenNodes = new Set();
+  state.cardSeq = 0;
+  state.seenCardSeq = 0;
   state.events = [];
   state.lastSeq = -1;
   state.status = null;
@@ -343,23 +343,32 @@ async function refresh() {
 // and the only state that ends a watch is `stopped`.  Clicking the badge re-arms
 // a watch that `stopped` ended, which is cheaper than a second control button.
 //
-// The event stream is polled every tick; the card set only when a tick brought a
-// node the previous card fetch did not cover.  A run writes its sidecar after the
-// loop, so during a live run the cards for everything the page is looking at come
-// from /api/cards, which builds them from the journal -- the same server-side
-// builder, so a live node's card holds what a finished run's card holds.
+// The event stream is polled every tick; the card set only when a tick brought an
+// event that can change a card -- a node's arrival *or its measurement*.  A run
+// writes its sidecar after the loop, so during a live run the cards for
+// everything the page is looking at come from /api/cards, which builds them from
+// the journal with the same server-side builder a finished run uses.
+//
+// The trigger is the sequence number of the last such event rather than a count
+// of nodes.  Counting nodes missed the case that matters most: a node is expanded
+// and evaluated under the same id, so its card stayed on the expand-time record
+// and showed no own_q at all until some other node happened to appear.
+
+const CARD_EVENTS = new Set(['expand', 'evaluate']);
 
 async function refreshCards() {
   try {
     const payload = await apiGet(`/api/cards?run=${encodeURIComponent(state.runId)}`);
-    if (isObj(payload) && isObj(payload.cards)) state.cards = payload.cards;
+    if (isObj(payload) && isObj(payload.cards)) {
+      state.cards = payload.cards;
+      // Committed only after a fetch that produced cards: a dropped request has
+      // to leave the mark where it was, so the next poll tries again instead of
+      // leaving the page cardless until something else changes.
+      state.cardSeq = state.seenCardSeq;
+    }
   } catch (error) {
     showError(describeError('cards', error));
   }
-  // The count is recorded whether or not the fetch succeeded: a failed fetch is
-  // retried when the next node appears rather than on every tick, and an
-  // endpoint that stays broken shows one strip instead of a stream of them.
-  state.cardNodeCount = state.seenNodes.size;
 }
 
 function schedulePoll() {
@@ -376,8 +385,8 @@ async function poll() {
       for (const event of incoming) {
         state.events.push(event);
         state.lastSeq = Math.max(state.lastSeq, num(event.seq, state.lastSeq));
-        if (event.node_id !== undefined && event.node_id !== null) {
-          state.seenNodes.add(str(event.node_id));
+        if (CARD_EVENTS.has(str(event.event))) {
+          state.seenCardSeq = Math.max(state.seenCardSeq, num(event.seq, 0));
         }
       }
       state.events.sort((a, b) => num(a.seq, 0) - num(b.seq, 0));
@@ -387,7 +396,7 @@ async function poll() {
       }
       const liveState = str(state.status && state.status.state, 'idle');
       if (liveState === 'stopped') state.watching = false;
-      if (ViewerPolicy.shouldRefreshCards(state.cardNodeCount, state.seenNodes.size)) {
+      if (ViewerPolicy.shouldRefreshCards(state.cardSeq, state.seenCardSeq)) {
         await refreshCards();
       }
     }
