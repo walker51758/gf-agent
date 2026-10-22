@@ -2,7 +2,17 @@
 
 状态只有三种：**固定件**（测试固定件验过，条款的行为被断言钉住，并配了「改坏必须变红」的变异）、**真实数据**（用真实缓存或真实模型调用核对过）、**未演示**（附原因）。
 
+「改坏必须变红」是每次扫查现跑出来的观测，不是一次性结论：扫查本身不可信时，红和绿都会长得像真的。它失灵过三次、三次都给出过像样的数字，口径与重建后的事实见下一节。
+
 计划原文见 `docs/gf_intuition_tree_plan.md`，下表按里程碑逐条对它的验收行。
+
+## 固定件的效力取决于扫查本身
+
+- **把「没跑起来」判成红。** 早期只问「退出码非零吗」，pytest 因为路径不存在退出 4（usage error）也算「测试抓住了」，一批红由此而来，改的其实是一段没人调用的代码。判据现在只认退出码 1，2/3/4/5 一律记 invalid。
+- **把变异写进了真仓库。** `m3.py`、`m4.py` 曾把仓库根写死成绝对路径；旧版路径解析在映射不回扫查根时原样透传绝对路径，而 `副本 / 绝对路径` 仍是那个绝对路径。变异落到真仓库、pytest 在副本里跑，条目必然读成绿——当时 28 条绿里，`m4.py` 的 10 条全在内、`m3.py` 的 23 条里有 18 条；`m3.py` 剩下 5 条红全部指向同一个链路测试，那条测试在那套副本上本来就不过，红也不能归给它对应的变异。旧脚本上已复现到这一步：打印出的写目标是 `D:\BigFiles\gf-agent\rdagent\...\report.py`，紧跟一条 `[GREEN]`。
+- **副本带进了未提交的改动。** 副本曾用 `shutil.copytree` 从工作区拷，工作区里任何未提交的东西都会跟着进副本；那段时间工作区里就有一条被外部杀掉的残留变异（`agent_source.py`），它一旦在副本生成之前落在工作区，副本必然带着它，一条与在测变异无关的测试会恒定变红。
+
+重建之后的口径（`scripts/gf_mutation_sweep.py`，提交 `5429010`）：副本只从 `git archive <sha>` 取，sha 默认 `HEAD` 并打印在头部；工作区与所扫提交不一致时拒绝运行。53 条跑下来 **guarded 53 / survived 0 / skipped 0 / invalid 0**；两条自检每次先跑——空白变异必须保持绿、不存在的 node 必须记 invalid，任一不符退出码 3；53 个 node 在未变异副本上全绿（`temp/_node_baseline.log`：`nodes checked: 53, red before any mutation: 0`），所以那些红都不是测试本来就红。写目标必须落在副本内，越界即中止。
 
 ## M2 · 数据与直觉根（计划第 584 行）
 
@@ -32,13 +42,16 @@
 | 每个分支至少一个可读的叶节点 | 固定件 | `test_m4_report.py::test_every_leaf_of_a_branch_is_listed_in_descending_q`。 |
 | 不做 top-2 截断 | 固定件 | 同上一条：一条分支三个可读叶全部列出。 |
 
+上表三行的变异证据锚定在提交 `856a08d`。`report.py` 在 M5 那一笔里又改过，所以钉的是当时的证据，不是当下的行号。
+
 报告里的 `intuition_source` 按「叶子的直觉与分支根是否不同」判：不同算 `node`，相同或没有算 `branch`。提案者会把分支的直觉一路下传给子节点，把副本当成叶子自己的会让这一列在整轮里几乎全是 `node`，那就等于没信息。对应 `test_m4_report.py::test_a_leaf_carrying_a_copy_of_the_branch_intuition_reads_as_the_branches`。
 
 ## M5 · 可视化与跨轮记忆（计划第 607 行）
 
 | 验收项 | 状态 | 证据 / 原因 |
 | --- | --- | --- |
-| 界面上点开一个节点能看到「为什么改、改了什么、结果如何」 | 固定件 | 卡片由服务端从 sidecar 组装，前端只渲染：`test_m5_viewer_cards.py::test_the_card_carries_the_intuitions_own_words_and_its_tags`（为什么改）、`::test_the_two_boxes_are_reported_apart_from_the_diagnosis`（改了什么）、`::test_the_history_runs_from_the_branch_root_to_the_node`（结果与逐级变化）、`::test_the_server_serves_the_cards_with_the_tree`（走真实 HTTP 路由）。页面在真实运行上的观感没有截图留证。 |
+| 界面上点开一个节点能看到「为什么改、改了什么、结果如何」 | 固定件 | 卡片由服务端从 sidecar 组装，前端只渲染：`test_m5_viewer_policy.py::test_the_q_printed_is_the_servers_reading_and_not_a_gated_average`（结果读服务端给的 `own_q`，不是前端自己算的门槛均值——门槛失败也照样显示）、`::test_both_directive_boxes_are_drawn_and_the_empty_one_says_so`（改了什么：两个意见框都在，空的那个写明为空）、`::test_the_card_set_is_refetched_when_a_node_is_measured_not_only_when_one_arrives`（节点被评一次就要重取卡片，否则打开的那一屏停在展开时的状态）；`test_m5_viewer_cards.py::test_the_report_and_the_card_agree_on_where_the_intuition_came_from`（为什么改：报告与卡片对直觉来源给同一个答案）、`::test_a_live_runs_node_gets_a_card_before_the_sidecar_exists`（运行中还没写 sidecar 的节点就已经有卡片）。页面在真实运行上的观感没有截图留证。 |
+| 静态树和动态树都展示直觉、边类型（含联合改动）、两个意见框、指标、因子统计、调仓频率 | 固定件 | 六项均已验，静态与动态两条来源各有一条：静态 payload 走 `test_m5_viewer_policy.py::test_a_node_the_server_described_is_rendered_from_its_card`，运行中的 journal 走 `test_m5_viewer_cards.py::test_a_live_runs_node_gets_a_card_before_the_sidecar_exists`。六项各自的钉子：直觉与标签 `::test_the_card_carries_the_intuitions_own_words_and_its_tags`，边类型含联合改动 `::test_a_joint_edit_is_named_as_one`，两个意见框 `test_m5_viewer_policy.py::test_both_directive_boxes_are_drawn_and_the_empty_one_says_so`，指标 `::test_the_q_printed_is_the_servers_reading_and_not_a_gated_average`，因子统计 `test_m5_viewer_cards.py::test_factors_report_availability_and_rank_ic_as_separate_fields`，调仓频率 `::test_the_cadence_is_the_nodes_own_then_the_runs`。整屏观感仍无截图。 |
 | 连续三轮的直觉重复率低于 20% | 未演示 | 需要真实三轮运行（模型与缓存都到位），没有做。机制这层已验：`test_search_novelty.py::test_second_round_sees_the_first_round_in_its_recall`、`::test_a_duplicate_is_rewritten_once_and_the_rewrite_is_accepted`、`::test_a_duplicate_that_stays_duplicate_is_dropped_and_stored_rejected`。 |
 | 第二、三轮能看到第一轮的机制标签 | 固定件 | `test_search_novelty.py::test_history_for_the_prompt_carries_titles_tags_and_adoption_without_q`、`::test_history_is_capped_at_the_prompt_width`、`test_search_intuition.py::test_history_block_shows_titles_tags_and_adoption_but_never_q`。 |
 

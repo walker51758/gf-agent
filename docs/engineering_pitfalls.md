@@ -96,3 +96,38 @@ Q 与门槛并列、从不相乘（`evaluator.py:19-23`）。背测算出数就�
 - 重建失败一律抛 `RegistryMigrationError`，不回退到「同名加版本后缀」的临时方案：改名会污染身份，宁可失败让人看见。
 - **迁移后的表与全新表，列定义逐字相同，`sqlite_master` 里的整句 DDL 却不同。** `ALTER TABLE ... RENAME TO` 会给表名重新加上引号，正文还会多一层换行，所以 `SELECT sql FROM sqlite_master` 直接比字符串必然不等。要比对就只比括号里的定义体（把空白归一化后再比），别比整句——这条曾经让一条本该通过的漂移检查误报。
 - **老表缺少新 schema 要求、且 `NOT NULL` 又没有默认值的列时，库会一直打不开。** 这种形态下迁移不会硬塞一个值（那等于凭空写数据），而是比对列集合后直接抛错、回滚，一行不丢，缺的列名写进错误文本（`factors: the legacy table has no created_at (NOT NULL, no default); cannot migrate without inventing values`）。后果是每次构造注册表都在同一处抬错，直到有人补上这一列或显式放弃迁移——这点与其它失败不同，它不会自愈。
+
+## 四、变异扫查本身也会骗人
+
+变异测试的结论是「这条断言守住了这段行为」，而这个结论只由扫查给出。扫查自己错了，红和绿都会长得像真的：假绿看得见（清单大面积为绿），假红正好长成想要的结果。三种形态都踩过，判据与拦法都在 `scripts/gf_mutation_sweep.py`（提交 `5429010`，下面行号对应该版）。
+
+### 形态一：把「没跑起来」判成红
+
+症状：一批变异全报「测试抓住了」，改的却是一段没人调用的代码；手工把同一处改坏，测试照样绿。
+
+怎么发现的：`_node_under_base()` 对 `test_x.py::test_y` 与 `test/scenarios/gf_quant/test_x.py::test_y` 两种写法都加了一次目录前缀，第二种变成 `test/scenarios/gf_quant/test/scenarios/gf_quant/...`，pytest 退出 4（usage error，文件不存在），而判定只问「退出码非零吗」。于是「测试没跑」被读成「断言失败」。
+
+现在怎么拦：判据只认 `PYTEST_FAILED = 1`（`:177`），`_run_one()` 里 2/3/4/5 一律记 `invalid`（`:278`），汇总里 invalid 非零即返回失败，不再混进 guarded。另加两条自检（`_self_check()`，`:197`）：空白变异必须 `survived`，不存在的 node 必须 `invalid`，任一不符整个扫查以退出码 3 结束——扫查先证明自己能分辨这两件事，再谈它报的红。
+
+### 形态二：副本从工作区拷
+
+症状：一条与在测变异无关的测试恒定变红，其余条目读成绿；或者整份清单读成绿而单独跑一定变红。
+
+怎么发现的：副本曾用 `shutil.copytree(ROOT, ...)` 造，工作区里任何未提交的东西都会跟着进副本。那段时间工作区里躺着一条被外部杀掉的残留变异（`agent_source.py` 里一行带 `# mutation` 的改动），它一旦在副本生成之前落在工作区，副本必然带着它，一条链路测试因此恒定失败并被记成「这条变异被抓到了」。残留本身是靠 `git hash-object <path>` 对 `git rev-parse HEAD:<path>` 逐字比对发现的：工作区与 `HEAD` 的 blob 不一致就是它。
+
+现在怎么拦：副本只从 `git archive <sha>` 取（`_archive_copy()`，`:95`），sha 默认 `HEAD` 并打印在头部；工作区与所扫提交不一致时直接拒绝运行（`_dirty_paths()`，`:87`），只有 `docs/gf_intuition_tree_plan.md` 与显式 `--allow-dirty` 的路径豁免，且每个豁免项打在头部。归档出来的文件是 CRLF，副本统一归一成 LF，否则带 `\n` 的锚点一条也匹配不上（这一条曾让四条变异报 SKIP）。
+
+### 形态三：`副本 / 绝对路径` 还是绝对路径
+
+症状：整份清单读成绿，同一个变异单独跑却一定变红。
+
+怎么发现的：`m3.py`、`m4.py` 曾把仓库根写成 `ROOT = Path(r"D:\BigFiles\gf-agent")`，条目里的路径都是绝对路径。旧版 `_relative()` 在 `relative_to(ROOT)` 失败时 `return resolved`，把绝对路径原样交出去，而 `Path(base) / Path("D:/...")` 的结果就是 `D:/...`——变异落到真仓库，pytest 在副本里跑，条目必然读成绿。那一次 28 条绿全部落在这两份把根写死的清单上。用带打印的旧脚本复现到过：`MUTATED D:\BigFiles\gf-agent\rdagent\...\report.py new_present 1 ... cwd ...\gf_mutation_copy_...`，紧跟一条 `[GREEN]`。同一条变异在归档副本上稳定报红。
+
+现在怎么拦：清单从 `__file__` 推根（`<repo>/scripts/mutations/<name>.py` 往上三级），拷到哪里就以哪里为根；`_relative()` 映射不回根直接退出（`:136`，抛在 `:149`）；`_run_one()` 再断言写目标 `is_relative_to(base)`，不满足就中止（`:238-240`）；还原后逐字节比对原文件，不一致也中止（`:275`），免得后面的条目跑在已被改坏的代码上。
+
+### 怎么快速识别它又回来了
+
+- 头部没有 `archive: <sha>` 那行，或者某次扫查的 `invalid` 不是 0。
+- 大片 survived、只有一两条红：先把那条红的测试放到未变异的副本上单独跑一次，绿了就说明红是污染给的。
+- 清单里出现绝对路径。一行判据：`Path(path).resolve().is_relative_to(Path(__file__).resolve().parents[2])` 必须为真。
+- 扫查期间工作区出现 `# mutation` 注释：写目标越界了，立刻比对 `git diff HEAD --name-only`。
