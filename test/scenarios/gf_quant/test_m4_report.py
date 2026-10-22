@@ -336,14 +336,26 @@ def test_a_leaf_that_carries_its_own_intuition_is_read_from_the_node(tmp_path: P
     assert leaf["intuition_source"] == "node"
     assert leaf["intuition_id"] == INTUITION_C["intuition_id"]
     assert leaf["intuition_title"] == INTUITION_C["title"]
-    # A sibling that was handed the branch's own intuition reads as carrying it
-    # too: the record held one, so "node" is what the report says.  The branch
-    # keeps its own either way.
-    sibling = next(item for item in branch["leaves"] if item["node_id"] == "root/a/1")
-    assert sibling["intuition_source"] == "node"
-    assert sibling["intuition_id"] == INTUITION_A["intuition_id"]
     assert branch["intuition"]["intuition_id"] == INTUITION_A["intuition_id"]
     assert f"intuition: `{INTUITION_C['intuition_id']}`" in render_markdown(report)
+
+
+def test_a_leaf_carrying_a_copy_of_the_branch_intuition_reads_as_the_branches(tmp_path: Path) -> None:
+    """The proposer hands the branch's premise down to every child it opens.
+
+    A copy is not an intuition of the leaf's own.  Reporting it as one would put
+    ``node`` in that column for every leaf in the run, which tells a reader
+    nothing; the column exists to answer "does this leaf argue from something
+    other than its branch's premise".
+    """
+
+    report = build_report(_sidecar(tmp_path))
+    branch = next(item for item in report["branches"] if item["root_node"] == "root/a")
+    leaf = next(item for item in branch["leaves"] if item["node_id"] == "root/a/1")
+    assert leaf["intuition"] == INTUITION_A, "the fixture has to actually carry the copy"
+    assert leaf["intuition_source"] == "branch"
+    assert leaf["intuition_id"] == INTUITION_A["intuition_id"]
+    assert leaf["intuition_title"] == INTUITION_A["title"]
 
 
 def test_a_leaf_whose_sample_is_too_thin_is_not_ranked(tmp_path: Path) -> None:

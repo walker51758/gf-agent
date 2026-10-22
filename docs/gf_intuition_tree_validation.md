@@ -32,6 +32,8 @@
 | 每个分支至少一个可读的叶节点 | 固定件 | `test_m4_report.py::test_every_leaf_of_a_branch_is_listed_in_descending_q`。 |
 | 不做 top-2 截断 | 固定件 | 同上一条：一条分支三个可读叶全部列出。 |
 
+报告里的 `intuition_source` 按「叶子的直觉与分支根是否不同」判：不同算 `node`，相同或没有算 `branch`。提案者会把分支的直觉一路下传给子节点，把副本当成叶子自己的会让这一列在整轮里几乎全是 `node`，那就等于没信息。对应 `test_m4_report.py::test_a_leaf_carrying_a_copy_of_the_branch_intuition_reads_as_the_branches`。
+
 ## M5 · 可视化与跨轮记忆（计划第 607 行）
 
 | 验收项 | 状态 | 证据 / 原因 |

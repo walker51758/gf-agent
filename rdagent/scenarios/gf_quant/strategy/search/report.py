@@ -267,11 +267,18 @@ def build_report(state: SidecarState, *, run_frequency: str = "monthly") -> dict
         branch_intuition = dict(branch_root.intuition or {})
         records = [_leaf(node, chains[node.node_id], run_frequency) for node in leaves]
         for record in records:
-            # A deep node carries the intuition when the proposer copied it; when
-            # it did not, the branch root's is the one it descends from, and the
-            # record says which of the two it is reading.
+            # The proposer hands the branch's own intuition down to every child it
+            # opens, so a leaf carrying a copy of it carries nothing of its own.
+            # The column answers the question a reader has -- does this leaf argue
+            # from something other than its branch's premise -- which is why a
+            # copy is reported as the branch's and only a different intuition is
+            # reported as the leaf's.
             own = record.get("intuition") or {}
-            from_node = bool(own.get("intuition_id") or own.get("title"))
+            carries_one = bool(own.get("intuition_id") or own.get("title"))
+            same_as_branch = own.get("intuition_id") == branch_intuition.get("intuition_id") and own.get(
+                "title"
+            ) == branch_intuition.get("title")
+            from_node = carries_one and not same_as_branch
             chosen = own if from_node else branch_intuition
             record["intuition_id"] = chosen.get("intuition_id")
             record["intuition_title"] = chosen.get("title")
