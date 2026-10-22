@@ -1,4 +1,4 @@
-"""Run a mutation list against a throwaway copy of the working tree.
+"""Run a mutation list against a throwaway copy of a commit.
 
 Why a copy: a mutation is applied by rewriting a file, and the restore lives in a
 ``finally``.  A ``finally`` does not run when the process is killed -- a shutdown,
@@ -7,23 +7,31 @@ measures mutated code and reports it as the product's behaviour.  That happened
 once: ``critique.py`` kept a live mutation and ``engine.py`` kept a rewrite, and a
 round of numbers had to be thrown away.
 
-So the default is to run the sweep against ``<tmp>/gf_mutation_copy``, built from
-the working tree once per invocation.  Whatever happens to the sweep, the real
-tree is untouched.  ``--in-place`` still exists for the case where a mutation has
-to be checked with the exact files a reviewer will see; it writes a marker file
-first and refuses to start while one is present, because that marker is the only
-thing that can tell a later run "the tree may be mutated right now".
+Why a copy of a commit rather than of the working tree: the working tree carries
+whatever is uncommitted, and one of those things was itself a leftover mutation.
+A copy of the tree inherited it, one test went red for a reason that had nothing
+to do with the mutation under test, and 52 other mutations read as "not caught".
+The copy now comes from ``git archive <sha>``; default ``HEAD``, printed before
+anything runs.  This script never writes inside the repository -- the working
+tree must stay exactly as the reader left it, because a test run may be going on
+in it at the same time.
+
+A dirty working tree is refused rather than measured: if the tree differs from
+the commit being swept, the number this script prints describes the commit while
+the reader is looking at something else.  ``docs/gf_intuition_tree_plan.md`` is
+excepted because it is a working note with nobody's tests behind it;
+``--allow-dirty`` names further paths explicitly, and every exempted path is
+printed in the header so the number carries its own caveat.
 
 The mutation list is not defined here.  Each list is a Python file exposing
 ``MUTATIONS`` as ``(label, path, old, new, test_node)`` tuples; the paths in it are
-resolved under whichever root this script runs against, so the same list works in
-both modes.
+resolved under the copy, so the same list works whatever commit is swept.
 
 Usage:
-    python scripts/gf_mutation_sweep.py                       # every list found in temp/
+    python scripts/gf_mutation_sweep.py                       # every list in scripts/mutations
     python scripts/gf_mutation_sweep.py --only coverage       # labels containing "coverage"
-    python scripts/gf_mutation_sweep.py --list temp/_m3_mutations.py
-    python scripts/gf_mutation_sweep.py --in-place            # guarded, see above
+    python scripts/gf_mutation_sweep.py --list scripts/mutations/m5.py
+    python scripts/gf_mutation_sweep.py --sha 0a6ebca         # sweep another commit
 """
 
 from __future__ import annotations
@@ -40,19 +48,11 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 PYTHON = r"D:\python_envs\gf_agent\Scripts\python.exe"
-MARKER = ROOT / ".mutation-in-progress"
 TESTS = Path("test") / "scenarios" / "gf_quant"
 DEFAULT_LISTS = ("scripts/mutations",)
 
-SKIP_DIRS = {
-    ".git",
-    "temp",
-    "__pycache__",
-    "node_modules",
-    ".venv",
-    "git_ignore_folder",
-    ".pytest_cache",
-}
+#: A working note nobody's tests read; everything else has to be committed.
+DIRTY_ALLOWED = {Path("docs/gf_intuition_tree_plan.md")}
 
 
 def _load_list(path: Path) -> list[tuple[str, Path, str, str, str]]:
@@ -64,12 +64,49 @@ def _load_list(path: Path) -> list[tuple[str, Path, str, str, str]]:
     return list(getattr(module, "MUTATIONS", []))
 
 
-def _copy_tree(destination: Path) -> None:
-    """Copy what a test run needs, and nothing that would make the copy slow."""
+def _git(*args: str) -> str:
+    """Run a read-only git command inside the repository."""
 
-    if destination.exists():
-        shutil.rmtree(destination)
-    shutil.copytree(ROOT, destination, ignore=shutil.ignore_patterns(*SKIP_DIRS, "*.pyc"))
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if completed.returncode != 0:
+        raise SystemExit(f"git {' '.join(args)} failed: {completed.stderr.strip()}")
+    return completed.stdout
+
+
+def _resolve_sha(requested: str) -> str:
+    return _git("rev-parse", "--verify", f"{requested}^{{commit}}").strip()
+
+
+def _dirty_paths(sha: str) -> list[str]:
+    """Paths whose working-tree content differs from the commit being swept."""
+
+    changed = _git("diff", "--name-only", sha, "--").splitlines()
+    untracked = _git("ls-files", "--others", "--exclude-standard").splitlines()
+    return sorted({line.strip() for line in changed + untracked if line.strip()})
+
+
+def _archive_copy(destination: Path, sha: str) -> None:
+    """Extract the commit itself; nothing uncommitted can ride along."""
+
+    archive = destination.parent / f"{destination.name}.tar"
+    _git("archive", sha, "-o", str(archive))
+    extracted = subprocess.run(
+        ["tar", "-xf", str(archive), "-C", str(destination)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if extracted.returncode != 0:
+        raise SystemExit(f"tar failed on {archive}: {extracted.stderr.strip()}")
+    archive.unlink(missing_ok=True)
     converted = _normalize_line_endings(destination)
     if converted:
         print(f"normalised {converted} files from CRLF to LF in the copy", flush=True)
@@ -97,13 +134,22 @@ def _normalize_line_endings(base: Path) -> int:
 
 
 def _relative(path: Path) -> Path:
-    """The list's path, expressed under the repo root rather than absolutely."""
+    """The list's path, expressed under the repo root rather than absolutely.
 
-    resolved = Path(path)
+    Returning the absolute path here is what let a killed sweep leave a mutation
+    in the working tree: ``base / <absolute>`` is the absolute path, so the write
+    landed in the repository while pytest ran against the copy, and every
+    mutation read as "not caught".
+    """
+
+    resolved = Path(path).resolve()
     try:
-        return resolved.resolve().relative_to(ROOT)
+        return resolved.relative_to(ROOT)
     except ValueError:
-        return resolved
+        raise SystemExit(
+            f"mutation path {path} resolves to {resolved}, outside {ROOT}; "
+            "a list has to name paths inside the repository"
+        ) from None
 
 
 def _node_under_base(node: str, base: Path) -> str:
@@ -189,6 +235,9 @@ def _run_one(
     """
 
     target = base / relative
+    if not target.resolve().is_relative_to(base.resolve()):
+        # The one thing this script must never do is write into the repository.
+        raise SystemExit(f"refusing to touch {target.resolve()}: outside the copy at {base}")
     original = target.read_bytes()
     old_bytes = old.encode("utf-8")
     if original.count(old_bytes) != 1:
@@ -219,6 +268,11 @@ def _run_one(
         )
     finally:
         target.write_bytes(original)
+        if target.read_bytes() != original:
+            # A restore that silently failed would make every later mutation run
+            # against mutated code.  Stop instead of printing numbers.
+            print(f"[BROKEN] could not restore {relative}; stopping the sweep", flush=True)
+            raise SystemExit(4)
     if completed.returncode == 0:
         return f"[GREEN -- assertion does not guard this] {label} -> {resolved_node}", "survived"
     if completed.returncode == PYTEST_FAILED:
@@ -233,8 +287,17 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="append", default=[], help="mutation list file (repeatable)")
     parser.add_argument("--only", default="", help="run only labels containing this text")
-    parser.add_argument("--in-place", action="store_true", help="run against the working tree (guarded)")
+    parser.add_argument("--sha", default="HEAD", help="commit to sweep (default HEAD)")
+    parser.add_argument(
+        "--allow-dirty",
+        action="append",
+        default=[],
+        help="path whose uncommitted changes are exempt from the dirty check (repeatable)",
+    )
     args = parser.parse_args(argv)
+
+    sha = _resolve_sha(args.sha)
+    print(f"archive: {sha} (git archive, read-only)", flush=True)
 
     lists = [Path(item) for item in args.list] or [ROOT / name for name in DEFAULT_LISTS if (ROOT / name).exists()]
     if not lists:
@@ -260,60 +323,59 @@ def main(argv: list[str]) -> int:
         print("no mutation matched")
         return 2
 
-    if args.in_place:
-        if MARKER.exists():
-            print(
-                f"{MARKER.name} is present: a previous in-place sweep may have been killed with a "
-                "mutation applied. Restore the files with `git checkout -- <paths>`, then delete the marker."
-            )
-            return 2
-        MARKER.write_text("in-place mutation sweep running\n", encoding="utf-8")
-        base = ROOT
-        cleanup = None
-    else:
-        cleanup = Path(tempfile.mkdtemp(prefix="gf_mutation_copy_"))
-        print(f"copy: {cleanup}")
-        _copy_tree(cleanup)
-        base = cleanup
+    exempt = DIRTY_ALLOWED | {Path(item) for item in args.allow_dirty}
+    dirty = [item for item in _dirty_paths(sha) if Path(item) not in exempt]
+    if dirty:
+        print(
+            f"refusing to sweep: {len(dirty)} uncommitted path(s) differ from {sha[:12]}, "
+            "so a number measured here would describe a tree the reader is not looking at.",
+            flush=True,
+        )
+        for item in dirty:
+            print(f"  dirty: {item}")
+        print("commit them (or name them with --allow-dirty) and run again", flush=True)
+        return 2
+    exempted = sorted(item for item in _dirty_paths(sha) if Path(item) in exempt)
+    for item in exempted:
+        print(f"exempt (uncommitted, not measured): {item}", flush=True)
+
+    base = Path(tempfile.mkdtemp(prefix="gf_mutation_copy_"))
+    print(f"copy: {base}", flush=True)
+    _archive_copy(base, sha)
 
     # The harness proves itself before it is believed.  A whitespace-only edit
     # changes nothing a test can notice, so it must come back green; a node id
     # that names no test must come back INVALID rather than red.  Without both,
     # "the test went red" would be an unverified claim about the runner.
     if not _self_check(base):
-        if cleanup is not None:
-            shutil.rmtree(cleanup, ignore_errors=True)
-        if args.in_place:
-            MARKER.unlink(missing_ok=True)
+        shutil.rmtree(base, ignore_errors=True)
         return 3
 
+    guarded: list[str] = []
     survived: list[str] = []
+    skipped: list[str] = []
     invalid: list[str] = []
     try:
         for label, path, old, new, node in wanted:
             verdict, status = _run_one(label, _relative(path), old, new, node, base)
             print(verdict, flush=True)
-            if status == "survived":
-                survived.append(label)
-            elif status == "invalid":
-                invalid.append(label)
+            {"guarded": guarded, "survived": survived, "skipped": skipped, "invalid": invalid}[status].append(label)
     finally:
-        if args.in_place:
-            MARKER.unlink(missing_ok=True)
-        elif cleanup is not None:
-            shutil.rmtree(cleanup, ignore_errors=True)
+        shutil.rmtree(base, ignore_errors=True)
 
-    guarded = len(wanted) - len(survived) - len(invalid)
     print()
     print(
         f"mutations run: {len(wanted)} of {len(entries)}, "
-        f"guarded: {guarded}, survived: {len(survived)}, invalid: {len(invalid)}"
+        f"guarded: {len(guarded)}, survived: {len(survived)}, "
+        f"skipped: {len(skipped)}, invalid: {len(invalid)}"
     )
     for label in survived:
         print(f"  survived: {label}")
+    for label in skipped:
+        print(f"  skipped (anchor not in the commit): {label}")
     for label in invalid:
         print(f"  invalid: {label}")
-    return 0 if not survived and not invalid else 1
+    return 0 if not survived and not invalid and not skipped else 1
 
 
 if __name__ == "__main__":
