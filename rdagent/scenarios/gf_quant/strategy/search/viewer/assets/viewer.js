@@ -359,13 +359,15 @@ const CARD_EVENTS = new Set(['expand', 'evaluate']);
 async function refreshCards() {
   try {
     const payload = await apiGet(`/api/cards?run=${encodeURIComponent(state.runId)}`);
-    if (isObj(payload) && isObj(payload.cards)) {
-      state.cards = payload.cards;
-      // Committed only after a fetch that produced cards: a dropped request has
-      // to leave the mark where it was, so the next poll tries again instead of
-      // leaving the page cardless until something else changes.
-      state.cardSeq = state.seenCardSeq;
-    }
+    // A reply that carries cards replaces them; a reply without a `cards` key is
+    // the server saying there is nothing to add.  Either way the request was
+    // answered, so the mark moves on: advancing only when cards came back left a
+    // 200 with no `cards` key refetching on every tick for the rest of the run.
+    // A thrown or rejected request keeps the mark where it was, so that one still
+    // retries on the next tick instead of leaving the page cardless.
+    if (!isObj(payload)) return;
+    if (isObj(payload.cards)) state.cards = payload.cards;
+    state.cardSeq = state.seenCardSeq;
   } catch (error) {
     showError(describeError('cards', error));
   }

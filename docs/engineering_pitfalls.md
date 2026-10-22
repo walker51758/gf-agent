@@ -131,3 +131,9 @@ Q 与门槛并列、从不相乘（`evaluator.py:19-23`）。背测算出数就�
 - 大片 survived、只有一两条红：先把那条红的测试放到未变异的副本上单独跑一次，绿了就说明红是污染给的。
 - 清单里出现绝对路径。一行判据：`Path(path).resolve().is_relative_to(Path(__file__).resolve().parents[2])` 必须为真。
 - 扫查期间工作区出现 `# mutation` 注释：写目标越界了，立刻比对 `git diff HEAD --name-only`。
+
+### 残留限制：副本里的 `rdagent` 仍然是命名空间包
+
+副本只从提交抽出，但 `rdagent` 不是普通包：`import rdagent` 之后，`rdagent.__path__` 里除了副本目录，仍然挂着工作区目录和 editable 安装的 finder，实测形如 `['<副本>\rdagent', 'D:\BigFiles\gf-agent\rdagent', '__editable__.gf_factor_agent-0.1.0.finder.__path_hook__']`。查找顺序偏向副本，所以只要被测模块在副本里存在，量到的就是副本那一份，测量成立——这是这套扫查现在还能用的前提。
+
+口子在一个「工作区有、所扫提交没有」的模块上：未跟踪文件，或者提交之后才新增的文件，只存在于工作区，导入就落到工作区那份。默认的脏工作区拦截挡住了它——`_dirty_paths()`（`:87`）把未跟踪文件也列进拒绝清单（`git ls-files --others --exclude-standard`），只要工作区与提交不一致就直接不跑。**`--allow-dirty` 会重新打开这个口子**：被豁免的路径不再进拒绝清单，而它引用的、只在工作区存在的模块仍可能被导入，于是测量对象里混进了一份提交里没有的代码。所以这个开关只该用来豁免不参与被测代码的路径（例如正在编辑的扫查脚本本身），不要用它放行产品代码。
