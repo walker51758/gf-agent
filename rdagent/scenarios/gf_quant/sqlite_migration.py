@@ -51,6 +51,25 @@ def has_unique_on(connection: sqlite3.Connection, table: str, column: str) -> bo
     return False
 
 
+def required_columns_absent(connection: sqlite3.Connection, *, source: str, target: str) -> list[str]:
+    """Columns ``target`` requires that ``source`` cannot supply.
+
+    "Required" means NOT NULL with no default: there is no value to copy and no
+    value the schema itself would pick, so the rebuild would either fail on the
+    constraint or quietly write something the row never held.  Nullable columns
+    and columns with a default are deliberately not listed -- silence is a real
+    value for them.
+    """
+
+    present = {row[1] for row in connection.execute(f'PRAGMA table_info("{source}")').fetchall()}
+    missing: list[str] = []
+    for row in connection.execute(f'PRAGMA table_info("{target}")').fetchall():
+        name, not_null, default = row[1], row[3], row[4]
+        if name not in present and not_null and default is None:
+            missing.append(name)
+    return missing
+
+
 def rebuild_without_unique(
     connection: sqlite3.Connection,
     *,
@@ -84,6 +103,16 @@ def rebuild_without_unique(
         try:
             connection.execute(f'DROP TABLE IF EXISTS "{staging}"')
             connection.execute(f'CREATE TABLE "{staging}" (\n{body}\n)')
+
+            # A column this schema requires but the legacy table never had has no
+            # value to copy.  Say which columns, because the alternative is an
+            # error about a row count that leaves the reader guessing.
+            missing = required_columns_absent(connection, source=table, target=staging)
+            if missing:
+                raise RegistryMigrationError(
+                    f"{table}: the legacy table has no {', '.join(missing)} (NOT NULL, no default); "
+                    f"cannot migrate without inventing values"
+                )
 
             # Read the columns from the live table rather than assuming the
             # caller's list matches: a database written by an older release may

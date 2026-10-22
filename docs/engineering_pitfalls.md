@@ -94,3 +94,5 @@ Q 与门槛并列、从不相乘（`evaluator.py:19-23`）。背测算出数就�
 - 并发首次打开同一个旧库：重建走 `BEGIN IMMEDIATE`，两个进程不会同时改；后到者拿到锁后可能再重建一次，行不会丢，只是白做一遍。等锁超时会抛 `database is locked`，重开一次即可。这一条没有实测。
 - 数据库必须可写。只读介质上打开旧库会在重建时报错，不会退化成「只读也能用」。
 - 重建失败一律抛 `RegistryMigrationError`，不回退到「同名加版本后缀」的临时方案：改名会污染身份，宁可失败让人看见。
+- **迁移后的表与全新表，列定义逐字相同，`sqlite_master` 里的整句 DDL 却不同。** `ALTER TABLE ... RENAME TO` 会给表名重新加上引号，正文还会多一层换行，所以 `SELECT sql FROM sqlite_master` 直接比字符串必然不等。要比对就只比括号里的定义体（把空白归一化后再比），别比整句——这条曾经让一条本该通过的漂移检查误报。
+- **老表缺少新 schema 要求、且 `NOT NULL` 又没有默认值的列时，库会一直打不开。** 这种形态下迁移不会硬塞一个值（那等于凭空写数据），而是比对列集合后直接抛错、回滚，一行不丢，缺的列名写进错误文本（`factors: the legacy table has no created_at (NOT NULL, no default); cannot migrate without inventing values`）。后果是每次构造注册表都在同一处抬错，直到有人补上这一列或显式放弃迁移——这点与其它失败不同，它不会自愈。

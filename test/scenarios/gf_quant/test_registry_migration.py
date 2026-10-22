@@ -375,6 +375,52 @@ def test_migration_runs_twice_with_the_same_result(tmp_path) -> None:
     assert not has_unique_on(sqlite3.connect(path), "factors", "name")
 
 
+# The same table without ``created_at``: a column the current schema requires,
+# NOT NULL and with no default, that the legacy row simply never had.
+LEGACY_FACTORS_DDL_MISSING_CREATED_AT = LEGACY_FACTORS_DDL.replace("    created_at TEXT NOT NULL,\n", "")
+
+
+def test_a_legacy_table_missing_a_required_column_names_it(tmp_path) -> None:
+    """A schema gap must be reported as a column, not as a row count.
+
+    Nothing can be copied into ``created_at``: the legacy table has no such
+    column and the schema supplies no default.  The rebuild has to stop, and the
+    message has to say which column, or the operator is left reading "copied 2 of
+    3 rows" and guessing.
+    """
+
+    path = tmp_path / "factors.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute(LEGACY_FACTORS_DDL_MISSING_CREATED_AT)
+    connection.execute(
+        "INSERT INTO factors (factor_id, name, family, expression, status, metrics_json, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("gf_legacy", "value_ep", "fundamental", "ep", "accepted", '{"Rank_IC": 0.05}', "2026-01-02T00:00:00+00:00"),
+    )
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(RegistryMigrationError) as caught:
+        FactorRegistry(path)
+
+    message = str(caught.value)
+    assert "factors: the legacy table has no created_at (NOT NULL, no default)" in message
+    assert "cannot migrate without inventing values" in message
+
+    # Rolled back whole: the old table, its constraint and its row are still
+    # there, and the half-built staging table is gone.
+    connection = sqlite3.connect(path)
+    try:
+        assert has_unique_on(connection, "factors", "name")
+        assert connection.execute("SELECT COUNT(*) FROM factors").fetchone()[0] == 1
+        staging = connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='factors__rebuild'"
+        ).fetchone()[0]
+        assert staging == 0
+    finally:
+        connection.close()
+
+
 def test_a_refused_rebuild_leaves_the_database_untouched(tmp_path, monkeypatch) -> None:
     """A partial copy must roll back, not repair half the table.
 
