@@ -87,6 +87,19 @@ SKIP_STALLED = "stalled"
 # A leaf that has exhausted its proposals, or been marked terminal after
 # ``terminal_after_failures`` failed attempts.
 SKIP_TERMINAL = "terminal"
+# An internal node that was asked for one more batch (the widen arm) and had
+# nothing to give.  The node itself stays in the tree and its children stay
+# reachable; what is withdrawn is the batch request.
+SKIP_WIDEN_REFUSED = "widen_refused"
+
+# What one row of a ``select`` event's ``candidates`` list is.  A *child* is a
+# configuration competing to be descended into; a *widen* row is the same node
+# asking to be given one more batch.  The distinction is recorded because the
+# sibling comparison that the Q-decision rate is defined on only makes sense among
+# children: a widen row reuses the parent's own reading, so counting it as a
+# sibling would compare a node with itself.
+CANDIDATE_CHILD = "child"
+CANDIDATE_WIDEN = "widen"
 
 
 def journal_path(directory: str | Path) -> Path:
@@ -184,11 +197,19 @@ class EventJournal:
         ``candidates`` is what the engine scored, in the order it scored them.
         Each entry carries the decomposition the plan asks for (5.3, M1):
         ``own_q``, ``q_norm``, ``prior``, ``bonus`` and ``score``, plus
-        ``terminal``.  Keeping the components rather than only the total is what
-        lets a reader see which term made one branch win -- an exploration bonus
-        carrying an otherwise mediocre branch is a different finding from a Q
-        value doing it -- and it is also what the Q-decision-rate metric is
-        computed from downstream.
+        ``terminal`` and ``category``.  Keeping the components rather than only
+        the total is what lets a reader see which term made one branch win -- an
+        exploration bonus carrying an otherwise mediocre branch is a different
+        finding from a Q value doing it -- and it is also what the Q-decision-rate
+        metric is computed from downstream.
+
+        ``category`` says what kind of candidate the row is
+        (:data:`CANDIDATE_CHILD` or :data:`CANDIDATE_WIDEN`), and the event also
+        carries the winner's category on its own as ``chosen_category`` so "this
+        run gave a node another batch" is answerable without opening the candidate
+        list and inferring it from a label prefix.  A reader that compares siblings
+        must drop the widen rows first: that row's ``own_q`` belongs to the fork
+        itself, not to a competitor.
 
         ``margin`` is the winning score minus the best non-terminal sibling's,
         and ``chosen`` is the winning entry itself.  Both are ``None`` when no
@@ -203,6 +224,9 @@ class EventJournal:
             candidates=clipped,
             candidates_truncated=len(candidates) > len(clipped),
             chosen=None if chosen is None else dict(chosen),
+            chosen_category=None
+            if chosen is None
+            else str(chosen.get("category", CANDIDATE_CHILD)),
             margin=margin,
         )
 

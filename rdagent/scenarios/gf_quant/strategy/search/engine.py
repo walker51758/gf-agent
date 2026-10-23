@@ -30,6 +30,16 @@ with branch counts that meant nothing.  A ``terminal`` leaf is skipped in favour
 of its best-scoring sibling; when no leaf can take an expansion the run ends and
 reports the credits it did not spend.
 
+**The widen arm is off by default** (``widen_cap=0``).  Plan 5.2 schedules an AB
+against exactly this rule: allowing an internal node to buy one more batch, same
+budget and same seed.  With ``widen_cap=1`` the fork's own reading becomes a
+candidate in the same comparison the children take part in -- scored by the same
+formula, with the node's ``own_q`` standing in for the batch's value and
+``1 + widen_used`` in the place of ``1 + N_child``.  It is a candidate only when
+that reading is usable; a node that was never measured cannot ask for more work
+on the strength of a zero.  ``widen_cap=0`` offers no such candidate at all, so
+the default arm's routes are unchanged.
+
 Candidates come from a :class:`ProposalSource`, not from an action space.  M1
 ships only :class:`SyntheticProposalSource`, which exists to test the
 accounting; M2 attaches the five agents behind the same two methods.
@@ -67,6 +77,8 @@ from rdagent.scenarios.gf_quant.strategy.search.budget import (
 from rdagent.scenarios.gf_quant.strategy.search.control import NullControl
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import SearchEvaluation
 from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    CANDIDATE_CHILD,
+    CANDIDATE_WIDEN,
     EVENT_BACKPROP,
     EVENT_EVALUATE,
     EVENT_SKIP,
@@ -74,6 +86,7 @@ from rdagent.scenarios.gf_quant.strategy.search.journal import (
     NullJournal,
     SKIP_NO_EXPANSION,
     SKIP_TERMINAL,
+    SKIP_WIDEN_REFUSED,
 )
 from rdagent.scenarios.gf_quant.strategy.search.tree import (
     EDGE_FACTOR_EDIT,
@@ -404,6 +417,7 @@ class SearchEngine:
         c_puct: float = DEFAULT_C_PUCT,
         q_scale: float = DEFAULT_Q_SCALE,
         terminal_after_failures: int = DEFAULT_TERMINAL_AFTER_FAILURES,
+        widen_cap: int = 0,
         rebalance_frequency: str = "monthly",
         checkpoint: Callable[["SearchEngine"], None] | None = None,
     ) -> None:
@@ -431,12 +445,24 @@ class SearchEngine:
         if self.q_scale <= 0:
             raise ValueError("q_scale must be positive; tanh(own_q / s) needs a finite s")
         self.terminal_after_failures = max(1, int(terminal_after_failures))
+        # How many extra batches an internal node may be asked for, per node.
+        # Zero is the plan's default rule (only a leaf expands); one is the AB arm
+        # §5.2 schedules.  Negative is refused rather than clamped: "minus one
+        # batch" has no meaning and a clamped value would hide the mistake.
+        self.widen_cap = int(widen_cap)
+        if self.widen_cap < 0:
+            raise ValueError("widen_cap must be zero or positive; it counts re-expansions per node")
         # The prior each child was created with, keyed by (parent id, label).
         # ``1/k`` is written here at creation time and read by every later
         # selection hop, so a node's prior is a fact of how it was offered
         # rather than something the score recomputes from the current tree.
         self._priors: dict[tuple[str, str], float] = {}
         self._failure_counts: dict[str, int] = {}
+        # Nodes whose widening attempt produced nothing.  Kept beside the failure
+        # counter rather than on the tree: withdrawing a candidate is a fact about
+        # this walk, and writing it onto the node would outlive the run that
+        # learned it -- a resumed run should be free to ask again.
+        self._widen_refused: set[str] = set()
         self._cache: dict[str, SearchEvaluation] = {}
         self.nodes: dict[str, TreeNode] = {}
         self.journal = journal if journal is not None else NullJournal()
@@ -504,20 +530,21 @@ class SearchEngine:
             self.journal.emit(EVENT_SKIP, node_id=root.node_id, reason="no_seed_proposals")
             return []
         prior = 1.0 / len(offered)
+        labels = self._resolve_labels(root, [proposal.label for proposal in offered])
         described = [
-            {"label": proposal.label, "kind": proposal.kind, "detail": proposal.detail, "prior": prior}
-            for proposal in offered
+            {"label": label, "kind": proposal.kind, "detail": proposal.detail, "prior": prior}
+            for proposal, label in zip(offered, labels)
         ]
         children: list[TreeNode] = []
-        for proposal in offered:
-            child = self._child(root, proposal, prior=prior)
+        for proposal, label in zip(offered, labels):
+            child = self._child(root, proposal, prior=prior, label=label)
             child.node_kind = proposal.kind
             self.journal.emit_expand(
                 parent_id=root.node_id,
                 node_id=child.node_id,
                 depth=child.depth,
                 taken={
-                    "label": proposal.label,
+                    "label": label,
                     "kind": proposal.kind,
                     "detail": proposal.detail,
                     "prior": prior,
@@ -565,12 +592,44 @@ class SearchEngine:
             return False
         return True
 
-    def _child(self, parent: TreeNode, proposal: Proposition, *, prior: float) -> TreeNode:
+    @staticmethod
+    def _resolve_labels(parent: TreeNode, labels: Sequence[str]) -> list[str]:
+        """The label each proposal will be materialised under, made unique here.
+
+        A label is the key of two mappings -- ``parent.children`` and the recorded
+        prior -- so a second batch that offered the label ``factor_edit:n0003``
+        again would overwrite the first batch's child pointer and prior instead of
+        adding to them.  Producers name a batch after the node it came from, which
+        is exactly the collision the widen arm creates, so uniqueness is enforced
+        at the two mappings that require it rather than trusting every source to
+        number its own batches.
+
+        The first claim keeps the label as offered, so a run that never widens
+        writes the same keys it always did.  Later claims take the first free
+        ``#n`` suffix, which is deterministic for a given order of offers, and the
+        whole batch is resolved in one pass so two same-labelled proposals inside
+        one batch cannot both resolve to the same key.
+        """
+
+        used = set(parent.children)
+        resolved: list[str] = []
+        for label in labels:
+            candidate = str(label)
+            if candidate in used:
+                suffix = 2
+                while f"{candidate}#{suffix}" in used:
+                    suffix += 1
+                candidate = f"{candidate}#{suffix}"
+            used.add(candidate)
+            resolved.append(candidate)
+        return resolved
+
+    def _child(self, parent: TreeNode, proposal: Proposition, *, prior: float, label: str) -> TreeNode:
         node_id = self._new_node_id()
         frequency = proposal.rebalance_frequency or parent.rebalance_frequency or self.rebalance_frequency
         node = TreeNode(
             node_id=node_id,
-            path=tuple([*parent.path, proposal.label]),
+            path=tuple([*parent.path, label]),
             factor_names=tuple(proposal.factor_names),
             signal=proposal.signal,
             gating=proposal.gating,
@@ -599,9 +658,9 @@ class SearchEngine:
             strategy_directive=proposal.strategy_directive,
         )
         self.nodes[node_id] = node
-        parent.children[proposal.label] = node_id
-        parent.child_labels[proposal.label] = proposal.detail or proposal.label
-        self._priors[(parent.node_id, proposal.label)] = float(prior)
+        parent.children[label] = node_id
+        parent.child_labels[label] = proposal.detail or proposal.label
+        self._priors[(parent.node_id, label)] = float(prior)
         return node
 
     @staticmethod
@@ -739,6 +798,91 @@ class SearchEngine:
             )
         return scored
 
+    def _batch_count(self, node: TreeNode) -> int:
+        """How many batches this node has produced, repaired against the structure.
+
+        The recorded counter is the truth for a tree this build wrote.  A node that
+        holds children but records zero produced at least one batch -- a version-1
+        sidecar restores every node that way, and a hand-built tree can set neither
+        flag -- so the structure wins over the missing record rather than handing
+        that node two extra batches it cannot account for.
+        """
+
+        recorded = max(0, int(node.expansions))
+        if not recorded and node.children:
+            return 1
+        return recorded
+
+    def _widen_available(self, node: TreeNode) -> bool:
+        """May this node be asked for another batch at all?
+
+        Three conditions, all about what has already happened at this fork: the
+        arm has to be on, the node has to be internal (a leaf is asked by the
+        ordinary expansion path), and its batches have to be under
+        ``1 + widen_cap``.  A node whose widening produced nothing is withdrawn by
+        ``_register_failure``; asking again would return the same empty answer.
+        """
+
+        return (
+            self.widen_cap > 0
+            and bool(node.children)
+            and self._batch_count(node) < 1 + self.widen_cap
+            and node.node_id not in self._widen_refused
+        )
+
+    def _widen_entry(self, node: TreeNode) -> dict[str, Any] | None:
+        """The "ask this node for one more batch" candidate, or ``None``.
+
+        It is scored by the same formula the children are, with three
+        substitutions that plan 5.2's AB requires:
+
+        * the value is the node's **own** ``own_q`` -- a batch produced from this
+          configuration is expected to be worth what the configuration is worth;
+        * the prior is ``1 / (len(children) + 1)``, the same order as a child of
+          this fork receives, so the widen arm does not win by arithmetic;
+        * the visit divisor is ``1 + N_widen``, the number of batches already
+          bought here, because this candidate is not a node with a visit count of
+          its own.
+
+        No measurement means no candidate.  ``own_q`` is written whether or not
+        the gate passed, but ``measurement_valid`` says whether the sample can
+        carry a ranking; substituting 0 for "unknown" would put a fabricated
+        reading into the comparison, and the exploration term alone would then be
+        what buys the batch.
+        """
+
+        if not self._widen_available(node):
+            return None
+        if node.own_q is None or not node.measurement_valid:
+            return None
+        widen_used = max(0, self._batch_count(node) - 1)
+        prior = 1.0 / (len(node.children) + 1)
+        q_norm = self.q_norm(node)
+        bonus = (
+            self.c_puct
+            * self.ledger.phi
+            * prior
+            * math.sqrt(max(int(node.visits), 1))
+            / (1.0 + widen_used)
+        )
+        return {
+            # Not a node id: the candidate stands for a batch under ``node``, and
+            # ``_pick`` needs a key that can never collide with a child's.
+            "child_id": f"{CANDIDATE_WIDEN}:{node.node_id}",
+            "label": f"{CANDIDATE_WIDEN}:{node.node_id}",
+            "category": CANDIDATE_WIDEN,
+            # Where the batch's children will sit, so the tie-break on depth
+            # compares like with like.
+            "depth": node.depth + 1,
+            "own_q": node.own_q,
+            "q_norm": q_norm,
+            "prior": prior,
+            "bonus": bonus,
+            "score": q_norm + bonus,
+            "widen_used": widen_used,
+            "terminal": False,
+        }
+
     @staticmethod
     def _pick(
         scored: Sequence[Mapping[str, Any]],
@@ -751,7 +895,9 @@ class SearchEngine:
         expansion -- and children in ``exclude``, which is how a backtrack tells
         this parent "that branch was tried and led nowhere".  Both are properties
         of the walk, not of the score, so they are filters here rather than terms
-        in the formula.
+        in the formula.  A "one more batch" row is neither: it is never terminal,
+        it is never excluded, and ``_widen_entry`` has already decided whether it
+        may be offered at all.
 
         Ties break by ``own_q`` (higher), then by shallower depth, then by node
         id -- plan 6.2's order.  The score alone cannot separate two children
@@ -855,7 +1001,7 @@ class SearchEngine:
     def select_leaf(
         self, root: TreeNode, *, hops: list[Mapping[str, Any]] | None = None
     ) -> TreeNode | None:
-        """Descend from ``root`` to a leaf that can be expanded.
+        """Descend from ``root`` to the node that should take the next batch.
 
         The rule is the plan's (5.2): a node with children takes its
         best-scoring child, and a node without children *is* the leaf.  A child
@@ -865,14 +1011,19 @@ class SearchEngine:
         greedy descent without that backtrack would end the run on one dead
         branch while a live branch sat unvisited at the same depth.
 
+        With ``widen_cap > 0`` an internal node's own "one more batch" request is
+        one of the candidates at that fork.  When it wins, the walk returns the
+        fork itself: the batch belongs to a node that is already internal, so
+        "descend to a leaf" is no longer the whole contract of this method.
+
         ``hops`` receives one entry per decision actually taken *into* a
         subtree; a hop that led nowhere is removed from the trail, so the record
         shows the route the run used rather than every route it probed.  The
         journal still carries each probe as its own select event, which is the
-        difference between "considered" and "went".
+        difference between "considered" and "went".  A widen decision is not a
+        hop and adds none.
 
-        ``None`` means no reachable leaf can take an expansion, which ends the
-        run.
+        ``None`` means no reachable node can take a batch, which ends the run.
         """
 
         trail = [] if hops is None else hops
@@ -884,7 +1035,12 @@ class SearchEngine:
         trail: list[Mapping[str, Any]],
         seen: set[str],
     ) -> TreeNode | None:
-        """Depth-first walk to a non-terminal leaf, best-scoring child first."""
+        """Depth-first walk to the node that should take the next batch.
+
+        Every row of the candidate list carries a ``category`` saying whether it is
+        a child configuration or a request for another batch under this fork; the
+        widen row is scored by the same formula and compared in the same list.
+        """
 
         if node.node_id in seen:
             raise RuntimeError(f"selection revisits node {node.node_id}; the tree has a cycle")
@@ -893,7 +1049,22 @@ class SearchEngine:
             return None if node.terminal else node
         excluded: set[str] = set()
         while True:
-            scored = self._score_children(node)
+            # The category is added here rather than in ``_score_children``: that
+            # method's rows are the score decomposition and nothing else, and a
+            # consumer that ranks on them should not have to carry a label about
+            # which kind of candidate it is holding.  What needs the distinction is
+            # the decision record, and that is this method's list.
+            scored = [
+                {**entry, "category": CANDIDATE_CHILD}
+                for entry in self._score_children(node)
+            ]
+            widen = self._widen_entry(node)
+            if widen is not None:
+                # The batch request competes on the same formula as the children,
+                # in one list: two separate comparisons would need a second rule
+                # for which of the two winners to take, and that rule would be a
+                # second scoring scheme in disguise.
+                scored = [*scored, widen]
             best = self._pick(scored, exclude=frozenset(excluded))
             if best is None:
                 # This fork is spent: record the refusal, then let the caller
@@ -913,6 +1084,11 @@ class SearchEngine:
                 chosen=dict(best),
                 margin=self._margin(scored, best, exclude=frozenset(excluded)),
             )
+            if best.get("category") == CANDIDATE_WIDEN:
+                # The fork itself won: go back and ask it for another batch
+                # instead of descending.  No hop is recorded for this -- a hop is
+                # a decision taken *into* a subtree, and this one stays here.
+                return node
             trail.append(
                 {
                     "parent_id": node.node_id,
@@ -936,11 +1112,16 @@ class SearchEngine:
     def expand(self, node: TreeNode, k: int | None = None) -> list[TreeNode]:
         """Ask the proposal source for up to ``k`` candidates and materialise them.
 
-        Only a leaf may be expanded, and only once: after the first expansion
-        the node has children and is internal by definition (plan 5.2).  A
-        caller that tries again gets an empty list back rather than a second
-        batch of children, which is what makes "expanded" a fact about the tree
-        instead of a convention.
+        A leaf may be expanded once.  After that the node has children and is
+        internal by definition (plan 5.2); a caller that tries again gets an empty
+        list back rather than a silent second batch, which is what makes
+        "expanded" a fact about the tree instead of a convention.
+
+        The exception is the widen arm: with ``widen_cap > 0`` an internal node may
+        be asked for ``widen_cap`` more batches, and the check is against the
+        batches it has already produced rather than against the boolean.  A node
+        whose widening produced nothing is withdrawn for the rest of the run, so a
+        source that answers "no" cannot be asked the same question forever.
 
         The proposals are materialised but *not* evaluated here.  The credit is
         spent by :meth:`simulate`, one per candidate, so the ledger and the tree
@@ -948,10 +1129,13 @@ class SearchEngine:
         consistent state.
         """
 
-        if node.children:
+        if node.children and not self._widen_available(node):
             return []
         if node.terminal:
             return []
+        # Read before any child is added: once the batch exists the node holds
+        # children, and a count derived then would include the batch being made.
+        batches_before = self._batch_count(node)
         budget = proposal_budget(self.ledger.remaining) if k is None else min(int(k), self.ledger.remaining)
         if budget <= 0:
             return []
@@ -989,19 +1173,20 @@ class SearchEngine:
             self._register_failure(node)
             return []
         prior = 1.0 / len(accepted)
+        labels = self._resolve_labels(node, [proposal.label for proposal in accepted])
         described = [
-            {"label": proposal.label, "kind": proposal.kind, "detail": proposal.detail, "prior": prior}
-            for proposal in accepted
+            {"label": label, "kind": proposal.kind, "detail": proposal.detail, "prior": prior}
+            for proposal, label in zip(accepted, labels)
         ]
         children: list[TreeNode] = []
-        for proposal in accepted:
-            child = self._child(node, proposal, prior=prior)
+        for proposal, label in zip(accepted, labels):
+            child = self._child(node, proposal, prior=prior, label=label)
             self.journal.emit_expand(
                 parent_id=node.node_id,
                 node_id=child.node_id,
                 depth=child.depth,
                 taken={
-                    "label": proposal.label,
+                    "label": label,
                     "kind": proposal.kind,
                     "detail": proposal.detail,
                     "prior": prior,
@@ -1015,6 +1200,7 @@ class SearchEngine:
             )
             children.append(child)
         node.expanded = True
+        node.expansions = batches_before + 1
         self._failure_counts.pop(node.node_id, None)
         return children
 
@@ -1035,11 +1221,28 @@ class SearchEngine:
             self.journal.emit(event, **payload)
 
     def _register_failure(self, node: TreeNode) -> None:
-        """Count one failed proposal attempt; mark the leaf terminal when it adds up."""
+        """Count one failed proposal attempt and retire what cannot be asked again.
+
+        A leaf that has failed ``terminal_after_failures`` times becomes
+        ``terminal``, which is what moves the walk to its sibling.  An **internal**
+        node must never be marked that way: ``_pick`` skips a terminal sibling, so
+        a fork marked terminal would take its whole subtree out of reach.  What
+        retires instead is the node's widening -- recorded on the engine, which
+        withdraws the candidate while leaving the children exactly as they were.
+        """
 
         attempts = self._failure_counts.get(node.node_id, 0) + 1
         self._failure_counts[node.node_id] = attempts
         if attempts >= self.terminal_after_failures:
+            if node.children:
+                self._widen_refused.add(node.node_id)
+                self.journal.emit(
+                    EVENT_SKIP,
+                    node_id=node.node_id,
+                    reason=SKIP_WIDEN_REFUSED,
+                    failures=attempts,
+                )
+                return
             node.terminal = True
             node.error = node.error or "proposal_failure"
             self.journal.emit(

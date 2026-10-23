@@ -339,9 +339,17 @@ class TreeNode:
     critique: dict[str, Any] = field(default_factory=dict)
     factor_directive: str | None = None
     strategy_directive: str | None = None
-    # ``True`` once the node has been expanded by the engine.  An internal node
-    # never expands again (plan 5.2): every later visit selects through it.
+    # ``True`` once the node has been expanded by the engine.  Under the default
+    # rule (plan 5.2) an internal node never expands again: every later visit
+    # selects through it.  The optional widen arm is the one exception, and it is
+    # what ``expansions`` counts.
     expanded: bool = False
+    # How many proposal batches this node has produced.  ``expanded`` can only
+    # say "never asked" against "asked"; a node the widen arm is allowed to ask
+    # again needs the number, because "one more batch" is a cap relative to what
+    # already happened.  A record written before this field existed restores as
+    # ``1 if expanded else 0``: under that rule a node was never asked twice.
+    expansions: int = 0
     node_kind: str = EDGE_MANUAL
 
     @property
@@ -538,6 +546,10 @@ class TreeNode:
             "terminal": self.terminal,
             "credits_charged": self.credits_charged,
             "expanded": self.expanded,
+            # Batches produced, not a flag: the widen arm caps "one more batch"
+            # against this number, and a resumed run has to know how much of its
+            # allowance a node already used.
+            "expansions": self.expansions,
             # The plan's closed set of four, or ``null`` for the engine's own
             # bookkeeping values; see ``payload_kind``.
             "kind": payload_kind(self.node_kind),
@@ -617,6 +629,12 @@ def _version_one_values(payload: Mapping[str, Any]) -> dict[str, Any]:
         "terminal": False,
         "credits_charged": 0,
         "expanded": False,
+        # Version 1 had one expansion per node and no way to ask again, so the
+        # count this build adds is zero on every record it could have written.
+        # Reading it off ``expanded`` would be the wrong inference: this branch
+        # restores ``expanded`` as ``False`` by design (version 1 carried no such
+        # reading through this reader), so the two would disagree.
+        "expansions": 0,
         "critique": {},
     }
 
@@ -644,6 +662,13 @@ def _version_two_values(payload: Mapping[str, Any]) -> dict[str, Any]:
     subtree_best = payload.get("subtree_best")
     gate_passed = bool(payload.get("gate_passed", False))
     gate = _mapping(payload.get("gate"))
+    expanded = bool(payload.get("expanded", False))
+    # A version-2 record from a build that predates ``expansions`` said only
+    # whether the node had been expanded.  Under that rule one expansion was the
+    # maximum, so the boolean *is* the count for those files -- the fallback reads
+    # it rather than assuming zero, which would hand a restored node a fresh
+    # batch it had already spent.
+    expansions = max(0, int(payload.get("expansions", 1 if expanded else 0)))
     return {
         "q_valid": q_valid,
         "own_q": own_q,
@@ -665,7 +690,8 @@ def _version_two_values(payload: Mapping[str, Any]) -> dict[str, Any]:
         "error": None if payload.get("error") is None else str(payload["error"]),
         "terminal": bool(payload.get("terminal", False)),
         "credits_charged": int(payload.get("credits_charged", 0)),
-        "expanded": bool(payload.get("expanded", False)),
+        "expanded": expanded,
+        "expansions": expansions,
         "critique": _mapping(payload.get("critique")),
     }
 
@@ -739,6 +765,7 @@ def tree_node_from_payload(payload: Mapping[str, Any], *, version: int = CURRENT
         terminal=readings["terminal"],
         credits_charged=readings["credits_charged"],
         expanded=readings["expanded"],
+        expansions=readings["expansions"],
         node_kind=node_kind,
         critique=readings["critique"],
         factor_directive=_directive(payload, "factor_directive", provenance),

@@ -20,6 +20,7 @@ path; nothing here imports or modifies it.
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,21 @@ def _emit(title: str, payload: Any) -> None:
     typer.echo(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, default=str))
 
 
+def _runner_accepts_widen_cap() -> bool:
+    """Does this build's ``run_search`` take a ``widen_cap`` argument?
+
+    The engine's widen arm is one argument away from the command line, but the
+    assembly function that constructs the engine lives in :mod:`runner`, and this
+    command can only pass what that signature accepts.  Reading the signature is
+    how the flag can be offered honestly: at its default (0) nothing is forwarded
+    and the command behaves exactly as it did before, and a non-zero request that
+    cannot reach the engine is refused rather than quietly running the default arm
+    under the AB arm's name.
+    """
+
+    return "widen_cap" in inspect.signature(run_search).parameters
+
+
 def main(
     credits: int = typer.Option(
         DEFAULT_TOTAL_CREDITS, min=1, help="Total search budget in credits for this run."
@@ -75,6 +91,16 @@ def main(
         "monthly", help="Rebalance schedule: daily, weekly, monthly or quarterly."
     ),
     fresh_tree: bool = typer.Option(False, help="Ignore an existing sidecar and start a new tree."),
+    widen_cap: int = typer.Option(
+        0,
+        min=0,
+        help=(
+            "Extra proposal batches an internal node may be asked for, per node.  0 keeps "
+            "the plan's default rule (only a leaf expands, plan 5.2); 1 is the M6 "
+            "comparison arm -- pure leaf expansion against one more batch at the same "
+            "budget and seed."
+        ),
+    ),
     checkpoint_every: int = typer.Option(
         5,
         help=(
@@ -123,6 +149,12 @@ def main(
 
     if data_root not in ("production", "test"):
         raise typer.BadParameter("data_root must be 'production' or 'test'")
+    if widen_cap and not _runner_accepts_widen_cap():
+        raise typer.BadParameter(
+            "this build's run_search does not accept widen_cap yet, so --widen-cap "
+            "cannot reach the engine; running the default arm instead would report "
+            "an AB result for a run that never used the second arm"
+        )
     paths: SearchPaths = (
         production_paths() if data_root == "production" else isolated_paths(run_name)
     )
@@ -178,6 +210,10 @@ def main(
         work_dir=paths.work,
         seed=seed,
         journal_enabled=not no_journal,
+        # Forwarded only when asked for: the default arm's call is byte-for-byte
+        # the one this command made before the flag existed, which is what keeps
+        # the AB's control side comparable to the runs already on disk.
+        **({} if widen_cap == 0 else {"widen_cap": widen_cap}),
     )
     best = best_configuration(run)
     summary = {
