@@ -137,3 +137,101 @@ Q 与门槛并列、从不相乘（`evaluator.py:19-23`）。背测算出数就�
 副本只从提交抽出，但 `rdagent` 不是普通包：`import rdagent` 之后，`rdagent.__path__` 里除了副本目录，仍然挂着工作区目录和 editable 安装的 finder，实测形如 `['<副本>\rdagent', 'D:\BigFiles\gf-agent\rdagent', '__editable__.gf_factor_agent-0.1.0.finder.__path_hook__']`。查找顺序偏向副本，所以只要被测模块在副本里存在，量到的就是副本那一份，测量成立——这是这套扫查现在还能用的前提。
 
 口子在一个「工作区有、所扫提交没有」的模块上：未跟踪文件，或者提交之后才新增的文件，只存在于工作区，导入就落到工作区那份。默认的脏工作区拦截挡住了它——`_dirty_paths()`（`:87`）把未跟踪文件也列进拒绝清单（`git ls-files --others --exclude-standard`），只要工作区与提交不一致就直接不跑。**`--allow-dirty` 会重新打开这个口子**：被豁免的路径不再进拒绝清单，而它引用的、只在工作区存在的模块仍可能被导入，于是测量对象里混进了一份提交里没有的代码。所以这个开关只该用来豁免不参与被测代码的路径（例如正在编辑的扫查脚本本身），不要用它放行产品代码。
+
+## 五、注册表里有因子，策略侧说没有面板
+
+### 症状
+
+因子侧的注册表里有这个因子，因子评价也给出了 RankIC；策略侧节点的指标却是空的，`gate_failures` 里是 `ValueError: factors have no registered panel: ['amihud_illiq_20']`，`own_q` 跟着是 null。
+
+### 根因
+
+策略侧评价器启动时只注册了代码里写死的声明因子（`runner.py:881-888`）。因子侧把新因子写进注册表和 artifact，两半之间没有接线，评价器手里的面板集合与注册表的行是两套东西。注册表有一行，不等于回测能读到这张面板。
+
+### 现在的做法
+
+`LocalBacktestEvaluator.ensure_registered()` 在每次回测前把候选里未注册的名字按 registry 的 `artifact_path` 载入（`evaluator.py:247-288`），`__call__` 第一件事就是调它（`evaluator.py:341-346`）。载入的是因子阶段已经写盘、过了闸门的 artifact，不在策略侧重算表达式（`panel_source.py:12-29`）；`FactorPanelSource` 先查 registry，再按清洗后的名字查 artifact 目录（`panel_source.py:81-160`），runner 把它挂到 evaluator 上（`runner.py:919-923`）。解析不到的名字记进 `_panel_errors`，错误文本带上试过的路径与 registry 是否认识它（`evaluator.py:274-285`、`:347-355`）。
+
+### 怎么快速识别它又回来了
+
+- 新因子第一次进树，`gate_failures` 出现 `no registered panel` 就是接线断了，不是因子不好。
+- 这条消息对「刚提出、还没经过因子阶段」也是正常状态：先看 registry 有没有那行、`artifact_path` 在不在，再判断是缺接线还是缺一次因子评价。
+
+## 六、「机械运行」不等于不调模型
+
+### 症状
+
+想要一次纯记账的对照，命令里加了 `--no-proposals`，跑完 `llm` 段 calls 不是 0，账单上仍有模型调用。
+
+### 根因
+
+`--no-proposals` 只关 `auto_wire_proposals`（`search.py:219`），影响的是因子提案引擎与策略提案引擎的装配（`runner.py:910-933`）。`agent_chain` 是另一个开关且默认开（`search.py:114-123`）；`proposals is None` 而 `agent_chain` 为真时，照样解析后端、起直觉／查重／因子／批评四个智能体（`runner.py:958-1038`）。
+
+### 现在的做法
+
+要一轮完全不碰模型，用 `--no-agent-chain`。此时 `proposals` 落到 `DeclaredProposalSource`，notes 里写「proposal source: declared factor sets (the agent chain is switched off)」（`runner.py:1038-1040`）。`--no-proposals` 保持原义：别把因子提案接进注册表（`runner.py:1041-1047`）。
+
+### 怎么快速识别它又回来了
+
+- 跑之前看命令里有没有 `--no-agent-chain`。
+- 跑之后看 `llm` 段：机械运行时 `calls` 是 `null` 而不是 0——没有护栏就没有计数，reason 写着这一轮没起 agent 链；把它读成「调用了 0 次」是把「没量」当成「量过」（`runner.py:957`、`report.py:873-880`）。
+
+## 七、同一节点第二次扩展给出同一批提案
+
+### 症状
+
+开 `--widen-cap 1` 做对照，第二批子节点的 `config_hash` 与第一批逐一相同；回测大量命中缓存，额度几乎没花；`arm` 段的 `widen_decisions` 有数，树却没长出新配置。
+
+### 根因
+
+`DeclaredProposalSource` 按「这个节点还没用过的声明因子」出题，按名字顺序取前 k 个（`runner.py:598-622`）。节点的因子集没变，同一个问题就得到同一份答案；`config_hash` 只由因子集与三个 spec 决定（`engine.py:637-644`），第二批与第一批同 hash，`simulate` 直接回放、不扣额度（`engine.py:1278-1281`）。
+
+### 现在的做法
+
+这条源只用来让没有模型的搜索跑通记账（`runner.py:548-563`），宽扩展的对照不能拿它做。第二臂要问的是「同一个岔口再要一批，会不会给出不同方案」，只有 agent 链按批评重新出题才成立；所以宽扩展 AB 必须开 agent 链跑，声明源跑出来的 arm 段只能证明候选进得了比较。
+
+### 怎么快速识别它又回来了
+
+- 对比两批子节点的 `config_hash`，相同就是它。
+- 同一次运行的 `cache_hits` 接近被评节点数（`runner.py:1151`），说明大半配置走的是回放。
+- `widen_decisions > 0` 而节点数没有相应增长，同一条判据。
+
+## 八、run_id 铸了两次
+
+### 症状
+
+直觉库里这一轮的草稿按 `run_id` 过滤返回空；sidecar 与 journal 里的 id 和表里那批行对不上。
+
+### 根因
+
+id 曾在两处各铸一次：智能体链拿到一个，sidecar 写另一个，表被盖上一个没有任何文件命名的 id，「这一轮」于是翻不出来（`runner.py:943-949` 的注释记着这段历史）。
+
+### 现在的做法
+
+只在 `run_search` 入口铸一次，链、sidecar、journal 共用（`runner.py:950`、`:1017`、`:1080`）；每条事件都带这个 id（`journal.py:154-178`）。收尾时读回刚写的 sidecar，`run_id` 或 `runs_completed` 不符就抛（`runner.py:1217-1225`）。续跑时旧文件保留原 id，新一轮再铸新的。
+
+### 怎么快速识别它又回来了
+
+- 用报告里的 `run_id` 查 `SELECT COUNT(*) FROM intuitions WHERE run_id = ?`，为 0 就是这一类。
+- 比 journal 首条的 `run_id` 与 sidecar 的 `run_id`，不等就是又铸了两次。
+
+## 九、计数类读数必须与分母对齐
+
+### 症状
+
+决策率贴着 0 或 1，兄弟 Q 极差大得不合常理；同一份 journal 两个人算，数不一样。
+
+### 根因
+
+几种不同性质的事件若共用一个分母，读数就会算坏：宽扩展那一行带着岔口自己的 Q 参加兄弟比较，会把「选中更好的孩子」算成没选中；平局若按「不低于」判就会算成选中；候选表被截断后仍按残缺列表认「最好的兄弟」；一个子节点都没选中的拒绝事件（`chosen` 为空）被算成一次决策。
+
+### 现在的做法
+
+`_decisions()` 一次把口径定死（`readings.py:109-174`）：只有 `chosen` 非空的 `select` 事件算决策；`widen` 单独计数并从决策率与极差里剔除（`readings.py:143-145`）；`candidates_truncated` 的跳过；参与比较的只有非终态兄弟，少于两个跳过；有兄弟没有 Q 的跳过。平局按严格大于判负，同一个值只从列表里删一份（`readings.py:228-245`）。每一类单独记数并写进 `basis` 的 `excluded` 尾巴（`readings.py:130`、`:177-190`），分母仍是这一轮全部 `select` 事件（`readings.py:239-242`）。
+
+journal 侧候选表最多留 64 行，超出打 `candidates_truncated`（`journal.py:81`、`:219-225`），读到就该把这一跳排除，不按残缺列表算。
+
+### 怎么快速识别它又回来了
+
+- `readings` 的 `basis` 出现 `0 of N select events` 而 N 很大，先看 `excluded` 的五类计数。
+- 决策率与兄弟极差两个 `basis` 里的决策数必须相等，不等就是其中一条又自己定了一套口径。

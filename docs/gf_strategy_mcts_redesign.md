@@ -36,6 +36,16 @@ graph TD
 
 失败时的行为：判定调用读不懂时按重复处理（fail-closed，即无法判定的响应一律当作最坏情况），理由是「假设新颖」会把最不可信的响应放进树，事后还查不出来。历史表的状态只有 `proposed`／`selected`／`rejected`，没有「变体」一档：改写持有期不等于换了个想法。
 
+### 直觉记忆
+
+表在 `git_ignore_folder/gf_quant/intuition_memory/intuitions.sqlite`（`novelty.py:141-157`）。每条草稿落一行，含 `run_id`、`verdict`、`reason`（判重给出的理由）和两列结果 `best_q`、`gate_passed`（`novelty.py:106-123`）。
+
+检索池只隐藏**本轮**被判重复的行：`status == rejected` 且 `run_id` 等于本轮（`novelty.py:446-490`）。历史轮的被拒行照样参与检索——一条被拒记录本身就是「这个机制和那条一样」的结论，藏起来会让下一轮把同一机制再提一遍还判成新。
+
+本轮结束按分支回写：取该分支所有可读叶子里最高的 `own_q`，连同那个叶子的门槛结论写进根直觉那一行（`runner.py:1445-1509`、`novelty.py:417-426`）。没有可读叶子的分支不写，null 不覆盖已有数字。
+
+下一轮的直觉提示词读最近若干行，逐条给标题、标签、状态、最好 Q、门槛和拒绝原因（`intuition.py:383-420`）；没回写的显示「未回写」，不显示 0。查重提示词只给机制、标签与论点，不带 `best_q` 与门槛（`novelty.py:666-673`）——按结果判重会让一个分数难看的机制仅因为「和失败不一样」就被判新。
+
 ### 因子
 
 输入：一个直觉，以及本轮实际能取到数据的字段清单（按缓存过滤过的执行器词表）。
@@ -68,7 +78,7 @@ graph TD
 
 输入：一个可扩展的叶节点，以及针对它的批评（或者兜底填好的框）。
 
-输出：一到 k 个子节点，k 随余额走：剩 10 个额度以内要 2 个，24 个以内要 3 个，更多要 4 个，且不超过余额支付得起的数量。三种形状：
+输出：一到 k 个子节点，k 随余额走：剩 10 个额度以内要 2 个，24 个以内要 3 个，更多要 4 个，且不超过余额支付得起的数量（`engine.py:124-140`）。三种形状：
 
 - 只填因子框：k 套完整因子集，每套重新绑定到节点已有的策略上，组合结构因此不会被因子集替换顺手改掉。重绑定覆盖增、删、替换、分组权重、交互对、少于一个因子六种情形。
 - 只填策略框：同一因子集上的 k 套策略。
@@ -76,11 +86,13 @@ graph TD
 
 首扩展是唯一的例外：深度为 1 的根第一次扩展不看批评，强制一因子一策略各一个。不这么办，一份一直指向因子的批评会让策略通道始终空着，策略提案就再也不会被访问。根本身没有策略、又已失败过的，只出因子方案——没有策略可供重绑定，问题也确实在因子那侧。
 
-失败时的行为：候选在数据校验阶段就不过的不建节点、不扣额度；建出来的子节点才进回测。提案源抛异常记一次失败尝试、不扣额度，叶子连续失败两次转终态。
+失败时的行为：候选在数据校验阶段就不过的不建节点、不扣额度；建出来的子节点才进回测。一批里通过校验的少于 `min(2, 当时要的 k)` 也算这一批没成：记一次生产失败、不扣额度、不建子节点（`engine.py:1166-1187`）。下限与余额取小，是因为只剩一个额度时一批本来凑不满两个，按二去要求会让最后几次扩展次次失败。提案源抛异常记一次失败尝试、不扣额度。连续两次生产失败，叶节点转终态（`engine.py:1236-1266`）；内部节点的两次失败只撤回它的宽扩展候选，不减子节点（`engine.py:1249-1258`）。
 
 ## 选择与扩度的分工
 
-只有叶节点扩展，且只扩展一次。下行过程按分数从根走到第一个没有子节点的节点，扩展它；它一旦有了子节点就成了岔口，此后只参与选择，不会再被扩第二次。「已扩展」因此是树上看得见的事实，调用方不用另外记。
+默认只有叶节点扩展，且只扩展一次。下行过程按分数从根走到第一个没有子节点的节点，扩展它；它一旦有了子节点就成了岔口，此后只参与选择。「已扩展」因此是树上看得见的事实，调用方不用另外记。某个子树的叶子全都不可扩展时，下行退回岔口换下一个兄弟，一路走到有活叶子的分支为止（`engine.py:1001`、`:1032`、`:1092-1103`）。
+
+`--widen-cap 1` 打开第二条臂：内部节点自己可以「再要一批」。引擎按「已产批次 < 1 + widen_cap」放行（`engine.py:816-831`），参数允许更大，对照实验只用到 1（`rdagent/app/gf_rd_loop/search.py:94-103`）。这个请求作为一行候选与子节点同表打分（`engine.py:1057-1067`）：价值取该节点自己的 `own_q`，先验 `1/(子节点数+1)`，访问分母用 `1 + 已买批数`（`engine.py:858-866`）。没有可读读数的节点不产生这一行——拿 0 顶替「没量过」等于让探索项单独买下一批（`engine.py:856`）。它赢了就停在岔口，把节点自己交回去再扩展一次（`engine.py:1087-1091`）；这一跳不进 `hops`，因为它没有走进任何子树。宽扩展连续失败两次只撤回这个候选，子树原样保留（`engine.py:1249-1258`）。
 
 选择分数是归一化之后的 PUCT：
 
@@ -107,7 +119,7 @@ score  = q_norm + c · φ · (1/k) · sqrt(N父) / (1 + N子)
 
 ## 额度账
 
-运行默认 72 额度（正式跑的设定；20 额度是冒烟测试时显式传的）。账本同时记三类远程调用的额度——组合回测、因子远程评价、审计重跑，各一次一额度——第一版只有回测真的在花，另外两项先占着位置，等它们回来时账本不用改。
+运行默认 72 额度（正式跑的设定；20 额度是冒烟测试时显式传的）。账本同时记三类远程调用的额度——组合回测、因子远程评价、审计重跑，各一次一额度（`budget.py:31-35`）——第一版只有回测真的在花，另外两项先占着位置，等它们回来时账本不用改。
 
 四种情形对应四种记法：
 
@@ -116,11 +128,29 @@ score  = q_norm + c · φ · (1/k) · sqrt(N父) / (1 + N子)
 - 回测真的跑过：扣一次，哪怕它抛错。抛错照样扣是故意的——退额度等于让坏配置免费重试。节点上留 `error`，报告里能看到它花了一个额度并且失败了。
 - 余额不足：不再扩展，φ 同步走到 0，探索项熄火，运行正常收束。
 
+同一个配置从另一条路径再走到时不扣额度：结果按 `config_hash` 存在引擎里，命中直接回放（`engine.py:1278-1281`）。节点上的 `credits_charged` 只记真的花掉的那一次，所以报告的额度对账看的是各节点之和与总花费（`report.py:562-583`）。
+
+## 模型调用的护栏
+
+回测按额度记，模型调用另有三道上限，装在一个包住全部五个智能体的 `LlmGuard` 上（`runner.py:967-976`）。一轮最多 200 次调用，超过就抛 `LlmCallLimitExceeded`，不返回替代答案（`llm_guard.py:52-53`、`:238-240`）；单次等待上限 300 秒，超时只放弃等待，工作线程仍会跑完、仍按调用计费（`llm_guard.py:15-26`、`:258-284`）；同一条提示词（系统、用户、采样参数一起做内容哈希）在一轮内只调用一次，缓存写在 `work/llm_cache/llm_cache_<run_id>.jsonl`（`llm_guard.py:113-132`、`:171-175`）。缓存按轮隔离，续跑读不到上一轮的答案。
+
+报告里 `llm` 段直接抄 guard 的计数器（`report.py:587`、`:865-907`）：调用数、是否触顶、被拒在顶的次数、缓存命中与未命中、超时次数、按调用形状分列，外加一个 `reconciles`（未命中 = 实际调用 + 被拒）供人核对。没装 guard 时每个字段是 null 加一句原因，不写 0。
+
+命令行里 `--no-agent-chain` 是真正不碰模型的入口，此时提案源回落到声明因子集；`--no-proposals` 只关提案接线，四个智能体照样起（`rdagent/app/gf_rd_loop/search.py:113-123`、`:219-224`）。
+
 ## 报告与落盘
 
 树的统计放在 sidecar（与主数据并列存放的辅助文件，默认 `mcts_tree.json`），与策略 registry 分开：registry 回答「接受了什么」，sidecar 回答「试过什么、每次花了多少」。文件是带版本号的单个 JSON，读到不认识的版本直接拒绝，不做半解析——半解析出来的树会表现为「搜索莫名其妙地重新评估一切」，看起来像一次正常运行的故障最难查。版本 2 存每个节点的 `own_q`、`measurement_valid`、子树最好值、完整指标与门槛记录、因子统计、provenance、直觉、调仓频率、`error` 与 `terminal`，外加运行级窗口：请求的窗口与缓存实际能给的窗口。文件里的每个数字都描述后一个窗口。续跑读旧文件，写回一律版本 2。
 
+版本 2 的节点还按计划 4.3 分成三块写出：`factors` 来自 `factor_records()`，每个因子一行，含表达式、家族、方向、假设与数据可用（`tree.py:408-466`、`:567`）；`strategy` 来自 `strategy_record()`，把四个 spec 与策略名收在一处（`tree.py:468-486`、`:568`）；`provenance` 来自 `provenance_record()`，补齐 `producer`、两个指令框、`critique_id` 与 `change_summary`（`tree.py:488-513`、`:542`）。`edge_kind` 与 `kind` 并列写：`kind` 只放计划里那四种程序，`edge_kind` 保留引擎自己的记账值，续跑时种子节点才不会读成手工节点（`tree.py:553-562`）。
+
 报告按直觉分支分组。分支内按 `own_q` 从高到低排，全部列出，不做 top-2 截断。每个叶节点给出：直觉（并标明读自节点自己还是所在分支——判据是它与分支根的直觉是否不同，相同就算分支的）、因子表达式与 RankIC、策略参数与调仓频率、回测指标、门槛结果、从根到它的改动路径（每一步带批评与两个指令框）、消耗的额度。
+
+markdown 的段落顺序固定：Arm → Readings → Data coverage → Model calls → Intuition write-back，然后才是各分支（`report.py:1001-1008`）。Arm 放在最前，因为这一轮跑的是哪一臂与窗口、额度是同一类事实，比较两份报告的人不该翻到末尾才知道（`report.py:997-1001`）。
+
+`readings` 是计划 6.6 的七项（`readings.py:77-85`）：决策率、兄弟 Q 极差中位数、改进率、门槛通过率、机制覆盖、查重拒绝率、额度效率。每项给 `value`、`basis`、`reason` 三个键（`readings.py:9-20`），`basis` 里写明分子分母；分母为零或样本不足时 `value` 是 null、`reason` 说明缺什么，不写 0——0 会被读成「量过，答案是没有」。
+
+`arm` 段给三个数（`report.py:410-470`）：`widen_cap` 是建引擎时那个运行级参数，`widen_decisions` 数本轮 journal 里选中 `widen` 的 `select` 事件，`widen_refusals` 数原因为 `widen_refused` 的 `skip` 事件。没有 journal 时两个计数是 null 并附原因，不当 0。
 
 `measurement_valid` 为假的叶子归到失败段，写明原因（样本过薄的 Q 会被标成 thin sample）；一个读数都没有的叶子同样归失败段，列出缺了哪些字段。两份产物 `report.json` 与 `run_report.md` 由同一份结构产出，markdown 里不会出现字典里没有的数字。
 
@@ -130,24 +160,26 @@ score  = q_norm + c · φ · (1/k) · sqrt(N父) / (1 + N子)
 
 搜索是黑箱的时候，人没法判断这棵树在找好东西还是在乱撞，所以有了这一层。静态树看形状，动态树看它正在怎么长；两个视图读的是同一份 sidecar 加同一份 journal，卡片在服务端组装，页面只负责画。前端一旦自己算指标，屏幕上那个数和报告里那个数就会各走各的。
 
-两条路由分工清楚。`/api/tree`（`viewer/server.py:646`）给树与节点，`/api/cards`（`viewer/server.py:650`）只给卡片，两者用的是同一份东西：`node_cards()`（`viewer/server.py:103`）为每个节点组装一张卡，`build_cards()`（`viewer/cards.py:251`）把它变成 `node_id → 卡片`；`/api/tree` 顺手把这份卡片放进 payload（`viewer/server.py:721`），静态页因此不用再发一次请求。
+两条路由分工清楚。`/api/tree`（`viewer/server.py:655`）给树与节点，`/api/cards`（`viewer/server.py:659`）只给卡片，两者用的是同一份东西：`node_cards()`（`viewer/server.py:103`）为每个节点组装一张卡，`build_cards()`（`viewer/cards.py:364`）把它变成 `node_id → 卡片`；`/api/tree` 顺手把这份卡片放进 payload（`viewer/server.py:730`），静态页因此不用再发一次请求。
 
 运行中的节点也有卡片。sidecar 是循环结束之后才写的，实时期间节点的唯一记录是 journal 里的 `expand` 与 `evaluate` 事件，引擎把子节点的 payload 抄进这两个事件，服务端再从 `taken.node` 或 `node` 字段把节点补出来（`_nodes_from_journal()`，`viewer/server.py:58`）。合并时 sidecar 优先、journal 补缺（`viewer/server.py:113-121`）：落过盘的节点用 sidecar 那份，此后新冒出来、sidecar 还没写到的节点用事件那份；同一节点后到的事件覆盖先到的，一个节点评估之后，`evaluate` 里那份才是完成态。少了这一步，刚跑出来的节点点开只有兜底面板，看到的是展开时的半截记录。
 
-卡片里固定六项，都在 `node_card()`（`viewer/cards.py:224`）里拼：
+卡片里固定六项，都在 `node_card()`（`viewer/cards.py:327`）里拼：
 
-- 直觉原文与机制标签：`_intuition()`（`viewer/cards.py:115`），并带一个 `source` 说明这份直觉读自节点自己还是所在分支。
-- 边类型：`_edge()`（`viewer/cards.py:102`）与 `_label()`（`viewer/cards.py:107`），联合改动显示成一条 `joint_edit`，不拆成两条单边。
-- 两个意见框：`card["boxes"]`（`viewer/cards.py:159`）分别取批评里的 `factor_directive` 与 `strategy_directive`，画法在 `policy.js:48` 的 `boxStates()`。
-- 节点指标：`metrics`（`viewer/cards.py:236`）原样带出回测指标，界面不做二次计算。
-- 因子统计：`_factors()`（`viewer/cards.py:166`）把每个因子的可用性与 RankIC 分成两列——可用性来自因子闸门的裁决，RankIC 来自因子统计；混成一列之后只剩一个数，读不出「数据够不够」与「有没有用」的区别。
-- 调仓频率：`_cadence()`（`viewer/cards.py:182`）先看节点自己选的频率，没有才落回运行级默认，卡片上写明来源是哪一个。
+- 直觉原文与机制标签：`_intuition()`（`viewer/cards.py:178`），并带一个 `source` 说明这份直觉读自节点自己还是所在分支。
+- 边类型：`_edge()`（`viewer/cards.py:111`）与 `_label()`（`viewer/cards.py:170`），联合改动显示成一条 `joint_edit`，不拆成两条单边。
+- 两个意见框：`card["boxes"]`（`viewer/cards.py:230`）分别取批评里的 `factor_directive` 与 `strategy_directive`，画法在 `policy.js:48` 的 `boxStates()`。
+- 节点指标：`metrics`（`viewer/cards.py:349`）原样带出回测指标，界面不做二次计算。
+- 因子统计：`_factors()`（`viewer/cards.py:237`）把每个因子的可用性与 RankIC 分成两列——可用性来自因子闸门的裁决，RankIC 来自因子统计；混成一列之后只剩一个数，读不出「数据够不够」与「有没有用」的区别。
+- 调仓频率：`_cadence()`（`viewer/cards.py:271`）先看节点自己选的频率，没有才落回运行级默认，卡片上写明来源是哪一个。
+
+卡片的来历字段与节点记录同源：`_edge()` 先读 `edge_kind`，那是引擎自己的记账值（`seed`／`branch`／`manual` 加计划里四种程序），没有才退回 `kind`（`viewer/cards.py:123-127`）；`producer` 与 `change_summary` 从 `provenance` 取，空串按「没有」显示（`viewer/cards.py:134-148`、`:344-345`）；路径上每一跳也带同样的边类型、来源与改动摘要（`viewer/cards.py:297-303`）。因子行里的 `hypothesis` 是因子智能体为这个表达式写的那句假设，`data_ready` 来自因子闸门的数据可用裁决，两列分开（`viewer/cards.py:254-262`）。
 
 两个意见框始终是两个。批评只填了因子框的时候，策略框照样画出来，写「未填」。把空行抽掉之后，「只提了因子改动」和「根本没走到策略层」在屏幕上长得一样。画法在 `policy.js:48`，面板在 `viewer.js:1785`，两条测试钉住它：`test_the_two_boxes_are_reported_apart_from_the_diagnosis` 与 `test_both_directive_boxes_are_drawn_and_the_empty_one_says_so`。
 
 树上的 Q 与卡片里的 Q 是同一个数。两边都走 `policy.js:28` 的 `qValue(node, card)`：有卡片读卡片的 `own_q`，没有读节点自己的 `own_q`，两个值都由引擎写下。门槛没过不影响显示，它作为旁边一个独立标记存在；`q_sum` 与 `q_valid` 不再拿来现算——现算出来的数和报告里对不上，门槛失败还会让整棵树的 Q 一起消失。取数在 `viewer.js:472`。
 
-直觉来源只有一套判据，即 `intuition_reading.py:37` 的 `intuition_source()`：叶子自带的直觉与分支根不同时为 `node`，相同算 `branch`（提案者会把分支的直觉原样下传，子节点上那份是副本），缺失也算 `branch`。报告（`report.py:33`）与卡片（`viewer/cards.py:123`）都调这一个函数；各写一份的话，同一份 sidecar 在两处会给出不同答案。
+直觉来源只有一套判据，即 `intuition_reading.py:37` 的 `intuition_source()`：叶子自带的直觉与分支根不同时为 `node`，相同算 `branch`（提案者会把分支的直觉原样下传，子节点上那份是副本），缺失也算 `branch`。报告（`report.py:517`）与卡片（`viewer/cards.py:192`）都调这一个函数；各写一份的话，同一份 sidecar 在两处会给出不同答案。
 
 什么时候重取卡片，看事件序号，不看节点个数。能改卡片的事件只有 `expand` 与 `evaluate`（`viewer.js:357`），轮询把它们里最大的 `seq` 记成 `seenCardSeq`，与已经取过卡的 `cardSeq` 比较，后者小就重取（`policy.js:68`、`viewer.js:401`）。按节点个数判会漏掉最要紧的一种情形：一个节点被展开又被评估，节点数始终是一，它的卡片却必须从展开时的记录换成评估完的记录，否则打开就一直看不到 `own_q`。取卡本身（`viewer.js:359`）只在请求拿到一份合法 JSON 对象时推进标记，不论里面有没有 `cards` 键——一份没有 `cards` 的 200 就是「没有新增」，不推进等于每 1.5 秒重拉一次；请求抛错则不推进，留给下一拍重试，页面因此能自己恢复。
 
@@ -193,7 +225,7 @@ score  = q_norm + c · φ · (1/k) · sqrt(N父) / (1 + N子)
 
 ### 新流程的模块
 
-搜索包在 `rdagent/scenarios/gf_quant/strategy/search/`：`intuition.py`（直觉与解析）、`intuition_taxonomy.py`（十二个机制族）、`novelty.py`（记忆表与查重）、`factor_agent.py`（因子集与数据校验）、`field_catalog.py`（本轮可用字段）、`critique.py`（批评与规则兜底）、`rebind.py`（因子集替换后的重绑定）、`agent_source.py`（三种扩展形状与首扩展例外）、`engine.py`（选择、扩展、模拟、回传）、`budget.py`（额度账与 `φ`）、`tree.py`（节点与边）、`sidecar.py`（落盘）、`report.py`（报告）、`viewer/`（服务端与页面）、`runner.py`（装配）。策略结构与回测仍由 `strategy/` 下原有模块承担。
+搜索包在 `rdagent/scenarios/gf_quant/strategy/search/`：`intuition.py`（直觉与解析）、`intuition_taxonomy.py`（十二个机制族）、`novelty.py`（记忆表与查重）、`factor_agent.py`（因子集与数据校验）、`field_catalog.py`（本轮可用字段）、`critique.py`（批评与规则兜底）、`rebind.py`（因子集替换后的重绑定）、`agent_source.py`（三种扩展形状与首扩展例外）、`engine.py`（选择、扩展、模拟、回传）、`budget.py`（额度账与 `φ`）、`tree.py`（节点与边）、`sidecar.py`（落盘）、`report.py`（报告）、`readings.py`（计划 6.6 的七项读数）、`llm_guard.py`（模型调用护栏）、`journal.py`（选择与扩展事件）、`panel_source.py`（因子 artifact 到回测面板的转接）、`viewer/`（服务端与页面）、`runner.py`（装配）。策略结构与回测仍由 `strategy/` 下原有模块承担。
 
 ### 初版方案的代码锚点
 
