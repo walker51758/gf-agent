@@ -93,9 +93,9 @@ def _run(cache, directory: Path, **kwargs):
 def _payload(directory: Path) -> dict:
     """The sidecar's own JSON, minus the run id, for field-by-field comparison.
 
-    ``run_id`` is minted per invocation (twice per invocation, in fact) and is
-    not part of what the tree says, so two runs that should agree are compared
-    through this rather than through the file bytes.
+    ``run_id`` is minted per invocation and is not part of what the tree says,
+    so two runs that should agree are compared through this rather than through
+    the file bytes.
     """
 
     raw = json.loads(sidecar_path(directory).read_text(encoding="utf-8"))

@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from rdagent.scenarios.gf_quant.strategy.candidate import CompositionSpec, GatingSpec, SignalSpec
@@ -823,3 +824,75 @@ def test_the_write_back_reaches_the_markdown_beside_the_json(tmp_path: Path) -> 
     assert "## Intuition write-back" in markdown
     assert "written `int-a`: best Q 0.44" in markdown
     assert "skipped `int-b`" in markdown
+
+
+# ---- one run, one id ---------------------------------------------------------
+#
+# The run id is the key "this round's intuitions" is read back by: cross-round
+# novelty queries the table for rows of the current run.  It used to be minted
+# twice -- once before the agent chain was built, once before the loop -- so the
+# chain wrote its rows under an id no file ever carried, and that filter found
+# nothing.
+
+
+def test_the_table_and_the_sidecar_name_the_same_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rows this run writes carry the id the sidecar records, character for character.
+
+    The source is a stand-in for the four-agent chain, but it is reached through
+    the production seam -- ``build_agent_proposal_source``, which the run calls
+    with the id it is about to use -- and it writes a real row into a real
+    ``IntuitionMemory``.  That is exactly the join the defect broke: whichever id
+    the builder is handed has to be the id the sidecar ends up holding.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search import runner as runner_module
+    from rdagent.scenarios.gf_quant.strategy.search.data_cache import synthetic_cache
+    from rdagent.scenarios.gf_quant.strategy.search.novelty import IntuitionMemory
+    from rdagent.scenarios.gf_quant.strategy.search.sidecar import sidecar_path
+
+    memory = IntuitionMemory(tmp_path / "intuitions.sqlite")
+    handed: list[str] = []
+
+    class _Source:
+        """Enough of a proposal source to let the loop open and close with no roots."""
+
+        def produce_round(self) -> SimpleNamespace:
+            return SimpleNamespace(selected=(), error="")
+
+        def seed_roots(self, count: int) -> list:
+            return []
+
+        def expand(self, node: object, k: int) -> list:
+            return []
+
+    def _builder(**kwargs: object):
+        handed.append(str(kwargs["run_id"]))
+        memory.record(_intuition(INTUITION_A), run_id=str(kwargs["run_id"]))
+        return _Source(), []
+
+    monkeypatch.setattr(runner_module, "build_agent_proposal_source", _builder)
+    cache = synthetic_cache(
+        tmp_path / "cache",
+        symbols=tuple(f"S{index:03d}.XSHE" for index in range(8)),
+        dates=pd.bdate_range("2021-01-04", "2022-12-30"),
+        seed=5,
+    )
+    run = runner_module.run_search(
+        cache=cache,
+        sidecar_dir=tmp_path / "run",
+        evaluation_start="2021-01-04",
+        evaluation_end="2022-12-30",
+        continue_existing=False,
+        auto_wire_proposals=False,
+        agent_chain=True,
+        agent_backend=object(),
+        journal_enabled=False,
+    )
+
+    assert handed, "the patched builder has to be the one the run called"
+    rows = memory.rows()
+    assert len(rows) == 1
+    state = load_state(sidecar_path(tmp_path / "run"))
+    assert rows[0]["run_id"] == handed[0]
+    assert rows[0]["run_id"] == state.run_id, "the table must be filterable by the sidecar's id"
+    assert rows[0]["run_id"] == run.run_id

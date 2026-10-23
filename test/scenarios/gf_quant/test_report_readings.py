@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -247,7 +248,7 @@ def _report(tmp_path: Path, **overrides: Any) -> dict[str, Any]:
     state = _sidecar(tmp_path)
     kwargs: dict[str, Any] = {
         "journal_events": read_events(_journal(tmp_path)),
-        "intuition_round": {"generated": 5, "duplicates": 1},
+        "intuition_round": {"generated": 5, "duplicates": 1, "first_pass_duplicates": 3},
     }
     kwargs.update(overrides)
     return build_report(state, **kwargs)
@@ -370,16 +371,76 @@ def test_a_tree_without_intuition_reports_no_coverage_rather_than_zero(tmp_path:
 # ---- 查重拒绝率 / 额度效率 ---------------------------------------------------
 
 
-def test_the_duplicate_rate_comes_from_this_runs_round(tmp_path: Path) -> None:
+def test_the_duplicate_rate_carries_both_the_first_pass_and_the_final_count(tmp_path: Path) -> None:
+    """The value is the final count; the basis has to name both numbers.
+
+    "3 of 5 refused, 1 still refused after its rewrite" and "1 of 5 refused" are
+    different stories about the same five drafts: the first says the gate had a
+    lot to block and the rewrite rescued two of them, the second says the round
+    was already novel.  The reading prints the one it divides by and the one that
+    puts it in context.
+    """
+
     reading = _report(tmp_path)["readings"]["duplicate_rejection_rate"]
     assert reading["value"] == pytest.approx(0.2)
-    assert "1/5 drafts" in reading["basis"]
+    assert "3/5 judged duplicate on the first pass" in reading["basis"]
+    assert "1 still duplicate after the rewrite" in reading["basis"]
 
 
 def test_a_round_that_reported_no_counts_is_null_not_zero(tmp_path: Path) -> None:
     readings = _report(tmp_path, intuition_round=None)["readings"]
     assert readings["duplicate_rejection_rate"]["value"] is None
     assert "no intuition round" in readings["duplicate_rejection_rate"]["reason"]
+
+
+def test_a_source_that_does_not_report_the_first_pass_says_so(tmp_path: Path) -> None:
+    """The final count alone is still a reading; the missing context is named, not defaulted."""
+
+    reading = _report(tmp_path, intuition_round={"generated": 5, "duplicates": 1})["readings"][
+        "duplicate_rejection_rate"
+    ]
+    assert reading["value"] == pytest.approx(0.2)
+    assert "did not report" in reading["basis"]
+
+
+def test_the_first_pass_count_comes_from_the_rounds_own_record() -> None:
+    """Four of five drafts were refused first time: two rewrites came back, two were dropped.
+
+    The round stores rewrites that produced a draft and the slots that finally
+    failed, not the first-pass count itself.  A dropped slot still carrying
+    ``rewritten=False`` never got a rewrite, so it is a first-pass refusal; one
+    carrying ``rewritten=True`` failed the *second* judgement and is already
+    counted among the rewrites -- adding it again would report five refusals out
+    of five drafts with only four ever refused.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.runner import _round_tally
+
+    drafts = tuple(SimpleNamespace(intuition_id=f"d{index}") for index in range(5))
+    rejected = (
+        SimpleNamespace(intuition_id="r1", rewritten=False),
+        SimpleNamespace(intuition_id="r2", rewritten=False),
+        SimpleNamespace(intuition_id="r3", rewritten=True),
+    )
+    round_result = SimpleNamespace(drafts=drafts, rejected=rejected, rewrite_attempts=2)
+
+    tally = _round_tally(SimpleNamespace(log=SimpleNamespace(root_round=round_result)))
+
+    assert tally == {"generated": 5, "duplicates": 3, "first_pass_duplicates": 4}
+
+
+def test_a_first_pass_count_that_cannot_be_reconciled_is_left_out() -> None:
+    """Seven refusals out of five drafts is not a number; the reading then says it lacks context."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.runner import _round_tally
+
+    drafts = tuple(SimpleNamespace(intuition_id=f"d{index}") for index in range(5))
+    rejected = tuple(SimpleNamespace(intuition_id=f"r{index}", rewritten=False) for index in range(3))
+    round_result = SimpleNamespace(drafts=drafts, rejected=rejected, rewrite_attempts=4)
+
+    tally = _round_tally(SimpleNamespace(log=SimpleNamespace(root_round=round_result)))
+
+    assert tally == {"generated": 5, "duplicates": 3}
 
 
 def test_credit_efficiency_uses_this_runs_spend_from_the_journal(tmp_path: Path) -> None:

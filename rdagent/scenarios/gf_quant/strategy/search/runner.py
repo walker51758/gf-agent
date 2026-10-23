@@ -913,6 +913,13 @@ def run_search(
             evaluation_start=effective_start,
             evaluation_end=effective_end,
         )
+    # The run's one identity.  Minted here, before anything that records it,
+    # because two things carry it and they have to agree: the rows the agent
+    # chain writes into the intuition table, and the sidecar/journal this run
+    # leaves behind.  "This round's intuitions" is read back as a filter on
+    # ``run_id``, and it used to be unreadable -- the chain was handed the id
+    # minted here and the sidecar got a second one minted below, so the table was
+    # stamped with an id no file ever named.
     run_id = f"search_{uuid.uuid4().hex[:12]}"
     if proposals is None:
         if agent_chain:
@@ -997,7 +1004,6 @@ def run_search(
         target.replace(parked)
         notes.append(f"parked the previous sidecar at {parked.name}")
     root = root_node()
-    run_id = f"search_{uuid.uuid4().hex[:12]}"
 
     engine = SearchEngine(
         evaluate=evaluate,
@@ -1313,13 +1319,17 @@ def _agent_calls(proposals: Any, name: str) -> int:
 
 
 def _round_tally(proposals: Any) -> dict[str, int] | None:
-    """How many intuitions this run generated, and how many stayed duplicate.
+    """How many intuitions this run generated, and how they fared at the gate.
 
-    The numbers are the proposal source's own record of the round -- the drafts
-    it asked for and the slots that were still duplicates after their one
-    rewrite.  ``None`` when the source kept no round (the declared panels have no
-    novelty gate to report), which the reading prints as "not measured" rather
-    than as a rejection rate of zero.
+    ``duplicates`` is the number that *stay* duplicate after their one rewrite --
+    the reading's main figure.  ``first_pass_duplicates`` is how many the gate
+    rejected before any rewrite existed; the two answer different questions (how
+    good the proposals are, and how much the gate had to block), so both are
+    reported and neither is derived from the other.
+
+    ``None`` when the source kept no round (the declared panels have no novelty
+    gate to report), which the reading prints as "not measured" rather than as a
+    rejection rate of zero.
     """
 
     log = _agent_log(proposals)
@@ -1330,7 +1340,38 @@ def _round_tally(proposals: Any) -> dict[str, int] | None:
     rejected = getattr(round_result, "rejected", None)
     if drafts is None or rejected is None:
         return None
-    return {"generated": len(drafts), "duplicates": len(rejected)}
+    tally = {"generated": len(drafts), "duplicates": len(rejected)}
+    first_pass = _first_pass_duplicates(round_result)
+    if first_pass is not None:
+        tally["first_pass_duplicates"] = first_pass
+    return tally
+
+
+def _first_pass_duplicates(round_result: Any) -> int | None:
+    """How many drafts the gate called duplicate before any rewrite.
+
+    Counted from the round's own record rather than asked of it: every slot the
+    first judgement rejected either came back as a rewrite (``rewrite_attempts``
+    counts the ones that produced a draft) or was dropped where it stood
+    (``rejected`` entries still carrying ``rewritten=False``).  ``rejected``
+    alone is the number that *stay* duplicate, which is the other figure and not
+    this one.
+
+    ``None`` when the counts do not reconcile -- a round that claims a rewrite it
+    did not record, or a first-pass count above the number of drafts it started
+    from -- because a figure that contradicts the round is worse than no figure.
+    """
+
+    rewrites = getattr(round_result, "rewrite_attempts", None)
+    rejected = getattr(round_result, "rejected", None)
+    drafts = getattr(round_result, "drafts", None)
+    if rewrites is None or rejected is None or drafts is None:
+        return None
+    dropped_without_rewrite = sum(1 for item in rejected if not getattr(item, "rewritten", False))
+    first_pass = int(rewrites) + dropped_without_rewrite
+    if not 0 <= first_pass <= len(drafts):
+        return None
+    return first_pass
 
 
 def _write_branch_results(report: Mapping[str, Any], proposals: Any) -> dict[str, Any]:

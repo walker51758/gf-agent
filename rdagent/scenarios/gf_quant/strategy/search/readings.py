@@ -316,6 +316,17 @@ def _mechanism_coverage(nodes: Mapping[str, TreeNode]) -> dict[str, Any]:
 
 
 def _duplicate_rate(intuition_round: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The share of this round's drafts the novelty gate refused.
+
+    The value is the share that *stay* duplicate after the one rewrite, because
+    that is the figure the round paid for: a slot the gate turned into a
+    different mechanism is not a loss.  The basis also carries how many the gate
+    called duplicate on the first pass, when the source reported it, because the
+    two numbers answer different questions -- the first says how good the
+    proposals are, the second says how much there was to block -- and a reader
+    comparing rounds needs both to tell "better ideas" from "looser gate".
+    """
+
     if intuition_round is None:
         return {
             "value": None,
@@ -341,12 +352,20 @@ def _duplicate_rate(intuition_round: Mapping[str, Any] | None) -> dict[str, Any]
             "basis": f"{duplicates} duplicate(s) of {generated} generated",
             "reason": "the round generated no intuition, so the rejection rate is undefined",
         }
+    first_pass = intuition_round.get("first_pass_duplicates")
+    if first_pass is None:
+        detail = (
+            f"{duplicates}/{generated} drafts stayed duplicate after their rewrite; the source "
+            "did not report how many were judged duplicate on the first pass"
+        )
+    else:
+        detail = (
+            f"{int(first_pass)}/{generated} judged duplicate on the first pass, "
+            f"{duplicates} still duplicate after the rewrite"
+        )
     return {
         "value": duplicates / generated,
-        "basis": (
-            f"{duplicates}/{generated} drafts stayed duplicate after their rewrite "
-            f"(this run's root round)"
-        ),
+        "basis": f"{detail} (this run's root round)",
         "reason": None,
     }
 
