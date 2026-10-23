@@ -1246,6 +1246,9 @@ def run_search(
             # no guard was installed.
             llm=None if llm_guard is None else llm_guard.as_payload(),
             llm_reason=llm_guard_reason,
+            # The arm the engine was actually built with, not a constant: the
+            # report's job is to say which of the two runs on disk this was.
+            widen_cap=widen_cap,
         )
         # Plan 7.5, before the file is rendered: the intuition table and the
         # report are two statements about one run, and a back-fill done after the

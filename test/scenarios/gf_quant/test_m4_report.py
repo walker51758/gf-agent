@@ -999,3 +999,94 @@ def test_the_report_reads_every_counter_the_guard_actually_emits(tmp_path: Path)
     assert section["cache_path"] is None, "a guard built without a cache directory has no file"
     assert section["reconciles"] is True
 
+
+# ---- the arm this round ran ---------------------------------------------------
+
+
+def _arm_journal(tmp_path: Path, *, widen_hops: int = 0, refusals: int = 0) -> list[dict]:
+    """This run's journal, with the widening rows the engine writes.
+
+    Written through ``EventJournal`` rather than hand-shaped: a select row gets
+    its ``chosen_category`` from the winner's own ``category``, which is the same
+    derivation a live run performs, so a fixture that wrote the field itself
+    would prove less than it looks.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.journal import (
+        EVENT_SKIP,
+        SKIP_WIDEN_REFUSED,
+        EventJournal,
+        journal_path,
+        read_events,
+    )
+
+    journal = EventJournal(journal_path(tmp_path), run_id="run-m4")
+    widen = {
+        "child_id": "widen:root/a",
+        "label": "widen:root/a",
+        "depth": 2,
+        "own_q": 0.10,
+        "q_norm": 0.0,
+        "prior": 0.25,
+        "bonus": 0.0,
+        "score": 0.0,
+        "terminal": False,
+        "category": "widen",
+    }
+    for _ in range(widen_hops):
+        journal.emit_select(
+            parent_id="root/a",
+            chosen_label="widen:root/a",
+            candidates=[widen],
+            chosen=widen,
+            margin=0.0,
+        )
+    for _ in range(refusals):
+        journal.emit(EVENT_SKIP, node_id="root/a", reason=SKIP_WIDEN_REFUSED, failures=2)
+    journal.close()
+    return read_events(journal_path(tmp_path))
+
+
+def test_the_arm_section_counts_the_widening_this_run_actually_did(tmp_path: Path) -> None:
+    events = _arm_journal(tmp_path, widen_hops=2, refusals=1)
+    report = build_report(_sidecar(tmp_path), journal_events=events, widen_cap=1)
+    arm = report["arm"]
+
+    assert arm["widen_cap"] == 1
+    assert arm["widen_decisions"] == 2
+    assert arm["widen_refusals"] == 1
+    assert arm["reason"] is None
+
+    markdown = render_markdown(report)
+    assert "## Arm" in markdown
+    assert "widen cap: 1 extra batch(es) per internal node" in markdown
+    assert "bought another batch: 2" in markdown
+    assert "withdrawn after repeated failure: 1" in markdown
+
+
+def test_an_arm_that_never_widened_reports_zero_and_not_a_gap(tmp_path: Path) -> None:
+    """With a journal present, "no widening happened" is a measurement and prints 0."""
+
+    events = _arm_journal(tmp_path)
+    arm = build_report(_sidecar(tmp_path), journal_events=events, widen_cap=0)["arm"]
+
+    assert arm["widen_cap"] == 0, "the cap comes from the run-level argument"
+    assert arm["widen_decisions"] == 0
+    assert arm["widen_decisions"] is not None, "nothing widened; that is not the same as no count"
+    assert arm["widen_refusals"] == 0
+    assert arm["reason"] is None
+
+
+def test_an_arm_without_a_journal_names_the_numbers_it_cannot_give(tmp_path: Path) -> None:
+    arm = build_report(_sidecar(tmp_path), journal_events=None, widen_cap=1)["arm"]
+
+    assert arm["widen_cap"] == 1
+    assert arm["widen_decisions"] is None
+    assert arm["widen_refusals"] is None
+    assert "journal" in arm["reason"]
+
+    unnamed = build_report(_sidecar(tmp_path))["arm"]
+    assert unnamed["widen_cap"] is None
+    assert "widen_cap was not given" in unnamed["reason"]
+    assert "widen cap: not recorded" in render_markdown(build_report(_sidecar(tmp_path)))
+

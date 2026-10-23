@@ -46,7 +46,13 @@ from typing import Any, Mapping, Sequence
 
 from rdagent.scenarios.gf_quant.strategy.candidate import SignalSpec
 from rdagent.scenarios.gf_quant.strategy.search.intuition_reading import intuition_source
-from rdagent.scenarios.gf_quant.strategy.search.readings import build_readings
+from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    CANDIDATE_WIDEN,
+    EVENT_SELECT,
+    EVENT_SKIP,
+    SKIP_WIDEN_REFUSED,
+)
+from rdagent.scenarios.gf_quant.strategy.search.readings import build_readings, chosen_category
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import SidecarState
 from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode
 
@@ -401,6 +407,69 @@ def _llm_section(
     return section
 
 
+def _arm_section(
+    journal_events: Sequence[Mapping[str, Any]] | None,
+    widen_cap: int | None,
+    run_id: str = "",
+) -> dict[str, Any]:
+    """Which arm this round ran, and what the widening actually did.
+
+    ``widen_cap`` is the value the engine was built with -- the run-level
+    argument, not a constant and not something re-derived from the tree.  The two
+    counts come off this run's journal, the only record a widening attempt
+    leaves: a batch request that won writes a ``select`` event whose winner is
+    categorised ``widen``, and one withdrawn after repeated failure writes a
+    ``skip`` event whose reason is ``widen_refused``.
+
+    This sits beside the readings, not inside them.  The seven readings are
+    stated in the plan's terms and none of them changes when the second arm is
+    switched on, so folding the arm into them would move numbers that are meant
+    to compare across rounds.
+
+    A missing source gives ``null`` and a reason, never a zero: "this round never
+    bought a batch" and "nobody counted" are different findings, and only the
+    first is a zero.
+    """
+
+    reasons: list[str] = []
+    cap: int | None = None
+    if widen_cap is None:
+        reasons.append("widen_cap was not given: no run-level value reached the report")
+    else:
+        cap = int(widen_cap)
+
+    decisions: int | None = None
+    refusals: int | None = None
+    if journal_events is None:
+        reasons.append(
+            "no journal was supplied: the widening a run did is recorded nowhere else, so "
+            "neither count can be made"
+        )
+    else:
+        events = [
+            event
+            for event in journal_events
+            if not run_id or str(event.get("run_id", "")) == run_id
+        ]
+        decisions = sum(
+            1
+            for event in events
+            if str(event.get("event", "")) == EVENT_SELECT and chosen_category(event) == CANDIDATE_WIDEN
+        )
+        refusals = sum(
+            1
+            for event in events
+            if str(event.get("event", "")) == EVENT_SKIP
+            and str(event.get("reason") or "") == SKIP_WIDEN_REFUSED
+        )
+    return {
+        "widen_cap": cap,
+        "widen_decisions": decisions,
+        "widen_refusals": refusals,
+        "reason": "; ".join(reasons) or None,
+    }
+
+
 def build_report(
     state: SidecarState,
     *,
@@ -410,16 +479,17 @@ def build_report(
     intuition_round: Mapping[str, Any] | None = None,
     llm: Mapping[str, Any] | None = None,
     llm_reason: str = "",
+    widen_cap: int | None = None,
 ) -> dict[str, Any]:
     """Group every leaf under its branch, rank the readable ones, keep the rest.
 
     ``run_frequency`` is only the fallback label for a node that never named its
     own cadence; a node that chose one reports what it chose.
 
-    ``journal_events``, ``cache_root``, ``intuition_round`` and ``llm`` feed the
-    sections the sidecar cannot answer (the readings, the data coverage and the
-    model calls).  Each is optional, and each says in its own section what it
-    would have needed when it is absent.
+    ``journal_events``, ``cache_root``, ``intuition_round``, ``llm`` and
+    ``widen_cap`` feed the sections the sidecar cannot answer (the readings, the
+    data coverage, the model calls and the arm).  Each is optional, and each says
+    in its own section what it would have needed when it is absent.
     """
 
     nodes = state.nodes
@@ -515,6 +585,7 @@ def build_report(
         "readings": readings,
         "data_coverage": _data_coverage(cache_root),
         "llm": _llm_section(llm, llm_reason),
+        "arm": _arm_section(journal_events, widen_cap, state.run_id),
         # Filled in by the run after the report is assembled, because it needs the
         # novelty memory handle and the writing happens against a live table.  The
         # key is present as ``None`` when nobody attempted it, so a reader can
@@ -836,6 +907,36 @@ def _llm_lines(llm: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _arm_lines(arm: Mapping[str, Any]) -> list[str]:
+    """The arm and its two counts, printed even when nothing was counted."""
+
+    if not arm:
+        return []
+    lines = ["## Arm", ""]
+    cap = arm.get("widen_cap")
+    lines.append(
+        "- widen cap: not recorded"
+        if cap is None
+        else f"- widen cap: {cap} extra batch(es) per internal node (0 is the plan's leaf-only rule)"
+    )
+    decisions = arm.get("widen_decisions")
+    lines.append(
+        "- hops that bought another batch: not counted"
+        if decisions is None
+        else f"- hops that bought another batch: {decisions}"
+    )
+    refusals = arm.get("widen_refusals")
+    lines.append(
+        "- widening withdrawn after repeated failure: not counted"
+        if refusals is None
+        else f"- widening withdrawn after repeated failure: {refusals}"
+    )
+    if arm.get("reason"):
+        lines.append(f"- note: {arm['reason']}")
+    lines.append("")
+    return lines
+
+
 def _writeback_lines(writeback: Mapping[str, Any]) -> list[str]:
     """What the run wrote back into the intuition table, and what it did not.
 
@@ -899,6 +1000,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.extend(_reading_lines(report.get("readings") or {}))
     lines.extend(_coverage_lines(report.get("data_coverage") or {}))
     lines.extend(_llm_lines(report.get("llm") or {}))
+    lines.extend(_arm_lines(report.get("arm") or {}))
     lines.extend(_writeback_lines(report.get("intuition_writeback") or {}))
 
     for branch_index, branch in enumerate(report.get("branches") or (), start=1):

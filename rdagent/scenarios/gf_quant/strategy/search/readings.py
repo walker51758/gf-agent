@@ -88,6 +88,24 @@ def build_readings(
 # ---- the selection journal --------------------------------------------------
 
 
+def chosen_category(event: Mapping[str, Any]) -> str:
+    """Which kind of candidate the hop took, as the event records it.
+
+    ``chosen_category`` is the event's own answer; the winner's entry is the
+    fallback for a journal written before that field existed.  Two readers count
+    the widen hops -- the decision rate, which leaves them out, and the report's
+    arm section, which reports how many there were -- and they have to count the
+    same events, so the rule lives here once.
+    """
+
+    chosen = event.get("chosen")
+    return str(
+        event.get("chosen_category")
+        or (chosen.get("category") if isinstance(chosen, Mapping) else "")
+        or ""
+    )
+
+
 def _decisions(
     events: Sequence[Mapping[str, Any]],
     run_id: str,
@@ -122,9 +140,7 @@ def _decisions(
             # "no children" from "no reachable child", but no child was chosen.
             skipped["refused"] += 1
             continue
-        # ``chosen_category`` is the event's own answer; the winner's entry is the
-        # fallback for a journal written before the field existed.
-        if str(event.get("chosen_category") or chosen.get("category") or "") == CANDIDATE_WIDEN:
+        if chosen_category(event) == CANDIDATE_WIDEN:
             skipped["widen"] += 1
             continue
         if event.get("candidates_truncated"):
