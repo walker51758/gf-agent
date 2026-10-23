@@ -1,0 +1,429 @@
+"""The seven readings plan 6.6 asks every round's report to carry.
+
+They exist because the search is otherwise a black box: a tree that found nothing
+and a tree that was never able to look produce the same empty ranking.  Each of
+these numbers separates those two cases, and each one is computed from what this
+run actually recorded -- the sidecar's nodes, the journal's selection events and
+the root round's duplicate verdicts -- never from a constant.
+
+Every reading is a dictionary of three keys:
+
+* ``value`` -- the number, or ``None`` when this run cannot support it;
+* ``basis`` -- how it was computed, in the definition's own terms: how many
+  decisions, which nodes, which arithmetic.  A ratio always names its numerator
+  and denominator, so a 100% built on one sample cannot be read as a stable one;
+* ``reason`` -- present only when ``value`` is ``None``: what was missing.
+
+Nothing is defaulted and nothing is clamped.  A denominator of zero produces
+``None`` and a reason rather than a 0, because a 0 reads as "measured, and the
+answer was none" -- which for the decision rate would mean "the walk never took
+the better child", the opposite of "the walk never had a choice".
+
+Two of the readings have a definition with a sharp edge, and the edge is decided
+here once:
+
+* a *decision* is a hop where a child was actually taken.  The journal also emits
+  ``select`` events for hops that were refused (every sibling terminal or already
+  tried); those are not choices between siblings and cannot be counted either
+  way;
+* the siblings that *participate* in a comparison are the ones that could be
+  taken, i.e. the non-terminal children.  A terminal child is not compared with
+  -- the engine skips it and its ``margin`` does too -- so a decision whose only
+  unmeasured sibling is terminal is still a decision.
+"""
+
+from __future__ import annotations
+
+import statistics
+from typing import Any, Mapping, Sequence
+
+from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    EVENT_RUN_END,
+    EVENT_SELECT,
+)
+from rdagent.scenarios.gf_quant.strategy.search.sidecar import SidecarState
+from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode
+
+#: Plan 6.6: an expansion "bought" something when the child's own Q beats the
+#: parent's by more than this.  The margin is the plan's number, not a choice
+#: made here -- a strict inequality, so a child that merely matched its parent
+#: does not count as an improvement.
+IMPROVEMENT_MARGIN = 0.005
+
+
+def build_readings(
+    state: SidecarState,
+    *,
+    branches: Sequence[Mapping[str, Any]],
+    journal_events: Sequence[Mapping[str, Any]] | None = None,
+    intuition_round: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """All seven, in the order plan 6.6 lists them.
+
+    ``branches`` is the report's own branch structure, so the gate-pass rate is
+    computed over exactly the leaves the ranking above prints -- a leaf that was
+    excluded from the ranking for having no usable reading is not in that
+    population, and this function does not re-derive the rule.
+
+    ``journal_events`` may hold several runs (the journal is appended to across a
+    continuation); only events carrying this state's ``run_id`` are read.
+    ``intuition_round`` is the root round's own tally, ``{"generated": n,
+    "duplicates": m}``; ``None`` when the run had no agent round to report.
+    """
+
+    events = tuple(journal_events or ())
+    decisions, select_total, skipped = _decisions(events, state.run_id)
+    return {
+        "q_decision_rate": _decision_rate(decisions, select_total, skipped),
+        "sibling_q_range_median": _sibling_range(decisions, select_total, skipped),
+        "improvement_rate": _improvement_rate(state.nodes),
+        "gate_pass_rate": _gate_pass_rate(branches),
+        "mechanism_coverage": _mechanism_coverage(state.nodes),
+        "duplicate_rejection_rate": _duplicate_rate(intuition_round),
+        "credit_efficiency": _credit_efficiency(state, events),
+    }
+
+
+# ---- the selection journal --------------------------------------------------
+
+
+def _decisions(
+    events: Sequence[Mapping[str, Any]],
+    run_id: str,
+) -> tuple[list[tuple[float, list[float]]], int, dict[str, int]]:
+    """Every hop this run took, as (chosen own Q, every participant's own Q).
+
+    The third return value counts what was excluded and why, so the basis string
+    can say "17 of 24 select events" instead of implying the journal held 17.
+    """
+
+    decisions: list[tuple[float, list[float]]] = []
+    total = 0
+    skipped = {"refused": 0, "single_sibling": 0, "missing_q": 0, "truncated": 0}
+    for event in events:
+        if str(event.get("event", "")) != EVENT_SELECT:
+            continue
+        if run_id and str(event.get("run_id", "")) != run_id:
+            continue
+        total += 1
+        chosen = event.get("chosen")
+        if not isinstance(chosen, Mapping):
+            # A hop that was refused: the journal records it so a reader can tell
+            # "no children" from "no reachable child", but no child was chosen.
+            skipped["refused"] += 1
+            continue
+        if event.get("candidates_truncated"):
+            # The event carries a slice of the siblings.  A rate computed on a
+            # slice would call the best of a listed subset "the best sibling".
+            skipped["truncated"] += 1
+            continue
+        candidates = [item for item in event.get("candidates") or () if isinstance(item, Mapping)]
+        participating = [item for item in candidates if not item.get("terminal")]
+        if len(participating) < 2:
+            skipped["single_sibling"] += 1
+            continue
+        own_qs = [item.get("own_q") for item in participating]
+        if any(value is None for value in own_qs):
+            skipped["missing_q"] += 1
+            continue
+        values = [float(value) for value in own_qs]
+        chosen_q = chosen.get("own_q")
+        if chosen_q is None or float(chosen_q) not in values:
+            # The taken child carries no reading, or is not one of the siblings
+            # that were compared (a terminal child, or a journal that disagrees
+            # with the tree).  Either way there is no comparison to score, and
+            # counting it as a loss would invent one.
+            skipped["missing_q"] += 1
+            continue
+        decisions.append((float(chosen_q), values))
+    return decisions, total, skipped
+
+
+def _exclusion_note(skipped: Mapping[str, int]) -> str:
+    labels = (
+        ("refused", "refused hop(s) with no live child"),
+        ("single_sibling", "hop(s) with a single live sibling"),
+        ("missing_q", "hop(s) with an unmeasured sibling"),
+        ("truncated", "hop(s) with a truncated candidate list"),
+    )
+    parts = [f"{skipped[key]} {label}" for key, label in labels if skipped.get(key)]
+    return "; excluded: " + ", ".join(parts) if parts else ""
+
+
+def _no_decisions(
+    total: int,
+    skipped: Mapping[str, int],
+    consequence: str,
+) -> tuple[str, str]:
+    """The basis and the reason for "this run made no decision to read".
+
+    Two different situations produce it and they are not interchangeable: a
+    journal with no select event at all (not supplied, or a run that never
+    descended a fork), and a journal whose every hop failed to compare two
+    measured siblings.  The basis says which.
+    """
+
+    if total == 0:
+        return (
+            "0 select events in this run",
+            "the journal holds no select event for this run -- it was not supplied, or the "
+            "run never descended a fork -- so " + consequence,
+        )
+    return (
+        f"0 of {total} select events in this run were decisions" + _exclusion_note(skipped),
+        "no hop in this run compared two or more measured siblings, so " + consequence,
+    )
+
+
+def _decision_rate(
+    decisions: Sequence[tuple[float, list[float]]],
+    total: int,
+    skipped: Mapping[str, int],
+) -> dict[str, Any]:
+    if not decisions:
+        basis, reason = _no_decisions(
+            total, skipped, "the share of decisions that took the better child cannot be stated"
+        )
+        return {"value": None, "basis": basis, "reason": reason}
+    wins = 0
+    for chosen_q, sibling_qs in decisions:
+        # One copy of the winner's own value comes out, not every copy: a sibling
+        # that happens to hold the same Q is a tie with the winner and has to
+        # make the comparison fail.
+        others = list(sibling_qs)
+        others.remove(chosen_q)
+        if all(chosen_q > other for other in others):
+            wins += 1
+    return {
+        "value": wins / len(decisions),
+        "basis": (
+            f"{wins}/{len(decisions)} decisions where the taken child's own Q was strictly "
+            f"above every sibling's ({len(decisions)} of {total} select events in this run)"
+            + _exclusion_note(skipped)
+        ),
+        "reason": None,
+    }
+
+
+def _sibling_range(
+    decisions: Sequence[tuple[float, list[float]]],
+    total: int,
+    skipped: Mapping[str, int],
+) -> dict[str, Any]:
+    if not decisions:
+        basis, reason = _no_decisions(
+            total, skipped, "the spread of a set that was never compared is not a measurement"
+        )
+        return {"value": None, "basis": basis, "reason": reason}
+    ranges = [max(sibling_qs) - min(sibling_qs) for _chosen_q, sibling_qs in decisions]
+    return {
+        "value": float(statistics.median(ranges)),
+        "basis": (
+            f"median of {len(ranges)} sibling spread(s) (max own Q minus min own Q per "
+            f"decision, across {total} select events)"
+            + _exclusion_note(skipped)
+        ),
+        "reason": None,
+    }
+
+
+# ---- the tree ---------------------------------------------------------------
+
+
+def _improvement_rate(nodes: Mapping[str, TreeNode]) -> dict[str, Any]:
+    pairs = 0
+    improved = 0
+    for node in nodes.values():
+        parent = nodes.get(node.parent) if node.parent is not None else None
+        if parent is None:
+            continue
+        if node.own_q is None or parent.own_q is None:
+            continue
+        pairs += 1
+        if float(node.own_q) - float(parent.own_q) > IMPROVEMENT_MARGIN:
+            improved += 1
+    if not pairs:
+        return {
+            "value": None,
+            "basis": "0 parent/child pairs carry an own Q on both ends",
+            "reason": (
+                "no edge in the tree has a measured reading at both ends, so no expansion "
+                "can be said to have gained or lost anything"
+            ),
+        }
+    return {
+        "value": improved / pairs,
+        "basis": (
+            f"{improved}/{pairs} parent/child pairs where the child's own Q beat the "
+            f"parent's by more than {IMPROVEMENT_MARGIN}"
+        ),
+        "reason": None,
+    }
+
+
+def _gate_pass_rate(branches: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    ranked = [leaf for branch in branches for leaf in branch.get("leaves") or ()]
+    if not ranked:
+        return {
+            "value": None,
+            "basis": "0 leaves took a place in any branch's ranking",
+            "reason": (
+                "no leaf had a usable reading, so there is no ranked population to pass "
+                "the strategy gate over"
+            ),
+        }
+    passed = sum(1 for leaf in ranked if leaf.get("gate_passed"))
+    return {
+        "value": passed / len(ranked),
+        "basis": (
+            f"{passed}/{len(ranked)} ranked leaves passed the strategy gate "
+            f"(across {len(branches)} branch(es); unranked leaves are not in this population)"
+        ),
+        "reason": None,
+    }
+
+
+def _mechanism_coverage(nodes: Mapping[str, TreeNode]) -> dict[str, Any]:
+    tags: set[str] = set()
+    carriers = 0
+    for node in nodes.values():
+        intuition = node.intuition if isinstance(node.intuition, Mapping) else {}
+        mechanism_tags = intuition.get("mechanism_tags") or ()
+        if not mechanism_tags:
+            continue
+        carriers += 1
+        tags.update(str(tag) for tag in mechanism_tags if str(tag))
+    if not carriers:
+        return {
+            "value": None,
+            "basis": "0 nodes carry an intuition record",
+            "reason": (
+                "this tree carries no intuition, so the label count would say 'the run "
+                "covered no mechanism' when the truth is 'the run had no intuition at all'"
+            ),
+        }
+    return {
+        "value": len(tags),
+        "basis": (
+            f"{len(tags)} distinct mechanism tag(s) across the intuition records of "
+            f"{carriers} node(s)"
+        ),
+        "reason": None,
+    }
+
+
+# ---- the round and the budget ----------------------------------------------
+
+
+def _duplicate_rate(intuition_round: Mapping[str, Any] | None) -> dict[str, Any]:
+    if intuition_round is None:
+        return {
+            "value": None,
+            "basis": "no root round reported for this run",
+            "reason": (
+                "the proposal source ran no intuition round (no model backend, or the "
+                "declared panels), so there was nothing to judge as a duplicate"
+            ),
+        }
+    generated = intuition_round.get("generated")
+    duplicates = intuition_round.get("duplicates")
+    if generated is None or duplicates is None:
+        return {
+            "value": None,
+            "basis": f"round tally incomplete: generated={generated!r}, duplicates={duplicates!r}",
+            "reason": "the round did not report both counts, so the ratio has no denominator",
+        }
+    generated = int(generated)
+    duplicates = int(duplicates)
+    if generated <= 0:
+        return {
+            "value": None,
+            "basis": f"{duplicates} duplicate(s) of {generated} generated",
+            "reason": "the round generated no intuition, so the rejection rate is undefined",
+        }
+    return {
+        "value": duplicates / generated,
+        "basis": (
+            f"{duplicates}/{generated} drafts stayed duplicate after their rewrite "
+            f"(this run's root round)"
+        ),
+        "reason": None,
+    }
+
+
+def _run_spend(
+    state: SidecarState,
+    events: Sequence[Mapping[str, Any]],
+) -> tuple[int | None, str]:
+    """What this run spent, and where the number came from.
+
+    The sidecar's ``credits_spent_total`` is cumulative across a continuation
+    (runs accumulate, the budget restarts), so it is only this run's spend when
+    the file holds a single finished run.  The journal's ``run_end`` event carries
+    the ledger of the run that wrote it, which is the number the definition wants;
+    the sidecar is the fallback and says so in the basis.
+    """
+
+    for event in events:
+        if str(event.get("event", "")) != EVENT_RUN_END:
+            continue
+        if state.run_id and str(event.get("run_id", "")) != state.run_id:
+            continue
+        credits = event.get("credits")
+        if isinstance(credits, Mapping) and credits.get("spent") is not None:
+            return int(credits["spent"]), "this run's ledger, from the journal's run_end event"
+    if int(state.runs_completed) == 1:
+        return (
+            int(state.credits_spent_total),
+            "the sidecar's spend total, which is this run's because the file holds one run",
+        )
+    return None, ""
+
+
+def _credit_efficiency(
+    state: SidecarState,
+    events: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    best: float | None = None
+    measured = 0
+    for node in state.nodes.values():
+        if node.own_q is None or not node.measurement_valid:
+            continue
+        measured += 1
+        value = float(node.own_q)
+        if best is None or value > best:
+            best = value
+    if best is None:
+        return {
+            "value": None,
+            "basis": "0 nodes carry a usable own Q",
+            "reason": (
+                "the run never produced a reading that may be read, so there is no best "
+                "own Q to divide by its spend"
+            ),
+        }
+    spent, source = _run_spend(state, events)
+    if spent is None:
+        return {
+            "value": None,
+            "basis": f"best own Q {best} over {measured} measured node(s); spend unknown",
+            "reason": (
+                "this run's own spend is not on record (no run_end event for it in the "
+                "journal, and the sidecar holds more than one run), so the ratio has no "
+                "denominator"
+            ),
+        }
+    if spent <= 0:
+        return {
+            "value": None,
+            "basis": f"best own Q {best} over {measured} measured node(s); 0 credits spent",
+            "reason": "a spend of zero gives the ratio no denominator",
+        }
+    return {
+        "value": best / (spent / 10.0),
+        "basis": (
+            f"best own Q {best} over {measured} measured node(s), divided by {spent}/10 "
+            f"credits; spend from {source}"
+        ),
+        "reason": None,
+    }

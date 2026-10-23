@@ -28,6 +28,13 @@ Version 2 also records the run's ``evaluation`` block: the window that was
 requested and the window the cache could actually serve.  Every number in the
 file describes the effective window, so a sidecar that only named the request
 would overstate what its Qs cover.
+
+``credit_budget`` is the run-level total the spend was measured against.  It is
+optional and nullable: files written before it existed carry no such key, and a
+caller may persist a tree without naming a budget at all.  Both read back as
+``None`` rather than as a zero, because "this file does not say" and "this file
+was allowed to spend nothing" are different facts and a report that showed 0 for
+the first would turn every old tree into an exhausted one.
 """
 
 from __future__ import annotations
@@ -60,6 +67,11 @@ class SidecarState:
     root_id: str
     runs_completed: int
     credits_spent_total: int
+    # The run-level budget ``credits_spent_total`` was spent out of.  ``None``
+    # for a file that predates the field and for a caller that persisted a tree
+    # without one; the report prints the remaining balance only when both are
+    # known, so an absent budget never reads as an exhausted one.
+    credit_budget: int | None = None
     # The window the run was *asked* for and the window it was actually scored
     # on.  They differ whenever the cache does not cover the request, and the
     # difference is the first thing to know about any number in the file: a Q
@@ -78,6 +90,7 @@ class SidecarState:
             "root_id": self.root_id,
             "runs_completed": self.runs_completed,
             "credits_spent_total": self.credits_spent_total,
+            "credit_budget": self.credit_budget,
             "evaluation": {
                 "start": self.evaluation_start,
                 "end": self.evaluation_end,
@@ -114,6 +127,24 @@ def previous_sidecar_path(path: str | Path) -> Path:
 
     target = Path(path)
     return target.with_name(target.name + SIDECAR_PREVIOUS_SUFFIX)
+
+
+def _optional_int(value: Any) -> int | None:
+    """An optional integer field: absent and null are both "not recorded".
+
+    A ``bool`` is rejected even though ``int(True)`` is ``1``: a sidecar that
+    wrote ``true`` where a budget belongs is a record of the wrong shape, and
+    reading it as one credit would hide that.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("search sidecar field must be an integer or null, not a boolean")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"search sidecar field must be an integer or null, got {value!r}") from error
 
 
 def load_state(path: str | Path) -> SidecarState | None:
@@ -157,6 +188,11 @@ def load_state(path: str | Path) -> SidecarState | None:
         root_id=str(payload.get("root_id", "root")),
         runs_completed=int(payload.get("runs_completed", 0)),
         credits_spent_total=int(payload.get("credits_spent_total", 0)),
+        # ``None`` when the key is absent (a file written before the field
+        # existed) and when it is present but null.  A present non-integer is a
+        # corrupt record and is refused here rather than carried into the report
+        # as a string that would then fail arithmetic far from the cause.
+        credit_budget=_optional_int(payload.get("credit_budget")),
         evaluation_start=str(evaluation.get("start", "")),
         evaluation_end=str(evaluation.get("end", "")),
         effective_evaluation_start=str(evaluation.get("effective_start", "")),
@@ -172,6 +208,7 @@ def write_state(
     root_id: str,
     runs_completed: int,
     credits_spent_total: int,
+    credit_budget: int | None = None,
     evaluation_start: str = "",
     evaluation_end: str = "",
     effective_evaluation_start: str = "",
@@ -188,6 +225,11 @@ def write_state(
     given, they go into the file: the effective window is not derivable later --
     the cache can be re-pulled, the request can be forgotten -- and every Q in the
     file is a statement about that window.
+
+    ``credit_budget`` is optional for the same reason, and the caller that knows
+    it must pass it: a report cannot compute the remaining balance from a spend
+    total alone, and a defaulted budget would print a balance against a number
+    nobody chose.
     """
 
     target = Path(path)
@@ -199,6 +241,7 @@ def write_state(
         root_id=root_id,
         runs_completed=runs_completed,
         credits_spent_total=credits_spent_total,
+        credit_budget=credit_budget,
         evaluation_start=evaluation_start,
         evaluation_end=evaluation_end,
         effective_evaluation_start=effective_evaluation_start,

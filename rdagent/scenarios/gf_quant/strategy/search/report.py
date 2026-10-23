@@ -1,11 +1,26 @@
 """M4's report: every leaf, under the intuition branch that produced it.
 
-The report is read from the sidecar and from nothing else.  That restriction is
-the point of the acceptance item: ``report.json``, ``run_report.md`` and the
-sidecar have to agree on node ids, metrics and credits, and two views built from
-one file cannot disagree the way two independently assembled views can.  A
-finished run can also be re-rendered later, when its objects are gone and only
-the file is left.
+Every node, metric and credit in the report is read from the sidecar and from
+nothing else.  That restriction is the point of the acceptance item:
+``report.json``, ``run_report.md`` and the sidecar have to agree on node ids,
+metrics and credits, and two views built from one file cannot disagree the way
+two independently assembled views can.  A finished run can also be re-rendered
+later, when its objects are gone and only the file is left.
+
+Two things are deliberately outside that rule, because the sidecar does not hold
+them and no amount of re-reading it would produce them:
+
+* the seven readings (plan 6.6) count *decisions*, which only exist in the
+  event journal's ``select`` lines -- the tree shows where the walk ended, not
+  what it compared on the way -- plus the root round's duplicate tally, which
+  only the proposal source knows;
+* ``data_coverage`` reprints the cache builder's own shortfall list.  The report
+  never recomputes it; the builder measured the fields, and a second measurement
+  here would be a different number about the same cache.
+
+Both are passed in as optional arguments.  When either is absent the section is
+still present, every value in it is ``null``, and a ``reason`` says what was
+missing -- an absent source never becomes a row of zeros.
 
 Two artefacts come out of one structure: :func:`build_report` returns the
 dictionary that becomes ``report.json``, and :func:`render_markdown` turns that
@@ -31,6 +46,7 @@ from typing import Any, Mapping, Sequence
 
 from rdagent.scenarios.gf_quant.strategy.candidate import SignalSpec
 from rdagent.scenarios.gf_quant.strategy.search.intuition_reading import intuition_source
+from rdagent.scenarios.gf_quant.strategy.search.readings import build_readings
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import SidecarState
 from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode
 
@@ -46,6 +62,19 @@ _SIGNAL_DEFAULTS = SignalSpec().as_payload()
 # annualise.  Named once because the JSON record and the markdown both carry it,
 # and two wordings for one reason is how a reader ends up with two stories.
 THIN_SAMPLE_REASON = "own_q thin sample (measured, but not a usable reading)"
+
+# What the path prints for a step whose producer recorded no change summary: a
+# seed, which is not an edit of anything, and a node written before the engine
+# filled the key.  Named once so the absence has one wording rather than a blank
+# that each reader interprets differently.
+NO_CHANGE_SUMMARY = "（未记录改动摘要）"
+
+#: The cache-prep manifest that carries the data-coverage shortfall the report
+#: reprints.  The report never recomputes it: the script that built the cache
+#: measured the fields, and a second measurement here would be a different number
+#: about the same cache.
+COVERAGE_REPORT_FILENAME = "coverage_report.json"
+
 
 CRITIQUE_FIELDS = (
     "source",
@@ -109,6 +138,7 @@ def _chain_of(node: TreeNode, nodes: Mapping[str, TreeNode]) -> _Chain:
 
 def _step(node: TreeNode, parent: TreeNode | None) -> dict[str, Any]:
     critique = dict(node.critique or {})
+    provenance = node.provenance if isinstance(node.provenance, Mapping) else {}
     return {
         "node_id": node.node_id,
         "depth": node.depth,
@@ -120,6 +150,12 @@ def _step(node: TreeNode, parent: TreeNode | None) -> dict[str, Any]:
         "error": node.error,
         "critique": critique,
         "reading_rule": str(critique.get("reading_rule") or ""),
+        # What the edit that produced this node actually did, counted by the
+        # producer from the previous and updated factor sets (plan 5.5 asks for
+        # "每一步的改动摘要").  Read from the node's provenance, which is where
+        # the engine writes it; empty for a seed, which is not an edit of
+        # anything and has no earlier configuration to be compared with.
+        "change_summary": str(provenance.get("change_summary") or ""),
         "factor_directive": node.factor_directive or critique.get("factor_directive"),
         "strategy_directive": node.strategy_directive or critique.get("strategy_directive"),
     }
@@ -236,11 +272,89 @@ def _ranked(leaf: Mapping[str, Any]) -> bool:
     return leaf.get("own_q") is not None and bool(leaf.get("measurement_valid"))
 
 
-def build_report(state: SidecarState, *, run_frequency: str = "monthly") -> dict[str, Any]:
+def _data_coverage(cache_root: str | Path | None) -> dict[str, Any]:
+    """The cache's own coverage verdict, reprinted rather than recomputed.
+
+    ``coverage_report.json`` sits beside the data it measured and carries the
+    builder's ``shortfall`` list: every field whose missing rate is above the
+    builder's threshold.  The report copies that list verbatim.  It deliberately
+    does not re-derive it -- the builder's denominator is the rows the requested
+    window says should exist, which the report does not have, and a second
+    measurement against a different denominator would be a different number
+    about the same cache.
+
+    "No cache root", "no manifest" and "a manifest this code cannot read" are
+    three different situations and each carries its own reason.  None of them
+    becomes an empty list, which would read as "every field is complete".
+    """
+
+    if cache_root is None:
+        return {
+            "cache_root": None,
+            "coverage_report": None,
+            "shortfall": None,
+            "threshold": None,
+            "reason": "the run named no cache root, so there is no coverage manifest to read",
+        }
+    root = Path(cache_root)
+    path = root / COVERAGE_REPORT_FILENAME
+    blank = {
+        "cache_root": str(root),
+        "coverage_report": str(path),
+        "shortfall": None,
+        "threshold": None,
+    }
+    if not path.exists():
+        return {
+            **blank,
+            "reason": (
+                f"{COVERAGE_REPORT_FILENAME} is not in the cache root: the cache predates that "
+                "file, or was built by a path that does not write it"
+            ),
+        }
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return {
+            **blank,
+            "reason": f"{COVERAGE_REPORT_FILENAME} could not be read: {type(error).__name__}: {error}",
+        }
+    if not isinstance(payload, Mapping):
+        return {**blank, "reason": f"{COVERAGE_REPORT_FILENAME} is not a JSON object"}
+    shortfall = payload.get("shortfall")
+    if not isinstance(shortfall, list):
+        return {
+            **blank,
+            "reason": f"{COVERAGE_REPORT_FILENAME} carries no shortfall list to reprint",
+        }
+    return {
+        **blank,
+        # A list the builder wrote, in its own words.  An empty list here is the
+        # builder's answer that no field fell below its threshold, which is a
+        # measurement and not a placeholder.
+        "shortfall": [str(item) for item in shortfall],
+        "threshold": payload.get("threshold"),
+        "reason": None,
+    }
+
+
+def build_report(
+    state: SidecarState,
+    *,
+    run_frequency: str = "monthly",
+    journal_events: Sequence[Mapping[str, Any]] | None = None,
+    cache_root: str | Path | None = None,
+    intuition_round: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Group every leaf under its branch, rank the readable ones, keep the rest.
 
     ``run_frequency`` is only the fallback label for a node that never named its
     own cadence; a node that chose one reports what it chose.
+
+    ``journal_events``, ``cache_root`` and ``intuition_round`` feed the two
+    sections the sidecar cannot answer (the readings and the data coverage).
+    Each is optional, and each says in its own section what it would have needed
+    when it is absent.
     """
 
     nodes = state.nodes
@@ -289,6 +403,12 @@ def build_report(state: SidecarState, *, run_frequency: str = "monthly") -> dict
     branches.sort(key=lambda branch: str(branch["root_node"]))
 
     attributed = sum(node.credits_charged for node in nodes.values())
+    readings = build_readings(
+        state,
+        branches=branches,
+        journal_events=journal_events,
+        intuition_round=intuition_round,
+    )
     return {
         "run_id": state.run_id,
         "sidecar_version": state.version,
@@ -306,13 +426,34 @@ def build_report(state: SidecarState, *, run_frequency: str = "monthly") -> dict
         },
         "credits": {
             "spent_total": state.credits_spent_total,
+            # The budget the spend was measured against, and what is left of it.
+            # Both are null when the sidecar does not name a budget: an old file
+            # would otherwise print a balance against a total nobody chose.
+            "budget": state.credit_budget,
+            "remaining": (
+                None
+                if state.credit_budget is None or state.credits_spent_total is None
+                else int(state.credit_budget) - int(state.credits_spent_total)
+            ),
             "attributed_to_nodes": attributed,
             "reconciles": attributed == state.credits_spent_total,
             "rule": (
                 "a node is charged when its own backtest ran; a configuration served from "
                 "the evaluation cache costs nothing, and a refusal never reaches the ledger"
             ),
+            "remaining_rule": (
+                "budget minus spent_total, straight from the sidecar; spent_total accumulates "
+                "across a continuation while the budget restarts, so a continued file can "
+                "report a negative balance"
+            ),
         },
+        "readings": readings,
+        "data_coverage": _data_coverage(cache_root),
+        # Filled in by the run after the report is assembled, because it needs the
+        # novelty memory handle and the writing happens against a live table.  The
+        # key is present as ``None`` when nobody attempted it, so a reader can
+        # tell "the run wrote nothing back" from "this report predates the field".
+        "intuition_writeback": None,
         "node_count": len(nodes),
         "leaf_count": sum(len(branch["leaves"]) + len(branch["failed_leaves"]) for branch in branches),
         "branch_count": len(branches),
@@ -420,6 +561,10 @@ def _path_lines(path: Sequence[Mapping[str, Any]]) -> list[str]:
             f"own Q {_number(step.get('own_q'))}"
             + ("" if step.get("measurement_valid") else " (not a usable reading)")
         )
+        # Printed for every step, including the seeds that have nothing to
+        # summarise: a missing line would be indistinguishable from a step whose
+        # summary was dropped, and the plan asks for the path's edits by name.
+        lines.append(f"     - change: {step.get('change_summary') or NO_CHANGE_SUMMARY}")
         lines.extend(_critique_lines(step))
     return lines
 
@@ -520,6 +665,96 @@ def _failed_lines(index: int, leaf: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _reading_lines(readings: Mapping[str, Any]) -> list[str]:
+    """The plan's seven readings, one table, then a line per null.
+
+    A reading that could not be computed keeps its row -- with an em dash for the
+    value -- and gets a bullet underneath saying what was missing.  Dropping the
+    row would let a reader count six readings and never notice one had no
+    source, which is the failure mode the table exists to prevent.
+    """
+
+    if not readings:
+        return []
+    lines = ["## Readings", "", "| reading | value | basis |", "| --- | --- | --- |"]
+    missing: list[str] = []
+    # In the order plan 6.6 lists them, not alphabetically: a reader comparing two
+    # rounds reads down the same column position, and the caller built the
+    # mapping in that order.
+    for name in readings:
+        reading = readings[name] or {}
+        value = reading.get("value")
+        basis = str(reading.get("basis") or "")
+        if value is None:
+            lines.append(f"| `{name}` | — | not computed |")
+            missing.append(f"- `{name}`: {reading.get('reason') or 'no reason recorded'}")
+            continue
+        # Counts are printed as counts; ratios keep four places.  An int that was
+        # rounded to "1.0000" would read as a ratio.
+        shown = str(int(value)) if isinstance(value, int) and not isinstance(value, bool) else f"{float(value):.4f}"
+        lines.append(f"| `{name}` | {shown} | {basis} |")
+    lines.append("")
+    if missing:
+        lines.extend(missing)
+        lines.append("")
+    return lines
+
+
+def _coverage_lines(coverage: Mapping[str, Any]) -> list[str]:
+    lines = ["## Data coverage", ""]
+    cache_root = coverage.get("cache_root")
+    lines.append(f"- cache root: {cache_root if cache_root else 'not named by the run'}")
+    manifest = coverage.get("coverage_report")
+    if manifest:
+        lines.append(f"- coverage report: `{manifest}`")
+    shortfall = coverage.get("shortfall")
+    if shortfall is None:
+        lines.append(f"- fields below the builder's threshold: not available — {coverage.get('reason') or 'no reason recorded'}")
+        lines.append("")
+        return lines
+    threshold = coverage.get("threshold")
+    suffix = f" (builder's threshold {threshold})" if threshold is not None else ""
+    if not shortfall:
+        lines.append(f"- fields below the builder's threshold: none{suffix}")
+        lines.append("")
+        return lines
+    lines.append(f"- fields below the builder's threshold ({len(shortfall)}){suffix}:")
+    for item in shortfall:
+        lines.append(f"  - `{item}`")
+    lines.append("")
+    return lines
+
+
+def _writeback_lines(writeback: Mapping[str, Any]) -> list[str]:
+    """What the run wrote back into the intuition table, and what it did not.
+
+    The section is printed whenever a write-back was attempted, even if nothing
+    was written: "no novelty memory on this run" is the answer to the question
+    the section asks, and a missing section would look like a report from before
+    the field existed.
+    """
+
+    if not writeback:
+        return []
+    written = writeback.get("written") or []
+    skipped = writeback.get("skipped") or []
+    errors = writeback.get("errors") or []
+    lines = ["## Intuition write-back", ""]
+    lines.append(f"- source: {writeback.get('source') or 'not recorded'}")
+    for item in written:
+        lines.append(
+            f"- written `{item['intuition_id']}`: best Q {_number(item.get('best_q'))} from "
+            f"`{item.get('node_id')}`, gate {'passed' if item.get('gate_passed') else 'failed'}"
+        )
+    for item in skipped:
+        named = item.get("intuition_id") or item.get("root_node") or "?"
+        lines.append(f"- skipped `{named}`: {item.get('reason')}")
+    for item in errors:
+        lines.append(f"- failed `{item.get('intuition_id')}`: {item.get('error')}")
+    lines.append("")
+    return lines
+
+
 def render_markdown(report: Mapping[str, Any]) -> str:
     """Render the dictionary as the human-readable report."""
 
@@ -536,6 +771,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"- credits: {credits.get('spent_total')} spent in total, "
         f"{credits.get('attributed_to_nodes')} attributed to nodes "
         f"({'reconciled' if credits.get('reconciles') else 'NOT reconciled — see the note below'})",
+        f"- budget: {credits.get('budget') if credits.get('budget') is not None else 'not recorded'}, "
+        f"remaining {credits.get('remaining') if credits.get('remaining') is not None else 'unknown'}",
         "",
     ]
     if not credits.get("reconciles"):
@@ -548,6 +785,9 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     for statement in report.get("statements") or ():
         lines.append(f"> {statement}")
     lines.append("")
+    lines.extend(_reading_lines(report.get("readings") or {}))
+    lines.extend(_coverage_lines(report.get("data_coverage") or {}))
+    lines.extend(_writeback_lines(report.get("intuition_writeback") or {}))
 
     for branch_index, branch in enumerate(report.get("branches") or (), start=1):
         intuition = branch.get("intuition") or {}

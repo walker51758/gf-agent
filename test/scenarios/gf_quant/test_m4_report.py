@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from rdagent.scenarios.gf_quant.strategy.candidate import CompositionSpec, GatingSpec, SignalSpec
 from rdagent.scenarios.gf_quant.strategy.search.report import (
+    NO_CHANGE_SUMMARY,
     THIN_SAMPLE_REASON,
     build_report,
     render_markdown,
@@ -70,6 +74,7 @@ def _node(
     children: dict | None = None,
     child_labels: dict | None = None,
     rebalance_frequency: str | None = None,
+    provenance: dict | None = None,
 ) -> TreeNode:
     return TreeNode(
         node_id=node_id,
@@ -100,10 +105,11 @@ def _node(
         evaluated=evaluated,
         credits_charged=credits_charged,
         rebalance_frequency=rebalance_frequency,
+        provenance=dict(provenance or {}),
     )
 
 
-def _sidecar(tmp_path: Path) -> object:
+def _sidecar(tmp_path: Path, *, credit_budget: int | None = None) -> object:
     """A run with two branches, three ranked leaves and one leaf that failed."""
 
     stats = {
@@ -211,6 +217,9 @@ def _sidecar(tmp_path: Path) -> object:
             factor_stats=stats,
             intuition=INTUITION_A,
             credits_charged=3,
+            # What the engine's own ``change_summary`` writes for an expansion
+            # that added one factor; the fixture keeps the real wording.
+            provenance={"producer": "factor_agent", "change_summary": "新增 1 个"},
         ),
         # The leaf that carries an intuition of its own instead of the branch's.
         "root/a/2": _node(
@@ -265,6 +274,7 @@ def _sidecar(tmp_path: Path) -> object:
         # ranked by what a leaf cost would come out in a different order than one
         # that ranks by Q.
         credits_spent_total=15,
+        credit_budget=credit_budget,
         evaluation_start="2020-01-01",
         evaluation_end="2024-12-31",
         effective_evaluation_start="2020-01-01",
@@ -482,3 +492,334 @@ def test_a_re_rendered_report_names_a_thin_sample_with_the_one_wording(tmp_path:
     markdown = render_markdown(report)
     assert f"- measurement: {THIN_SAMPLE_REASON}" in markdown
     assert "not usable (thin sample)" not in markdown
+
+
+# ---- the strategy context reads the node's own statistics --------------------
+#
+# The strategy agent used to be handed ``quality_score=0.0``,
+# ``stability_score=0.0`` and ``metrics_json="{}"`` for every factor, so it
+# proposed against an empty description of the book the search was holding: it
+# could not say "keep the strong one" or "drop the one that never worked"
+# because it was told nothing about either.
+
+
+def _measured_node() -> TreeNode:
+    return _node(
+        "root/a",
+        parent="root",
+        depth=1,
+        factor_names=("inv_mom_20",),
+        factor_stats={
+            "inv_mom_20": {
+                "expression": "ts_delta(inventory_to_sales, 20)",
+                "family": "fundamental",
+                "rank_ic": 0.031,
+                "rank_icir": 0.42,
+                "coverage": 0.97,
+                # Never measured: a null in the record, and it must not become a
+                # zero in the payload the prompt prints.
+                "turnover": None,
+            }
+        },
+    )
+
+
+def test_the_strategy_context_carries_the_factors_measured_statistics() -> None:
+    from rdagent.scenarios.gf_quant.strategy.search.runner import build_strategy_context_factory
+
+    factory = build_strategy_context_factory(
+        directions={"inv_mom_20": 1},
+        evaluation_start="2020-01-01",
+        evaluation_end="2024-12-31",
+    )
+    factor = factory(_measured_node()).working_set.factors[0]
+
+    assert factor.metrics, "an empty metrics payload is the defect this test exists for"
+    assert factor.metrics["rank_ic"] == pytest.approx(0.031)
+    assert factor.metrics["rank_icir"] == pytest.approx(0.42)
+    assert factor.metrics["coverage"] == pytest.approx(0.97)
+    assert "turnover" not in factor.metrics, "a None is left out, not written as null"
+
+    # |RankIC| + 0.25*|ICIR| + 0.01*coverage = 0.031 + 0.105 + 0.0097.
+    assert factor.quality_score == pytest.approx(0.1457)
+    # No ``metrics_by_year``, so stability falls back to |RankIC|.
+    assert factor.stability_score == pytest.approx(0.031)
+    print(f"quality_score={factor.quality_score!r} stability_score={factor.stability_score!r}")
+    assert factor.quality_score != 0.0
+    # The label and the computation are the factor's own, not the price/volume
+    # defaults the factory used to hardcode.
+    assert factor.family == "fundamental"
+    assert factor.expression == "ts_delta(inventory_to_sales, 20)"
+    assert factor.source_updated_at == "", "a search node carries no timestamp for its factor set"
+
+
+# ---- the budget and what is left of it --------------------------------------
+
+
+def test_a_sidecar_written_without_a_budget_reports_no_balance(tmp_path: Path) -> None:
+    """An older file has no ``credit_budget`` key; that must read as unknown.
+
+    A balance computed against a defaulted budget would be a number about a
+    limit nobody set, and a 0 budget would report every old tree as exhausted.
+    """
+
+    _sidecar(tmp_path)
+    target = tmp_path / "mcts_tree.json"
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    payload.pop("credit_budget")
+    target.write_text(json.dumps(payload), encoding="utf-8")
+
+    state = load_state(target)
+    assert state.credit_budget is None
+    report = build_report(state)
+    assert report["credits"]["budget"] is None
+    assert report["credits"]["remaining"] is None
+    assert "budget: not recorded" in render_markdown(report)
+
+
+def test_the_balance_is_the_budget_minus_the_spend(tmp_path: Path) -> None:
+    state = _sidecar(tmp_path, credit_budget=20)
+    assert state.credits_spent_total == 15
+    report = build_report(state)
+    assert report["credits"]["budget"] == 20
+    assert report["credits"]["remaining"] == 5
+    assert report["credits"]["remaining"] != 35, "the balance is not the sum"
+    markdown = render_markdown(report)
+    assert "budget: 20, remaining 5" in markdown
+
+
+# ---- every step of the path says what changed -------------------------------
+
+
+def test_each_path_step_shows_the_change_that_produced_it(tmp_path: Path) -> None:
+    """Plan 5.5 asks for 每一步的批评意见和改动摘要, and the path is where they live.
+
+    A step with no summary is printed as the shared "not recorded" wording rather
+    than as a blank line: the seed really has no earlier configuration to be
+    compared with, and a reader has to be able to tell that from a summary that
+    went missing.
+    """
+
+    report = build_report(_sidecar(tmp_path))
+    branch = next(item for item in report["branches"] if item["root_node"] == "root/a")
+    leaf = next(item for item in branch["leaves"] if item["node_id"] == "root/a/1")
+    steps = {step["node_id"]: step for step in leaf["path"]}
+    assert steps["root/a/1"]["change_summary"] == "新增 1 个"
+    assert steps["root"]["change_summary"] == ""
+
+    markdown = render_markdown(report)
+    assert "- change: 新增 1 个" in markdown
+    assert f"- change: {NO_CHANGE_SUMMARY}" in markdown
+    assert "- change: \n" not in markdown, "an unrecorded summary is named, not left blank"
+
+
+# ---- the cache's own coverage verdict ---------------------------------------
+
+
+def test_the_report_reprints_the_caches_shortfall_verbatim(tmp_path: Path) -> None:
+    """The builder measured the fields; the report quotes it and recomputes nothing."""
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    shortfall = ["price:illiq_20 missing=0.120", "financial:inventory_to_sales missing=0.310"]
+    (cache / "coverage_report.json").write_text(
+        json.dumps({"shortfall": shortfall, "threshold": 0.95, "target_root": str(cache)}),
+        encoding="utf-8",
+    )
+
+    coverage = build_report(_sidecar(tmp_path), cache_root=cache)["data_coverage"]
+    assert coverage["cache_root"] == str(cache)
+    assert coverage["shortfall"] == shortfall
+    assert coverage["threshold"] == 0.95
+    assert coverage["reason"] is None
+    markdown = render_markdown(build_report(_sidecar(tmp_path), cache_root=cache))
+    assert f"`{shortfall[0]}`" in markdown
+
+
+def test_an_empty_shortfall_is_the_builders_answer_and_not_a_missing_one(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "coverage_report.json").write_text(
+        json.dumps({"shortfall": [], "threshold": 0.95}), encoding="utf-8"
+    )
+
+    coverage = build_report(_sidecar(tmp_path), cache_root=cache)["data_coverage"]
+    assert coverage["shortfall"] == []
+    assert coverage["reason"] is None
+    assert "none" in render_markdown(build_report(_sidecar(tmp_path), cache_root=cache))
+
+
+def test_a_missing_manifest_and_a_missing_cache_root_are_named_differently(tmp_path: Path) -> None:
+    absent = build_report(_sidecar(tmp_path), cache_root=tmp_path / "nowhere")["data_coverage"]
+    assert absent["shortfall"] is None
+    assert "not in the cache root" in absent["reason"]
+    assert "not available" in render_markdown(build_report(_sidecar(tmp_path), cache_root=tmp_path / "nowhere"))
+
+    unnamed = build_report(_sidecar(tmp_path))["data_coverage"]
+    assert unnamed["shortfall"] is None
+    assert unnamed["cache_root"] is None
+    assert "named no cache root" in unnamed["reason"]
+
+
+# ---- plan 7.5: the branch result goes back into the intuition table ---------
+
+
+def _intuition(payload: dict) -> object:
+    from rdagent.scenarios.gf_quant.strategy.search.intuition import Intuition
+
+    return Intuition(
+        intuition_id=payload["intuition_id"],
+        title=payload["title"],
+        thesis=payload["thesis"],
+        mechanism=payload["mechanism"],
+        mechanism_tags=tuple(payload["mechanism_tags"]),
+        signal_source="adjclose",
+        signal_horizon_days=20,
+        universe="csi_all",
+        direction="long_short",
+        failure_mode="the effect is arbitraged away once it is widely followed",
+    )
+
+
+def _writeback_sidecar(tmp_path: Path) -> object:
+    """One branch with a good leaf and one whose only leaf never got a reading."""
+
+    nodes = {
+        "root": _node(
+            "root",
+            parent=None,
+            depth=0,
+            factor_names=(),
+            evaluated=False,
+            children={"a": "root/a", "b": "root/b"},
+            child_labels={"root/a": "a", "root/b": "b"},
+        ),
+        "root/a": _node(
+            "root/a",
+            parent="root",
+            depth=1,
+            factor_names=("inv_mom_20",),
+            own_q=0.05,
+            intuition=INTUITION_A,
+            children={"0": "root/a/0", "1": "root/a/1"},
+            child_labels={"root/a/0": "0", "root/a/1": "1"},
+        ),
+        "root/a/0": _node(
+            "root/a/0",
+            parent="root/a",
+            depth=2,
+            factor_names=("inv_mom_20",),
+            own_q=0.44,
+            gate_passed=True,
+        ),
+        # The highest Q in the branch, on a sample too thin to read: the write-back
+        # must skip it and credit the branch with its best *readable* leaf.
+        "root/a/1": _node(
+            "root/a/1",
+            parent="root/a",
+            depth=2,
+            factor_names=("inv_mom_20",),
+            own_q=0.90,
+            measurement_valid=False,
+        ),
+        "root/b": _node(
+            "root/b",
+            parent="root",
+            depth=1,
+            factor_names=("turnover_20",),
+            own_q=0.02,
+            intuition=INTUITION_B,
+            children={"0": "root/b/0"},
+            child_labels={"root/b/0": "0"},
+        ),
+        "root/b/0": _node(
+            "root/b/0",
+            parent="root/b",
+            depth=2,
+            factor_names=(),
+            own_q=None,
+            evaluated=False,
+            error="ValueError: factor set is empty",
+        ),
+    }
+    target = tmp_path / "mcts_tree.json"
+    write_state(
+        target,
+        run_id="run-writeback",
+        nodes=nodes,
+        root_id="root",
+        runs_completed=1,
+        credits_spent_total=3,
+    )
+    return load_state(target)
+
+
+def _memory_with_two_rows(tmp_path: Path):
+    from rdagent.scenarios.gf_quant.strategy.search.novelty import IntuitionMemory
+
+    memory = IntuitionMemory(tmp_path / "intuitions.sqlite")
+    memory.record(_intuition(INTUITION_A), run_id="run-writeback")
+    memory.record(_intuition(INTUITION_B), run_id="run-writeback")
+    return memory
+
+
+def _rows(memory: object) -> dict:
+    return {row["intuition_id"]: row for row in memory.rows()}
+
+
+def test_a_branch_is_credited_with_its_best_readable_leaf(tmp_path: Path) -> None:
+    """The row gets 0.44, not 0.90: an unusable Q is not a branch's achievement.
+
+    The second branch's only leaf never produced a reading, so its row is left
+    exactly as it was -- including a value an earlier run had put there.  Writing
+    ``NULL`` would erase that measurement, and "this run found nothing" is not the
+    same fact as "nothing was ever found".
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.runner import _write_branch_results
+
+    memory = _memory_with_two_rows(tmp_path)
+    memory.write_branch_result("int-b", best_q=0.77, gate_passed=True)
+    source = SimpleNamespace(novelty_agent=SimpleNamespace(memory=memory))
+
+    report = build_report(_writeback_sidecar(tmp_path))
+    result = _write_branch_results(report, source)
+
+    rows = _rows(memory)
+    assert rows["int-a"]["best_q"] == pytest.approx(0.44)
+    assert rows["int-a"]["gate_passed"] == 1
+    assert rows["int-b"]["best_q"] == pytest.approx(0.77), "the untouched row keeps its old value"
+    assert rows["int-b"]["gate_passed"] == 1
+
+    assert [item["intuition_id"] for item in result["written"]] == ["int-a"]
+    assert [item["intuition_id"] for item in result["skipped"]] == ["int-b"]
+    assert "no leaf of this branch has a usable measurement" in result["skipped"][0]["reason"]
+    assert result["errors"] == []
+
+
+def test_a_run_with_no_novelty_memory_writes_nothing_and_says_so(tmp_path: Path) -> None:
+    from rdagent.scenarios.gf_quant.strategy.search.runner import _write_branch_results
+
+    report = build_report(_writeback_sidecar(tmp_path))
+    result = _write_branch_results(report, SimpleNamespace(novelty_agent=None))
+    assert result["written"] == []
+    assert "no novelty memory" in result["source"]
+
+
+def test_the_write_back_reaches_the_markdown_beside_the_json(tmp_path: Path) -> None:
+    """Both artefacts come from one dictionary, so the write-back cannot be in one only."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.runner import _write_branch_results
+
+    memory = _memory_with_two_rows(tmp_path)
+    source = SimpleNamespace(novelty_agent=SimpleNamespace(memory=memory))
+    report = build_report(_writeback_sidecar(tmp_path))
+    report["intuition_writeback"] = _write_branch_results(report, source)
+
+    json_path, markdown_path = write_report(tmp_path, report)
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["intuition_writeback"]["written"][0]["best_q"] == pytest.approx(0.44)
+    markdown = markdown_path.read_text(encoding="utf-8")
+    assert "## Intuition write-back" in markdown
+    assert "written `int-a`: best Q 0.44" in markdown
+    assert "skipped `int-b`" in markdown

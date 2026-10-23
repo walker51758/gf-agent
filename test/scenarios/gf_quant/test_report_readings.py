@@ -1,0 +1,444 @@
+"""The seven readings plan 6.6 asks every round's report to carry.
+
+The fixture writes its journal with the production writer and its sidecar
+through the production round trip, so the numbers below are computed from the
+same records a finished run leaves behind rather than from a hand-shaped
+dictionary that could drift from them.
+
+The tree is deliberately small and the journal deliberately awkward: one hop
+that took the better child, one that took the worse one, one with an unmeasured
+sibling, one with a single live sibling, one that was refused, and one whose
+candidate list was cut.  Each of those is a different reason for a hop not to be
+a decision, and the basis string has to name them rather than quietly shrink the
+denominator.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rdagent.scenarios.gf_quant.strategy.candidate import CompositionSpec, GatingSpec, SignalSpec
+from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    EVENT_RUN_END,
+    EVENT_SELECT,
+    EventJournal,
+    journal_path,
+    read_events,
+)
+from rdagent.scenarios.gf_quant.strategy.search.report import build_report, render_markdown
+from rdagent.scenarios.gf_quant.strategy.search.sidecar import SidecarState, load_state, write_state
+from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode
+
+INTUITION_A = {
+    "intuition_id": "int-a",
+    "title": "Inventory pressure predicts reversal",
+    "thesis": "Names with rising inventory relative to sales give back their gains.",
+    "mechanism": "supply overhang",
+    "mechanism_tags": ["fundamental", "reversal"],
+}
+INTUITION_B = {
+    "intuition_id": "int-b",
+    "title": "Turnover spike marks distribution",
+    "thesis": "A volume spike on a flat price is supply leaving the book.",
+    "mechanism": "attention decay",
+    "mechanism_tags": ["volume"],
+}
+# The leaf's own intuition: one tag it shares with its branch and one it does not.
+INTUITION_C = {
+    "intuition_id": "int-c",
+    "title": "Order intake turns before revenue",
+    "thesis": "Order intake turns before the revenue line, and the market waits for the line.",
+    "mechanism": "lead-lag between order intake and recognition",
+    "mechanism_tags": ["reversal", "lead_lag"],
+}
+
+
+def _node(
+    node_id: str,
+    *,
+    parent: str | None,
+    depth: int,
+    own_q: float | None = None,
+    measurement_valid: bool | None = None,
+    gate_passed: bool = False,
+    intuition: dict | None = None,
+    children: dict | None = None,
+    child_labels: dict | None = None,
+) -> TreeNode:
+    return TreeNode(
+        node_id=node_id,
+        path=(node_id,) if parent is None else (parent, node_id),
+        factor_names=("f0",),
+        signal=SignalSpec(),
+        gating=GatingSpec(),
+        composition=CompositionSpec(top_n=20),
+        config_hash=f"hash-{node_id}",
+        depth=depth,
+        parent=parent,
+        children=dict(children or {}),
+        child_labels=dict(child_labels or {}),
+        own_q=own_q,
+        measurement_valid=(own_q is not None) if measurement_valid is None else bool(measurement_valid),
+        q_valid=1 if own_q is not None else 0,
+        q_sum=float(own_q or 0.0),
+        metrics={"annual_return": 0.05} if own_q is not None else {},
+        gate={"passed": gate_passed, "failures": [], "skipped": []},
+        gate_passed=gate_passed,
+        intuition=intuition,
+        evaluated=own_q is not None,
+    )
+
+
+def _sidecar(tmp_path: Path) -> SidecarState:
+    """Two branches: one with three leaves, one with a single child."""
+
+    nodes = {
+        "root": _node(
+            "root",
+            parent=None,
+            depth=0,
+            children={"a": "root/a", "b": "root/b"},
+            child_labels={"root/a": "a", "root/b": "b"},
+        ),
+        "root/a": _node(
+            "root/a",
+            parent="root",
+            depth=1,
+            own_q=0.10,
+            intuition=INTUITION_A,
+            children={"0": "root/a/0", "1": "root/a/1", "2": "root/a/2", "3": "root/a/3"},
+            child_labels={
+                "root/a/0": "0",
+                "root/a/1": "1",
+                "root/a/2": "2",
+                "root/a/3": "3",
+            },
+        ),
+        "root/a/0": _node(
+            "root/a/0",
+            parent="root/a",
+            depth=2,
+            own_q=0.20,
+            gate_passed=True,
+            intuition=INTUITION_C,
+        ),
+        "root/a/1": _node("root/a/1", parent="root/a", depth=2, own_q=0.05),
+        # Carries a Q the evaluator wrote on a sample too thin to read.
+        "root/a/2": _node(
+            "root/a/2",
+            parent="root/a",
+            depth=2,
+            own_q=0.30,
+            measurement_valid=False,
+        ),
+        # Equal to ``root/a/0``: a hop between these two is a tie, and the
+        # definition counts only a *strictly* better child as a Q decision.
+        "root/a/3": _node("root/a/3", parent="root/a", depth=2, own_q=0.20),
+        "root/b": _node(
+            "root/b",
+            parent="root",
+            depth=1,
+            own_q=0.02,
+            intuition=INTUITION_B,
+            children={"0": "root/b/0"},
+            child_labels={"root/b/0": "0"},
+        ),
+        "root/b/0": _node("root/b/0", parent="root/b", depth=2, own_q=0.04, gate_passed=True),
+    }
+    target = tmp_path / "mcts_tree.json"
+    write_state(
+        target,
+        run_id="run-readings",
+        nodes=nodes,
+        root_id="root",
+        runs_completed=1,
+        credits_spent_total=8,
+        credit_budget=20,
+        evaluation_start="2020-01-01",
+        evaluation_end="2024-12-31",
+        effective_evaluation_start="2020-01-01",
+        effective_evaluation_end="2024-12-31",
+    )
+    return load_state(target)
+
+
+def _candidate(child_id: str, own_q: float | None, *, terminal: bool = False) -> dict[str, Any]:
+    """One sibling as the engine scores it; only the fields the readings read."""
+
+    return {
+        "child_id": child_id,
+        "label": child_id.rsplit("/", 1)[-1],
+        "depth": 2,
+        "own_q": own_q,
+        "q_norm": 0.0,
+        "prior": 0.5,
+        "bonus": 0.0,
+        "score": 0.0,
+        "terminal": terminal,
+    }
+
+
+def _journal(tmp_path: Path) -> Path:
+    """Seven hops: one per way a hop can fail to be a decision, plus a tie."""
+
+    journal = EventJournal(journal_path(tmp_path), run_id="run-readings")
+    a, b = _candidate("root/a", 0.10), _candidate("root/b", 0.02)
+    # 1. a decision, and the better child won.
+    journal.emit_select(parent_id="root", chosen_label="a", candidates=[a, b], chosen=a, margin=0.08)
+    zero, one = _candidate("root/a/0", 0.20), _candidate("root/a/1", 0.05)
+    # 2. a decision, and the worse child was taken.
+    journal.emit_select(parent_id="root/a", chosen_label="1", candidates=[zero, one], chosen=one, margin=-0.15)
+    # 3. one sibling has no measurement: the hop cannot be scored either way.
+    journal.emit_select(
+        parent_id="root/a",
+        chosen_label="0",
+        candidates=[zero, one, _candidate("root/a/2", None)],
+        chosen=zero,
+        margin=0.15,
+    )
+    # 4. a tie: two siblings with the same Q.  The taken child is not *strictly*
+    #    better than its sibling, so this is a hop on which Q decided nothing.
+    twin = _candidate("root/a/3", 0.20)
+    journal.emit_select(
+        parent_id="root/a",
+        chosen_label="3",
+        candidates=[zero, twin],
+        chosen=twin,
+        margin=0.0,
+    )
+    # 5. a single live sibling: there was nothing to choose between.
+    only = _candidate("root/b/0", 0.04)
+    journal.emit_select(parent_id="root/b", chosen_label="0", candidates=[only], chosen=only, margin=None)
+    # 6. a refused hop: every sibling was terminal or already tried.
+    journal.emit_select(parent_id="root/a", chosen_label="", candidates=[zero, one], chosen=None, margin=None)
+    # 7. a candidate list the writer had to cut.  Written directly because
+    #    ``emit_select`` only cuts past its own cap, and a rate computed on a
+    #    slice would call the best of the listed subset "the best sibling".
+    journal.emit(
+        EVENT_SELECT,
+        parent_id="root/a",
+        chosen_label="0",
+        candidates=[zero, one],
+        candidates_truncated=True,
+        chosen=zero,
+        margin=0.15,
+    )
+    journal.emit(
+        EVENT_RUN_END,
+        credits={"total": 20, "spent": 8, "remaining": 12, "phi": 0.6, "by_kind": {"backtest": 8}},
+        nodes=7,
+        evaluations=8,
+        cache_hits=0,
+        best_node="root/a/0",
+        stopped="exhausted",
+        exit_reason="no_leaf",
+        credits_unspent=12,
+        checkpoints_written=0,
+    )
+    journal.close()
+    return journal_path(tmp_path)
+
+
+def _report(tmp_path: Path, **overrides: Any) -> dict[str, Any]:
+    state = _sidecar(tmp_path)
+    kwargs: dict[str, Any] = {
+        "journal_events": read_events(_journal(tmp_path)),
+        "intuition_round": {"generated": 5, "duplicates": 1},
+    }
+    kwargs.update(overrides)
+    return build_report(state, **kwargs)
+
+
+# ---- Q 决策率 and 兄弟 Q 极差 ------------------------------------------------
+
+
+def test_the_decision_rate_counts_only_hops_that_compared_two_measured_siblings(tmp_path: Path) -> None:
+    """Three of the seven hops are decisions; one of those three took the better child.
+
+    The other four are excluded for four different reasons, and each has to be
+    named in the basis: a refused hop, a single live sibling, an unmeasured
+    sibling and a truncated candidate list.  The tie stays in the denominator and
+    out of the numerator: the walk had a choice there and Q did not decide it.
+    A rate over all seven would be 1/7, which reads as "the walk ignores Q" when
+    the truth is "the walk had three choices".
+    """
+
+    readings = _report(tmp_path)["readings"]
+    decision = readings["q_decision_rate"]
+    assert decision["value"] == pytest.approx(1 / 3)
+    assert decision["reason"] is None
+    assert decision["basis"].startswith("1/3 decisions")
+    for fragment in (
+        "7 select events",
+        "1 refused hop",
+        "1 hop(s) with a single live sibling",
+        "1 hop(s) with an unmeasured sibling",
+        "1 hop(s) with a truncated candidate list",
+    ):
+        assert fragment in decision["basis"]
+
+
+def test_the_sibling_spread_is_the_median_of_the_decisions_that_were_compared(tmp_path: Path) -> None:
+    """0.08 from the root's decision, 0.15 from the one below it, 0.00 from the tie.
+
+    The median is over decisions, not over select events, and not over nodes: a
+    spread is a fact about one comparison and cannot be averaged with a hop that
+    compared nothing.  The tie's zero participates -- it is a real reading of how
+    far apart those two siblings were.
+    """
+
+    reading = _report(tmp_path)["readings"]["sibling_q_range_median"]
+    assert reading["value"] == pytest.approx(0.08)
+    assert "median of 3" in reading["basis"]
+
+
+def test_a_run_with_no_journal_says_so_instead_of_reporting_zero(tmp_path: Path) -> None:
+    """Both journal readings are null with a reason, never 0.
+
+    A 0 decision rate would say the walk never took the better child; the truth
+    is that nothing was recorded to decide it from.
+    """
+
+    readings = _report(tmp_path, journal_events=None)["readings"]
+    for name in ("q_decision_rate", "sibling_q_range_median"):
+        reading = readings[name]
+        assert reading["value"] is None, name
+        assert reading["value"] != 0
+        assert reading["reason"] and "journal" in reading["reason"]
+
+
+# ---- 改动收益率 / 门槛通过率 / 机制覆盖 ---------------------------------------
+
+
+def test_the_improvement_rate_compares_every_measured_edge(tmp_path: Path) -> None:
+    """Four of five parent/child pairs gained more than 0.005.
+
+    The two branch roots hang off a root with no Q and are not pairs.  The leaf
+    whose Q was measured on too thin a sample still counts: the definition is
+    "both own_q present", and its parent's Q is present.
+    """
+
+    reading = _report(tmp_path)["readings"]["improvement_rate"]
+    assert reading["value"] == pytest.approx(0.8)
+    assert "4/5 parent/child pairs" in reading["basis"]
+
+
+def test_the_gate_pass_rate_is_over_the_leaves_the_report_ranks(tmp_path: Path) -> None:
+    """Two of the four ranked leaves passed; the unranked one is not counted.
+
+    ``root/a/2`` passed nothing and is outside the population, because the
+    ranking above dropped it for having no usable reading.
+    """
+
+    report = _report(tmp_path)
+    ranked = [leaf for branch in report["branches"] for leaf in branch["leaves"]]
+    assert len(ranked) == 4
+    reading = report["readings"]["gate_pass_rate"]
+    assert reading["value"] == pytest.approx(0.5)
+    assert "2/4 ranked leaves" in reading["basis"]
+    assert report["readings"]["gate_pass_rate"]["value"] != 1.0
+
+
+def test_mechanism_coverage_counts_distinct_tags_not_records(tmp_path: Path) -> None:
+    """Three distinct tags across three carriers, with ``reversal`` carried twice."""
+
+    reading = _report(tmp_path)["readings"]["mechanism_coverage"]
+    # fundamental/reversal (branch a), reversal/lead_lag (leaf a/0), volume (branch b).
+    assert reading["value"] == 4
+    assert "3 node(s)" in reading["basis"]
+
+
+def test_a_tree_without_intuition_reports_no_coverage_rather_than_zero(tmp_path: Path) -> None:
+    """A run that proposed no intuition has no mechanism to cover.
+
+    ``0`` would say "the round covered no mechanism", which is a statement about
+    a round that ran; the honest answer is that no intuition record exists to
+    count tags from.
+    """
+
+    state = _sidecar(tmp_path)
+    stripped = replace(state, nodes={key: replace(node, intuition=None) for key, node in state.nodes.items()})
+    reading = build_report(stripped)["readings"]["mechanism_coverage"]
+    assert reading["value"] is None
+    assert "carries no intuition" in reading["reason"]
+
+
+# ---- 查重拒绝率 / 额度效率 ---------------------------------------------------
+
+
+def test_the_duplicate_rate_comes_from_this_runs_round(tmp_path: Path) -> None:
+    reading = _report(tmp_path)["readings"]["duplicate_rejection_rate"]
+    assert reading["value"] == pytest.approx(0.2)
+    assert "1/5 drafts" in reading["basis"]
+
+
+def test_a_round_that_reported_no_counts_is_null_not_zero(tmp_path: Path) -> None:
+    readings = _report(tmp_path, intuition_round=None)["readings"]
+    assert readings["duplicate_rejection_rate"]["value"] is None
+    assert "no intuition round" in readings["duplicate_rejection_rate"]["reason"]
+
+
+def test_credit_efficiency_uses_this_runs_spend_from_the_journal(tmp_path: Path) -> None:
+    """Best usable own Q 0.20 over 8 credits: 0.20 / 0.8 = 0.25.
+
+    The spend is the journal's ``run_end`` ledger, not the sidecar's cumulative
+    total: on a continued file those two are different numbers, and the
+    definition is per round.
+    """
+
+    reading = _report(tmp_path)["readings"]["credit_efficiency"]
+    assert reading["value"] == pytest.approx(0.25)
+    assert "run_end" in reading["basis"]
+    assert "8/10" in reading["basis"]
+
+
+def test_credit_efficiency_falls_back_to_the_sidecar_only_for_a_single_run_file(tmp_path: Path) -> None:
+    """With no journal and one finished run, the sidecar total *is* this run's spend.
+
+    With two, it is not, and the reading is null rather than dividing by a number
+    that describes several runs.
+    """
+
+    state = _sidecar(tmp_path)
+    single = build_report(state)["readings"]["credit_efficiency"]
+    assert single["value"] == pytest.approx(0.25), "8 credits from the sidecar, one finished run"
+    assert "sidecar" in single["basis"]
+
+    multi = build_report(replace(state, runs_completed=3))["readings"]["credit_efficiency"]
+    assert multi["value"] is None
+    assert "more than one run" in multi["reason"]
+
+
+# ---- the report holds the same numbers the markdown prints ------------------
+
+
+def test_every_reading_reaches_the_markdown_with_its_basis(tmp_path: Path) -> None:
+    report = _report(tmp_path)
+    markdown = render_markdown(report)
+    assert "## Readings" in markdown
+    for name in (
+        "q_decision_rate",
+        "sibling_q_range_median",
+        "improvement_rate",
+        "gate_pass_rate",
+        "mechanism_coverage",
+        "duplicate_rejection_rate",
+        "credit_efficiency",
+    ):
+        assert f"`{name}`" in markdown, name
+    assert "0.3333" in markdown
+    assert "1/3 decisions" in markdown
+
+
+def test_a_null_reading_keeps_its_row_and_says_why(tmp_path: Path) -> None:
+    markdown = render_markdown(_report(tmp_path, journal_events=None))
+    assert "| `q_decision_rate` | — | not computed |" in markdown
+    assert (
+        "- `q_decision_rate`: the journal holds no select event for this run -- it was not "
+        "supplied, or the run never descended a fork -- so the share of decisions that took "
+        "the better child cannot be stated"
+    ) in markdown

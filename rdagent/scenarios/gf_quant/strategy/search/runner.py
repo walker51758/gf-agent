@@ -41,6 +41,7 @@ improve its own Q without learning anything.
 from __future__ import annotations
 
 import dataclasses
+import json
 import uuid
 import warnings
 from dataclasses import dataclass, field
@@ -86,6 +87,7 @@ from rdagent.scenarios.gf_quant.strategy.search.journal import (
     EventJournal,
     NullJournal,
     journal_path,
+    read_events,
 )
 from rdagent.scenarios.gf_quant.strategy.search.report import build_report, write_report
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
@@ -385,6 +387,80 @@ def build_local_proposal_chain(
     return proposer, service, registry, notes, catalog
 
 
+#: The factor statistics a snapshot item carries into the strategy prompt.  The
+#: prompt prints exactly these names (``proposal._factor_payload``), and the two
+#: scores are computed from the same mapping by ``snapshot``'s own helpers, so a
+#: key missing here would score as zero rather than as "not measured".
+SNAPSHOT_METRIC_KEYS = ("rank_ic", "rank_icir", "coverage", "turnover")
+
+
+def _factor_metrics(record: Mapping[str, Any]) -> dict[str, Any]:
+    """One factor record's statistics, with the unmeasured keys left out.
+
+    A ``None`` is dropped rather than written as null: ``metrics_json`` is what
+    the strategy agent reads, and a null there says "measured as nothing" where
+    the truth is "this run never measured it".
+    """
+
+    metrics: dict[str, Any] = {}
+    for key in SNAPSHOT_METRIC_KEYS:
+        value = record.get(key)
+        if value is not None:
+            metrics[key] = value
+    return metrics
+
+
+def _snapshot_member(
+    node: Any,
+    name: str,
+    record: Mapping[str, Any],
+    directions: Mapping[str, int],
+) -> Any:
+    """One factor of a node, as the strategy engine's context sees it.
+
+    Everything here comes off the node's own record except the direction, which
+    is a property of the factor's definition and is passed in from the run.  The
+    scores go through ``snapshot._quality_score`` / ``_stability_score`` rather
+    than a second formula: a strategy prompt ranked on a different score from the
+    one the snapshot builder uses would describe two factors differently
+    depending on which path produced them.
+
+    ``family`` and ``expression`` fall back to the old constants only when the
+    record has neither -- a node built before the factor agent recorded
+    statistics -- because a fundamental factor labelled ``price_volume`` is a
+    wrong fact in the prompt, not a missing one.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.snapshot import (
+        FactorSnapshotItem,
+        _quality_score,
+        _stability_score,
+    )
+
+    metrics = _factor_metrics(record)
+    direction = int(directions.get(name, 1))
+    return FactorSnapshotItem(
+        factor_id=f"search_{node.config_hash[:12]}_{name}",
+        name=str(name),
+        family=str(record.get("role") or "price_volume"),
+        expression=str(record.get("expression") or name),
+        eligibility_tier="core",
+        eligibility_reason="held by the search node this context describes",
+        artifact_path=f"search://{node.config_hash[:12]}/{name}",
+        artifact_checksum=node.config_hash,
+        direction=direction,
+        theme="search",
+        intended_role="member",
+        correlation_cluster="",
+        quality_score=_quality_score(metrics),
+        stability_score=_stability_score(metrics, direction),
+        metrics_json=json.dumps(metrics, ensure_ascii=False, sort_keys=True),
+        # A search node carries no timestamp for its factor set; the neighbour's
+        # answer would be to invent one, so the field stays empty.
+        source_updated_at="",
+    )
+
+
 def build_strategy_context_factory(
     *,
     directions: Mapping[str, int],
@@ -406,35 +482,27 @@ def build_strategy_context_factory(
     provenance is the one field with no search-side counterpart: the node's
     factors were evaluated by the local evaluator, so the node's own
     configuration hash stands in as the version stamp.
+
+    The statistics are the node's, not a placeholder: a strategy agent shown
+    "{}" for every factor proposes against an empty description of what the
+    search is holding, which is what this factory used to do.
     """
 
     from rdagent.scenarios.gf_quant.strategy.orchestrator import StrategyProposalContext
     from rdagent.scenarios.gf_quant.strategy.snapshot import (
-        FactorSnapshotItem,
         FactorWorkingSet,
         working_set_id_for,
     )
 
     def factory(node: Any) -> Any:
+        # The node's own factor records, one per factor: ``factor_records`` merges
+        # the evaluated statistics with the draft the factor agent wrote, so the
+        # record here is the same one the sidecar and the report print.  Reading
+        # ``factor_stats`` directly would miss the expression and hypothesis of a
+        # factor whose statistics were never written.
+        records = {str(record["name"]): record for record in node.factor_records()}
         members = tuple(
-            FactorSnapshotItem(
-                factor_id=f"search_{node.config_hash[:12]}_{name}",
-                name=str(name),
-                family="price_volume",
-                expression=str(name),
-                eligibility_tier="core",
-                eligibility_reason="held by the search node this context describes",
-                artifact_path=f"search://{node.config_hash[:12]}/{name}",
-                artifact_checksum=node.config_hash,
-                direction=int(directions.get(name, 1)),
-                theme="search",
-                intended_role="member",
-                correlation_cluster="",
-                quality_score=0.0,
-                stability_score=0.0,
-                metrics_json="{}",
-                source_updated_at="",
-            )
+            _snapshot_member(node, name, records.get(str(name)) or {}, directions)
             for name in node.factor_names
         )
         core_limit = max(len(members), 1)
@@ -994,6 +1062,7 @@ def run_search(
         root=root,
         runs_completed=0 if state is None else state.runs_completed,
         previous_credits=0 if state is None else state.credits_spent_total,
+        credit_budget=total_credits,
         evaluation_start=start,
         evaluation_end=end,
         effective_evaluation_start=effective_start,
@@ -1049,6 +1118,10 @@ def run_search(
         root_id=root.node_id,
         runs_completed=previous_runs + 1,
         credits_spent_total=previous_credits + result.ledger.spent,
+        # The budget this run was allowed, not what is left: the report derives
+        # the balance, and a file that recorded the remainder would have to be
+        # re-read as "spent + this = the budget" to answer what the budget was.
+        credit_budget=total_credits,
         evaluation_start=start,
         evaluation_end=end,
         effective_evaluation_start=effective_start,
@@ -1092,9 +1165,22 @@ def run_search(
     report_json: Path | None = None
     report_markdown: Path | None = None
     if written is not None:
-        report_json, report_markdown = write_report(
-            sidecar_dir, build_report(written, run_frequency=rebalance_frequency)
+        report = build_report(
+            written,
+            run_frequency=rebalance_frequency,
+            # The journal is the only place a decision survives: the tree shows
+            # where the walk ended, not what it compared on the way.  Read back
+            # here rather than handed over live, so the report describes the file
+            # rather than an in-memory stream that a crash could have truncated.
+            journal_events=read_events(journal_path(sidecar_dir)) if journal_enabled else None,
+            cache_root=search_cache.root,
+            intuition_round=_round_tally(proposals),
         )
+        # Plan 7.5, before the file is rendered: the intuition table and the
+        # report are two statements about one run, and a back-fill done after the
+        # write would leave a report whose branches disagree with the table.
+        report["intuition_writeback"] = _write_branch_results(report, proposals)
+        report_json, report_markdown = write_report(sidecar_dir, report)
     return SearchRun(
         result=result,
         sidecar=target,
@@ -1160,6 +1246,7 @@ class _MidRunCheckpoint:
         root: TreeNode,
         runs_completed: int,
         previous_credits: int,
+        credit_budget: int | None,
         evaluation_start: str,
         evaluation_end: str,
         effective_evaluation_start: str,
@@ -1171,6 +1258,11 @@ class _MidRunCheckpoint:
         self.root = root
         self.runs_completed = int(runs_completed)
         self.previous_credits = int(previous_credits)
+        # The same budget the final write records.  A checkpoint that omitted it
+        # would make an interrupted run's file answer "balance unknown" while the
+        # run that finished would answer with a number -- the same tree, two
+        # different reports, decided by whether the process survived.
+        self.credit_budget = credit_budget
         self.evaluation_start = evaluation_start
         self.evaluation_end = evaluation_end
         self.effective_evaluation_start = effective_evaluation_start
@@ -1196,6 +1288,7 @@ class _MidRunCheckpoint:
             root_id=self.root.node_id,
             runs_completed=self.runs_completed,
             credits_spent_total=total,
+            credit_budget=self.credit_budget,
             evaluation_start=self.evaluation_start,
             evaluation_end=self.evaluation_end,
             effective_evaluation_start=self.effective_evaluation_start,
@@ -1217,6 +1310,109 @@ def _agent_calls(proposals: Any, name: str) -> int:
     if log is None:
         return 0
     return int(log.calls.get(name, 0))
+
+
+def _round_tally(proposals: Any) -> dict[str, int] | None:
+    """How many intuitions this run generated, and how many stayed duplicate.
+
+    The numbers are the proposal source's own record of the round -- the drafts
+    it asked for and the slots that were still duplicates after their one
+    rewrite.  ``None`` when the source kept no round (the declared panels have no
+    novelty gate to report), which the reading prints as "not measured" rather
+    than as a rejection rate of zero.
+    """
+
+    log = _agent_log(proposals)
+    round_result = getattr(log, "root_round", None) if log is not None else None
+    if round_result is None:
+        return None
+    drafts = getattr(round_result, "drafts", None)
+    rejected = getattr(round_result, "rejected", None)
+    if drafts is None or rejected is None:
+        return None
+    return {"generated": len(drafts), "duplicates": len(rejected)}
+
+
+def _write_branch_results(report: Mapping[str, Any], proposals: Any) -> dict[str, Any]:
+    """Plan 7.5: back-fill what each surviving branch actually achieved.
+
+    The row's ``best_q`` is the highest ``own_q`` among the branch's leaves whose
+    measurement may be read, and ``gate_passed`` is that same leaf's gate verdict
+    -- the branch is credited with its best leaf, not with an average of a branch
+    that also produced failures.
+
+    A branch with no readable leaf is **not** written.  The table's columns are
+    nullable, and writing ``NULL`` over a row would erase whatever an earlier run
+    measured: "this run found nothing" and "nothing was ever found" are different
+    facts about the same intuition, and only the first one is what happened.
+
+    The memory handle comes from the source's novelty agent, which is the agent
+    that wrote the rows in the first place.  No source, no agent or no memory
+    means nothing to write to; that case is reported as such rather than passed
+    over, and a failed write is recorded on the report instead of ending a run
+    whose expensive part has already finished.
+    """
+
+    template: dict[str, Any] = {
+        "source": "",
+        "written": [],
+        "skipped": [],
+        "errors": [],
+    }
+    agent = getattr(proposals, "novelty_agent", None)
+    memory = getattr(agent, "memory", None) if agent is not None else None
+    if memory is None:
+        template["source"] = "no novelty memory on this run: nothing was written back"
+        return template
+    template["source"] = f"{type(memory).__name__}.write_branch_result"
+    for branch in report.get("branches") or ():
+        root_node = str(branch.get("root_node") or "")
+        intuition_id = str((branch.get("intuition") or {}).get("intuition_id") or "")
+        if not intuition_id:
+            template["skipped"].append(
+                {
+                    "intuition_id": "",
+                    "root_node": root_node,
+                    "reason": "the branch root carries no intuition id, so there is no row to update",
+                }
+            )
+            continue
+        measurable = [
+            leaf
+            for leaf in branch.get("leaves") or ()
+            if leaf.get("own_q") is not None and leaf.get("measurement_valid")
+        ]
+        if not measurable:
+            template["skipped"].append(
+                {
+                    "intuition_id": intuition_id,
+                    "root_node": root_node,
+                    "reason": "no leaf of this branch has a usable measurement",
+                }
+            )
+            continue
+        best = max(measurable, key=lambda leaf: float(leaf["own_q"]))
+        try:
+            memory.write_branch_result(
+                intuition_id,
+                best_q=float(best["own_q"]),
+                gate_passed=bool(best.get("gate_passed")),
+            )
+        except Exception as error:  # noqa: BLE001 - recorded, not swallowed
+            template["errors"].append(
+                {"intuition_id": intuition_id, "error": f"{type(error).__name__}: {error}"}
+            )
+            continue
+        template["written"].append(
+            {
+                "intuition_id": intuition_id,
+                "root_node": root_node,
+                "node_id": best.get("node_id"),
+                "best_q": float(best["own_q"]),
+                "gate_passed": bool(best.get("gate_passed")),
+            }
+        )
+    return template
 
 
 def _restore_tree(state: Any, freshness: TreeNode) -> TreeNode:
