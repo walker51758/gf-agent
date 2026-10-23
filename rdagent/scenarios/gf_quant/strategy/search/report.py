@@ -994,13 +994,17 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             "number to trust; the per-leaf figures are the ones to read with care."
         )
         lines.append("")
+    # Before the readings and before any branch: which side of the AB a round sat
+    # on is a fact of the same kind as its window and its budget, and a reader
+    # comparing two reports should not have to reach the ranking -- or the end of
+    # the file -- to find out whether this one had the second arm switched on.
+    lines.extend(_arm_lines(report.get("arm") or {}))
     for statement in report.get("statements") or ():
         lines.append(f"> {statement}")
     lines.append("")
     lines.extend(_reading_lines(report.get("readings") or {}))
     lines.extend(_coverage_lines(report.get("data_coverage") or {}))
     lines.extend(_llm_lines(report.get("llm") or {}))
-    lines.extend(_arm_lines(report.get("arm") or {}))
     lines.extend(_writeback_lines(report.get("intuition_writeback") or {}))
 
     for branch_index, branch in enumerate(report.get("branches") or (), start=1):

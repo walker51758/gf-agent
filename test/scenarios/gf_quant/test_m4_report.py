@@ -1062,6 +1062,11 @@ def test_the_arm_section_counts_the_widening_this_run_actually_did(tmp_path: Pat
     assert "widen cap: 1 extra batch(es) per internal node" in markdown
     assert "bought another batch: 2" in markdown
     assert "withdrawn after repeated failure: 1" in markdown
+    # Which arm this was has to be readable before any Q or any reading: a reader
+    # comparing an AB pair decides from the header, not from the ranking.
+    assert markdown.index("## Arm") < markdown.index("## Readings")
+    assert markdown.index("## Arm") < markdown.index("## Branch 1")
+    assert markdown.index("## Arm") < markdown.index("## Model calls")
 
 
 def test_an_arm_that_never_widened_reports_zero_and_not_a_gap(tmp_path: Path) -> None:
