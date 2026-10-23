@@ -22,7 +22,11 @@ import sqlite3
 
 import pytest
 
-from rdagent.scenarios.gf_quant.strategy.search.intuition import Intuition, parse_intuitions
+from rdagent.scenarios.gf_quant.strategy.search.intuition import (
+    Intuition,
+    history_prompt_block,
+    parse_intuitions,
+)
 from rdagent.scenarios.gf_quant.strategy.search.novelty import (
     NEIGHBOUR_COUNT,
     STATUS_PROPOSED,
@@ -928,4 +932,49 @@ def test_a_draft_never_sees_itself_in_its_own_recall(tmp_path) -> None:
     agent = _agent(memory, _Judge([_judge_json([(draft.intuition_id, "novel")])]))
     recall = agent._recall((draft,))[draft.intuition_id]
     assert draft.intuition_id not in [row.intuition_id for row in recall]
+    memory.close()
+
+
+def test_the_judge_prompt_shows_mechanisms_without_their_results(tmp_path) -> None:
+    """Plan 7.2: 「查重智能体只按机制判重，不按结果判重」.
+
+    The recalled rows do carry their outcomes -- the generation prompt prints
+    them, and that half is asserted below -- so the absence in the judge prompt
+    is a decision, not an omission.  Two assertions in opposite directions are
+    what tell those apart: without the positive one, deleting the outcome from
+    both prompts would pass.
+
+    The markers are chosen so ordinary text cannot trip them: ``0.37`` is the
+    stored Q, ``已过``/``未过``/``未回写``/``拒绝原因`` only exist in the outcome
+    renderer.  A blanket "no digits" assertion would fail on the signal horizon
+    (``衰减期 60 天``) and on tags that legitimately carry numbers.
+    """
+
+    memory = _memory(tmp_path)
+    ran, dropped = _drafts(2)
+    memory.record(ran, run_id="run0", status=STATUS_PROPOSED, verdict=VERDICT_NOVEL)
+    memory.write_branch_result(ran.intuition_id, best_q=0.37, gate_passed=True)
+    memory.record(
+        dropped,
+        run_id="run0",
+        status=STATUS_REJECTED,
+        verdict=VERDICT_DUPLICATE,
+        nearest_id=ran.intuition_id,
+        reason="与已入库的存货积压条目讲同一套现金流逻辑",
+    )
+
+    # The generation side does show them.
+    block = history_prompt_block(memory.recent_history())
+    assert "0.37" in block
+    assert "已过" in block
+    assert "与已入库的存货积压条目讲同一套现金流逻辑" in block
+
+    # The judge side does not, while still naming both rows.
+    (probe,) = parse_intuitions(json.dumps([_payload(5)], ensure_ascii=False))
+    judge = _Judge([_judge_json([(probe.intuition_id, "novel")])])
+    _agent(memory, judge, run_id="run9").ensure_novel((probe,))
+    prompt = judge.prompts[0]
+    assert ran.intuition_id in prompt and dropped.intuition_id in prompt, "both rows must be recalled for the absence below to mean anything"
+    for marker in ("0.37", "未回写", "已过", "未过", "拒绝原因", "与已入库的存货积压条目讲同一套现金流逻辑"):
+        assert marker not in prompt, f"the judge prompt leaked the outcome: {marker!r}"
     memory.close()
