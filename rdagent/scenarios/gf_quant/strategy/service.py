@@ -129,6 +129,28 @@ class StrategyAcceptancePolicy:
             return ["strategy_positive_return_years"]
         return []
 
+    def skipped_checks(self) -> tuple[str, ...]:
+        """Clauses this policy holds no threshold for, so it does not judge them.
+
+        The strategy gate is fail-closed for every check it owns: a missing metric
+        is a failure, not a skipped check, which is why there is no general
+        "not measured" channel here.  The one way a clause can go unjudged is that
+        the policy carries no threshold for it, and ``min_excess_annualized_return``
+        is the only such field -- ``None`` means "this regime sets no excess-return
+        requirement", and the check is then not appended at all in :meth:`check`.
+
+        Named here rather than written as a constant into the search so a node
+        records what *this* policy skipped: a run that sets the threshold reports
+        the clause in ``failures`` instead and it disappears from this list.  The
+        reader is the node's ``gate.skipped`` and, through it, the critique -- the
+        sentence "当前 regime 跳过的条款" has to be able to name one.
+        """
+
+        skipped: list[str] = []
+        if self.min_excess_annualized_return is None:
+            skipped.append("excess_annualized_return")
+        return tuple(skipped)
+
     def check(
         self,
         metrics: Mapping[str, Any],

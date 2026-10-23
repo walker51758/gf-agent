@@ -26,7 +26,7 @@ which is a property of the sample, not of the policy.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
 import pandas as pd
@@ -79,6 +79,20 @@ class SearchEvaluation:
     metrics: Mapping[str, Any]
     cached: bool = False
     error: str | None = None
+    #: Clauses the gate policy did not judge for this configuration, in the
+    #: policy's own names.  Carried on the outcome rather than re-derived by the
+    #: engine because it is a property of the policy that gated *this* measurement:
+    #: a run that sets the excess-return threshold has judged that clause, and a
+    #: node record that still claimed it was skipped would be describing a
+    #: different run.
+    gate_skipped: tuple[str, ...] = ()
+    #: The sign each of this configuration's factors was scored with.  The
+    #: evaluation is where directions are frozen (the panel source resolves them
+    #: from the factor stage's record), so the outcome is the only place a node can
+    #: learn what sign its own RankIC was read against.  Empty for a backend that
+    #: registers no panels -- the remote path -- and for a configuration that was
+    #: refused before any panel was touched.
+    factor_directions: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def q_value(self) -> float:
@@ -103,6 +117,8 @@ class SearchEvaluation:
             metrics=self.metrics,
             cached=cached,
             error=self.error,
+            gate_skipped=self.gate_skipped,
+            factor_directions=self.factor_directions,
         )
 
 
@@ -452,6 +468,17 @@ def evaluate_candidate(
     except Exception as error:  # noqa: BLE001 - a gate bug is not a run-ending event
         return _invalid(f"gate_error:{type(error).__name__}: {error}", metrics=metrics)
     failures = tuple(failures)
+    # What this policy did not judge, and what sign each factor was scored with.
+    # Both are read once here so every branch below -- the number, the too-thin
+    # sample and the refusal -- reports the same thing; a reader that had to ask
+    # the policy again could get a different answer if the run changed it.
+    reader = getattr(policy, "skipped_checks", None)
+    gate_skipped = tuple(reader()) if callable(reader) else ()
+    directions = {
+        str(name): int(direction)
+        for name, direction in (getattr(evaluator, "factor_directions", None) or {}).items()
+        if str(name) in set(candidate.factor_names)
+    }
     valid = measurement_valid_for(metrics)
     raw = metrics.get(OWN_Q_METRIC)
     try:
@@ -467,6 +494,8 @@ def evaluate_candidate(
             gate_failures=failures + (f"{OWN_Q_METRIC}_missing",),
             metrics=metrics,
             error=f"{OWN_Q_METRIC}_missing",
+            gate_skipped=gate_skipped,
+            factor_directions=directions,
         )
     if not math.isfinite(own_q):
         return SearchEvaluation(
@@ -476,6 +505,8 @@ def evaluate_candidate(
             gate_failures=failures + (f"{OWN_Q_METRIC}_not_finite",),
             metrics=metrics,
             error=f"{OWN_Q_METRIC}_not_finite",
+            gate_skipped=gate_skipped,
+            factor_directions=directions,
         )
     return SearchEvaluation(
         own_q=own_q,
@@ -483,6 +514,8 @@ def evaluate_candidate(
         gate_passed=bool(passed),
         gate_failures=failures,
         metrics=metrics,
+        gate_skipped=gate_skipped,
+        factor_directions=directions,
     )
 
 

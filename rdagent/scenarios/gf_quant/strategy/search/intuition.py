@@ -26,6 +26,10 @@ downstream stages rely on:
   logic is meant for, which way it should pay, and the observation that would
   show the logic is wrong.  ``failure_mode`` is required on purpose -- an
   intuition that cannot be falsified is not an intuition, it is a theme.
+  ``universe`` describes the set the author had in mind; it is **not** what a
+  node is scored on, because the universe is a run-level constant (plan 4.5).
+  It reaches the factor prompt, the critique and the viewer's card as the
+  intended scope and nowhere else.
 
 :func:`parse_intuitions` is the single structural gate.  It is kept strict
 about *shape* and loose about *content*: a bad field is a rewrite, a
@@ -52,7 +56,32 @@ from rdagent.scenarios.gf_quant.strategy.search.intuition_taxonomy import (
 # fails before its backtest costs none.
 DRAFTS_PER_ROUND = 5
 
-DIRECTIONS = ("long_short", "long_only", "short_only")
+#: The books a direction can name, and how the five spellings correspond.
+#:
+#: Two of them describe the *book*, three say which *side of the factor* it holds.
+#: The correspondence is what makes the set closed rather than a list of synonyms:
+#:
+#: * ``long_short`` -- both tails.  The book is long one end and short the other,
+#:   so it carries no net factor exposure and the factor's own sign is a separate
+#:   decision.
+#: * ``long_only`` -- one tail, held long.  Which tail is not stated, so the
+#:   factor's own direction (the sign the panel is scored with) decides it.
+#: * ``short_only`` -- one tail, held short.
+#: * ``long_high`` -- one tail, long, and it is the high end of the factor.  The
+#:   same book as ``long_only`` with a factor direction of ``+1``, stated instead
+#:   of left to be inferred; this is the spelling the plan's example uses.
+#: * ``long_low`` -- the mirror: one tail, long, the low end.  ``long_only`` with a
+#:   factor direction of ``-1``.  It is here because ``long_high`` alone would let
+#:   a direction say "long the high end" and have no way to say the other half of
+#:   the same sentence, and a closed set that cannot express it rejects the batch
+#:   the model writes instead of correcting one word.
+#:
+#: All five are statements about the *intended* book.  Nothing in the execution
+#: reads them: the universe, the window and the costs are fixed at run level
+#: (plan 4.5), and the direction that reaches the score is the one the factor
+#: stage froze on the panel.  Keeping the vocabulary closed is the point -- a
+#: value nobody defined names a book nobody can build.
+DIRECTIONS = ("long_short", "long_only", "short_only", "long_high", "long_low")
 
 # Bounds on prose.  They exist to catch a model that dumps a paragraph into a
 # title or returns an empty string, not to grade the writing.
@@ -503,7 +532,9 @@ def intuition_prompt(
             f"1. 恰好 {count} 条，机制互不相同。同一机制换个持有期或换个因子不算不同。\n"
             "2. mechanism_tags 给 2 到 4 个标签，用小写英文短标签（如 earnings_quality）。\n"
             "3. signal_horizon_days 是这个逻辑预期多久被修正，用交易日整数，不是调仓间隔。\n"
-            "4. direction 取 long_short / long_only / short_only 之一。\n"
+            "4. direction 取 long_short / long_only / short_only / long_high / long_low 之一。"
+            "long_short 是双边；long_only 单边做多、由因子自身方向决定多哪一头；short_only 单边做空；"
+            "long_high 是单边做多因子值最高的一组（等价于 long_only 且因子方向为 +1），long_low 是其镜像。\n"
             "5. failure_mode 写一个可观察的反证条件，不要写「市场不好」这类无法检验的话。\n"
             "6. 不要写因子表达式、不要写代码、不要提回测参数。\n"
         ),

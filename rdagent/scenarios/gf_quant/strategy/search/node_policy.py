@@ -204,6 +204,12 @@ def factor_stats_from(verdicts: Sequence[Any]) -> dict[str, dict[str, Any]]:
         stats[str(draft.name)] = {
             "expression": str(draft.expression),
             "family": str(draft.family),
+            # What this factor is meant to capture, in the factor agent's own
+            # words.  It used to travel only inside ``provenance.factor_drafts``,
+            # which meant a per-factor record could not say why the factor exists;
+            # plan 4.3 puts it on the factor, so it is written here and read from
+            # here by ``TreeNode.factor_records``.
+            "hypothesis": str(getattr(draft, "hypothesis", "") or ""),
             "status": payload.get("status", ""),
             "data_available": bool(payload.get("data_available")),
             "rank_ic": payload.get("rank_ic"),
@@ -217,10 +223,14 @@ def factor_stats_from(verdicts: Sequence[Any]) -> dict[str, dict[str, Any]]:
             "turnover": payload.get("turnover"),
             # What the factor gate decided, kept as evidence only.  Nothing in
             # this module, in the engine, or in the selection score reads these
-            # two keys: the search screens on data completeness, and a gate
+            # three keys: the search screens on data completeness, and a gate
             # verdict that fed selection would silently become a return screen.
             "gate_status": payload.get("gate_status", ""),
             "gate_failures": list(payload.get("gate_failures") or ()),
+            # The clauses the current regime's switch set aside for this factor.
+            # Read by the node's ``gate.skipped`` (as one input among two) and by
+            # the critique, never by selection.
+            "gate_skipped": list(payload.get("gate_skipped") or ()),
             "reason": payload.get("reason", ""),
         }
     return stats

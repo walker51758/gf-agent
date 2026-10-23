@@ -39,6 +39,7 @@ EDGE_TITLES = {
 }
 
 CRITIQUE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("critique_id", "critique id"),
     ("source", "source"),
     ("diagnosis", "diagnosis"),
     ("evidence", "evidence"),
@@ -62,6 +63,7 @@ FACTOR_FIELDS: tuple[tuple[str, str], ...] = (
     ("coverage", "coverage"),
     ("turnover", "turnover"),
     ("gate_status", "factor gate"),
+    ("gate_skipped", "factor gate skipped"),
 )
 
 
@@ -118,6 +120,12 @@ def _intuition(node: Mapping[str, Any], root: Mapping[str, Any] | None) -> dict[
     The choice of source is not decided here: :func:`intuition_source` holds it,
     and the report calls the same function, so a leaf cannot come out as ``node``
     in the card and ``branch`` in ``report.json``.
+
+    ``universe`` is the scope the intuition was written for, and it is shown as
+    such: every node in a run is scored on the run's universe, so a card that put
+    this string next to the holdings without saying so would read as the executed
+    set.  ``universe_note`` is that sentence, carried beside the value rather than
+    left to the page.
     """
 
     chosen, source = intuition_source(node.get("intuition"), (root or {}).get("intuition"))
@@ -130,6 +138,8 @@ def _intuition(node: Mapping[str, Any], root: Mapping[str, Any] | None) -> dict[
         "signal_source": chosen.get("signal_source"),
         "signal_horizon_days": chosen.get("signal_horizon_days"),
         "direction": chosen.get("direction"),
+        "universe": chosen.get("universe"),
+        "universe_note": "the universe this intuition was written for; execution uses the run-level universe",
         "failure_mode": chosen.get("failure_mode"),
         "source": source,
     }
@@ -164,13 +174,31 @@ def _critique(node: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def _factors(node: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One row per factor, built from the node's own factor statistics.
+
+    ``factor_stats`` is the source rather than the payload's derived ``factors``
+    array: the array is built from these same statistics at write time, and the
+    card has to render a run whose sidecar predates that array as well as one
+    written after it.  ``role`` / ``data_ready`` are the plan's names for
+    ``family`` / ``data_available`` and are filled from them, so the two spellings
+    in one row can never disagree.
+    """
+
     stats_all = node.get("factor_stats") or {}
     stats_all = stats_all if isinstance(stats_all, Mapping) else {}
     rows: list[dict[str, Any]] = []
     for name in node.get("factor_names") or ():
         stats = stats_all.get(str(name))
         stats = stats if isinstance(stats, Mapping) else {}
-        row = {"name": str(name), "expression": stats.get("expression"), "family": stats.get("family")}
+        row = {
+            "name": str(name),
+            "expression": stats.get("expression"),
+            "family": stats.get("family"),
+            "role": stats.get("family"),
+            "data_ready": stats.get("data_available"),
+            "direction": stats.get("direction"),
+            "hypothesis": stats.get("hypothesis"),
+        }
         for key, _title in FACTOR_FIELDS:
             row[key] = stats.get(key)
         row["gate_failures"] = list(stats.get("gate_failures") or ())

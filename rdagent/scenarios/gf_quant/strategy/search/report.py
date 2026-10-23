@@ -126,53 +126,48 @@ def _step(node: TreeNode, parent: TreeNode | None) -> dict[str, Any]:
 
 
 def _factors(node: TreeNode) -> list[dict[str, Any]]:
-    """One record per factor, with the expression when the node has one on file.
+    """One record per factor, read from the node's own factor statistics.
 
-    ``factor_stats`` is empty on a node that inherited its factor set from a
-    strategy-only edit further up, and on any node built before the factor agent
-    recorded statistics.  The expression is then absent rather than inferred from
-    the name -- the name is a label the model chose, not the computation.
+    Built through :meth:`TreeNode.factor_records` so this report, the sidecar and
+    the viewer cannot disagree about a factor's role, its direction or the
+    hypothesis behind it -- this function used to assemble its own record and knew
+    none of the three.  ``factor_stats`` is empty on a node that inherited its
+    factor set from a strategy-only edit further up, and on any node built before
+    the factor agent recorded statistics; the expression is then absent rather
+    than inferred from the name, because the name is a label the model chose and
+    not the computation.
     """
 
-    stats = dict(node.factor_stats or {})
-    records: list[dict[str, Any]] = []
-    for name in node.factor_names:
-        entry = stats.get(name)
-        entry = entry if isinstance(entry, Mapping) else {}
-        records.append(
-            {
-                "name": name,
-                "expression": entry.get("expression"),
-                "family": entry.get("family"),
-                "status": entry.get("status"),
-                "data_available": entry.get("data_available"),
-                "rank_ic": entry.get("rank_ic"),
-                "rank_icir": entry.get("rank_icir"),
-                # The factor gate's verdict.  Evidence, not a filter: the search
-                # admits a factor on data availability alone, so a rejected
-                # factor is still in the set below and still has a reading.
-                "gate_status": entry.get("gate_status"),
-                "gate_failures": list(entry.get("gate_failures") or ()),
-            }
-        )
-    return records
+    return node.factor_records()
 
 
 def _strategy(node: TreeNode, run_frequency: str) -> dict[str, Any]:
-    gating = node.gating.as_payload()
+    """The plan's strategy object, plus the keys this report's table prints.
+
+    ``TreeNode.strategy_record`` is the plan's grouping (name, top_n, weighting,
+    the cadence and the four specs).  The three additions are report annotations:
+    the cap and floor the markdown line shows, the gate layers as a flat list, and
+    whether the cadence was the strategy's own choice or the run's -- none of them
+    is a second copy of a reading, and the cadence source in particular cannot be
+    recovered from a value that is the same either way.
+    """
+
+    record = node.strategy_record()
+    gating = record.get("gating")
     layers: Sequence[Any] = ()
     if isinstance(gating, Mapping):
         layers = gating.get("layers") or ()
-    return {
-        "top_n": node.composition.top_n,
-        "weighting": node.composition.weighting,
-        "weight_cap": node.composition.weight_cap,
-        "signal": node.signal.as_payload(),
-        "gating_layers": [dict(layer) for layer in layers],
-        "rebalance_frequency": node.rebalance_frequency or run_frequency,
-        "rebalance_frequency_source": "strategy" if node.rebalance_frequency else "run",
-        "factor_count": len(node.factor_names),
-    }
+    record.update(
+        {
+            "weight_cap": node.composition.weight_cap,
+            "weight_floor": node.composition.weight_floor,
+            "gating_layers": [dict(layer) if isinstance(layer, Mapping) else layer for layer in layers],
+            "rebalance_frequency": record.get("rebalance_frequency") or run_frequency,
+            "rebalance_frequency_source": "strategy" if node.rebalance_frequency else "run",
+            "factor_count": len(node.factor_names),
+        }
+    )
+    return record
 
 
 def _missing(node: TreeNode) -> list[str]:
@@ -453,8 +448,15 @@ def _leaf_lines(index: int, leaf: Mapping[str, Any]) -> list[str]:
         expression = factor["expression"]
         shown = f"`{expression}`" if expression else "expression not on record"
         extras = [shown]
+        if factor.get("role"):
+            extras.append(f"role {factor['role']}")
         if factor["data_available"] is not None:
             extras.append(f"data_available {_number(factor['data_available'])}")
+        # The sign the evaluation scored with.  Printed because a RankIC without
+        # its sign is a number a reader cannot re-read: +0.02 on a factor the
+        # engine multiplied by -1 is a different claim about the same data.
+        if factor.get("direction") is not None:
+            extras.append(f"direction {int(factor['direction']):+d}")
         if factor["rank_ic"] is not None:
             extras.append(f"rank_ic {_number(factor['rank_ic'])}")
         if factor["rank_icir"] is not None:
@@ -468,11 +470,20 @@ def _leaf_lines(index: int, leaf: Mapping[str, Any]) -> list[str]:
             )
         else:
             extras.append("factor gate not on record")
-        lines.append(f"- `{factor['name']}`: {', '.join(extras)}")
+        skipped = factor.get("gate_skipped") or ()
+        if skipped:
+            extras.append(f"gate skipped {', '.join(str(item) for item in skipped)}")
+        line = f"- `{factor['name']}`: {', '.join(extras)}"
+        if factor.get("hypothesis"):
+            line += f" -- {factor['hypothesis']}"
+        lines.append(line)
     strategy = leaf["strategy"]
     lines.append("")
+    # The name is only printed when an agent gave one, so the line for a declared
+    # seed -- a structure with no strategy agent behind it -- keeps its old shape.
+    named = f"Strategy: {strategy['name']}, " if strategy.get("name") else "Strategy: "
     lines.append(
-        f"Strategy: top_n {strategy['top_n']}, weighting {strategy['weighting']}, "
+        f"{named}top_n {strategy['top_n']}, weighting {strategy['weighting']}, "
         f"weight_cap {_number(strategy['weight_cap'])}, "
         f"gate layers {len(strategy['gating_layers'])}, factors {strategy['factor_count']}"
     )

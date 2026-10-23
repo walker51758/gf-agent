@@ -81,6 +81,7 @@ from rdagent.scenarios.gf_quant.strategy.search.tree import (
     EDGE_STRATEGY_EDIT,
     MAX_FACTORS,
     TreeNode,
+    change_summary,
     configuration_hash,
 )
 
@@ -585,7 +586,7 @@ class SearchEngine:
             depth=parent.depth + 1,
             parent=parent.node_id,
             factor_stats=dict(proposal.factor_stats),
-            provenance=dict(proposal.provenance),
+            provenance=self._provenance_for(parent, proposal),
             intuition=None if proposal.intuition is None else dict(proposal.intuition),
             # A proposal that names a cadence owns it; otherwise the parent's
             # cadence carries, and the run's own is the last resort.  The
@@ -602,6 +603,50 @@ class SearchEngine:
         parent.child_labels[proposal.label] = proposal.detail or proposal.label
         self._priors[(parent.node_id, proposal.label)] = float(prior)
         return node
+
+    @staticmethod
+    def _provenance_for(parent: TreeNode, proposal: Proposition) -> dict[str, Any]:
+        """The child's provenance, with plan 4.3's keys filled in.
+
+        Four things are added to whatever the producer wrote, and none of them
+        replaces a field the plan also keeps elsewhere:
+
+        * ``producer`` -- the plan's name for "who wrote this node".  The producers
+          in this build call it ``source``; that spelling stays and the plan's is
+          written beside it, so a reader of either finds the answer.
+        * the two directive boxes -- the plan puts them under provenance while the
+          node's own attributes keep them for older readers.  They are written one
+          by one and never merged: a critique that filled only the factor box has
+          to leave the strategy box empty.
+        * ``critique_id`` -- the identity of the critique that asked for this edit,
+          copied from the critique record the proposal carries so the node and its
+          ``critique`` block name the same record.
+        * ``change_summary`` -- what the edit did, counted from the producer's own
+          ``rebind`` (the previous and updated factor sets).  A node hanging off
+          the virtual root is not an edit and gets an empty summary, because there
+          is no earlier configuration to compare it with.
+        """
+
+        provenance = dict(proposal.provenance or {})
+        if "producer" not in provenance and provenance.get("source"):
+            provenance["producer"] = provenance["source"]
+        provenance.setdefault("factor_directive", proposal.factor_directive)
+        provenance.setdefault("strategy_directive", proposal.strategy_directive)
+        critique_id = (proposal.critique or {}).get("critique_id")
+        if critique_id:
+            provenance["critique_id"] = str(critique_id)
+        if parent.depth >= 1:
+            rebind = provenance.get("rebind")
+            rebind = rebind if isinstance(rebind, Mapping) else {}
+            previous = rebind.get("previous")
+            updated = rebind.get("updated")
+            provenance["change_summary"] = change_summary(
+                parent.factor_names if previous is None else tuple(str(name) for name in previous),
+                proposal.factor_names if updated is None else tuple(str(name) for name in updated),
+                detail=proposal.detail,
+            )
+        provenance.setdefault("change_summary", "")
+        return provenance
 
     # ---- the score ---------------------------------------------------------
 
@@ -1077,6 +1122,30 @@ class SearchEngine:
         acceptance verdict for the report.  ``q_sum``/``q_valid`` are kept in
         step with ``own_q`` so the legacy readers (``best_node``, the journal's
         sidecar replay, the viewer) cannot disagree with it.
+
+        ``gate.skipped`` is filled from two real sources, and the field is the
+        union because the plan gives a node one gate block: the clauses this
+        run's strategy policy holds no threshold for (``outcome.gate_skipped``),
+        and the clauses the factor gate did not enforce for this node's own
+        factors (``factor_stats[...].gate_skipped``, which is where the current
+        regime's switch puts the eight calibrated requirements it sets aside).
+        Neither is invented: both are read off a gate that ran.  A clause that no
+        factor in the node reports is not claimed, and the list is deduped in
+        order because a producer lists them in a fixed order.
+
+        **The union is only accurate while the regime switch is global.**  Today
+        ``gate_policy`` names gates, not ``(family, gate)`` pairs, so a suppressed
+        clause was set aside for every factor of every node and the union is what
+        actually applied.  The day that switch gains a family dimension, one node
+        could have a clause enforced for one factor and set aside for another, and
+        this list would then say "skipped for this node" about something that was
+        partly judged -- at that point it must be split into two fields (the
+        policy's own and the factor gate's) instead of merged here.
+
+        The factor directions the evaluation scored with are written into
+        ``factor_stats`` here rather than at node creation: they do not exist until
+        a panel is registered, and a re-evaluation is the only thing that can
+        change them.
         """
 
         node.evaluated = True
@@ -1084,11 +1153,24 @@ class SearchEngine:
         node.measurement_valid = bool(outcome.measurement_valid) and outcome.own_q is not None
         node.gate_passed = bool(outcome.gate_passed)
         node.gate_failures = tuple(outcome.gate_failures)
+        skipped: list[str] = [str(name) for name in outcome.gate_skipped]
+        for name in node.factor_names:
+            entry = node.factor_stats.get(name)
+            if isinstance(entry, Mapping):
+                skipped.extend(str(item) for item in (entry.get("gate_skipped") or ()))
         node.gate = {
             "passed": bool(outcome.gate_passed),
             "failures": list(outcome.gate_failures),
-            "skipped": [],
+            "skipped": list(dict.fromkeys(skipped)),
         }
+        for name, direction in (outcome.factor_directions or {}).items():
+            entry = node.factor_stats.get(name)
+            current = dict(entry) if isinstance(entry, Mapping) else {}
+            # A fresh mapping rather than a nested write: ``factor_stats`` entries
+            # are shared with the proposal that carried them, and a mutation here
+            # would edit the producer's record too.
+            current["direction"] = int(direction)
+            node.factor_stats[name] = current
         node.error = outcome.error
         if outcome.metrics:
             node.metrics = dict(outcome.metrics)

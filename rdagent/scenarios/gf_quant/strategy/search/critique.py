@@ -97,6 +97,14 @@ class Critique:
     only by the fallback and states which aggregation produced the boxes --
     without it, "the factor box was not filled" and "the factor box was filled by
     default" would read the same in the report.
+
+    ``critique_id`` is the record's stable name (``c_0001``, assigned in order by
+    the source that produced it).  It exists so a node can point at the critique
+    that asked for its edit: ``provenance.critique_id`` and the copy inside
+    ``node.critique`` are the same string, and a report that lists the critiques
+    of one branch can match a row to the child it produced.  Stable across the
+    fallback too -- a critique the model refused and the rules wrote is still a
+    critique, and it gets a name like any other.
     """
 
     diagnosis: str
@@ -109,9 +117,11 @@ class Critique:
     source: str = "agent"
     issues: tuple[str, ...] = ()
     reading_rule: str = ""
+    critique_id: str = ""
 
     def as_payload(self) -> dict[str, Any]:
         return {
+            "critique_id": self.critique_id,
             "diagnosis": self.diagnosis,
             "evidence": list(self.evidence),
             "factor_directive": self.factor_directive,
@@ -249,6 +259,14 @@ class CritiqueInputs:
             f"信号来源：{intuition.get('signal_source', '')}\n"
             f"预期修正期：{intuition.get('signal_horizon_days', '')} 个交易日\n"
             f"预期方向：{intuition.get('direction', '')}\n"
+            # The intuition's own universe, and the sentence that keeps it from
+            # being read as the executed one: every node in a run is scored on the
+            # run's universe, so a direction asked for inside a hand-picked set of
+            # names is a claim about *those* names.  A critique that suggested
+            # editing the universe as if it were a node field would be spending an
+            # expansion on something the strategy agent cannot change (plan 4.5).
+            f"设想股票池：{intuition.get('universe', '')}"
+            "（这条直觉设想的范围；实际执行一律用本轮 run 级股票池，节点不能改）\n"
             f"反证条件：{intuition.get('failure_mode', '')}"
         )
 
@@ -258,12 +276,17 @@ class CritiqueInputs:
         rows = []
         for name in self.factor_names or tuple(self.factor_stats):
             stats = self.factor_stats.get(name) or {}
+            skipped = stats.get("gate_skipped") or ()
             rows.append(
                 f"- {name}: rank_ic={_reading_text(stats.get('rank_ic'))} "
                 f"rank_icir={_reading_text(stats.get('rank_icir'))} "
                 f"coverage={_reading_text(stats.get('coverage'))} "
                 f"turnover={_reading_text(stats.get('turnover'))} "
                 f"data_available={stats.get('data_available')}"
+                # Which of the factor gate's clauses the current regime did not
+                # enforce for this factor.  The critique has to see this or it
+                # will keep asking for a Rank_IC the gate was told to ignore.
+                f" gate_skipped={'、'.join(str(item) for item in skipped) or '（无）'}"
             )
         return "\n".join(rows)
 

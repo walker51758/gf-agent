@@ -112,6 +112,9 @@ def critique_payload(
     return {
         "node_id": node_id,
         "boxes": list(boxes),
+        # The critique's stable name, so an event and the node it produced can be
+        # matched by id rather than by position in the stream.
+        "critique_id": critique.get("critique_id"),
         "diagnosis": critique.get("diagnosis"),
         "evidence": list(critique.get("evidence") or ()),
         "factor_directive": critique.get("factor_directive"),

@@ -48,7 +48,7 @@ per candidate it evaluates, which keeps the accounting in one place.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from rdagent.scenarios.gf_quant.strategy.search.factor_agent import (
@@ -313,6 +313,9 @@ class AgentProposalSource:
         #: reasoning, the engine owns the stream.
         self._pending: list[tuple[str, dict[str, Any]]] = []
         self._refusals_this_expansion: list[dict[str, Any]] = []
+        #: How many critiques this run has produced, so each one has a name
+        #: (``c_0001``) that the node it steered can quote in provenance.
+        self._critique_seq = 0
         self._factor_vocabulary: tuple[str, ...] | None = None
         self._strategy_vocabulary: tuple[str, ...] | None = None
 
@@ -518,6 +521,10 @@ class AgentProposalSource:
                     intuition=payload,
                     rebalance_frequency=frequency,
                     provenance={
+                        # Both spellings of "who wrote this node": the plan calls
+                        # it ``producer`` and every reader that predates the plan
+                        # reads ``source``.  One value, two names.
+                        "producer": "agent_root_round",
                         "source": "agent_root_round",
                         "layer": "strategy" if candidate is not None else "factor",
                         "strategy_name": outcome.strategy_name,
@@ -653,7 +660,14 @@ class AgentProposalSource:
         return tuple(self._critique_history.get(key, ()))
 
     def _critique_for(self, node: Any) -> Critique:
-        """This expansion's critique, from the agent or from the rule fallback."""
+        """This expansion's critique, from the agent or from the rule fallback.
+
+        The record gets its id here rather than inside either producer: this is
+        the one place a critique is minted, so the numbering is per run, in the
+        order the branches met their critiques, and it covers the fallback as well
+        as the model.  Without it a node could carry a critique but nothing could
+        name *which* critique it was.
+        """
 
         inputs = self._critique_inputs(node)
         offered = self._critique_agent_wired()
@@ -663,6 +677,8 @@ class AgentProposalSource:
         else:
             self.log.count("critique")
             critique = self.critique_agent.critique(inputs)
+        self._critique_seq += 1
+        critique = replace(critique, critique_id=f"c_{self._critique_seq:04d}")
         payload = critique.as_payload()
         key = str((node.intuition or {}).get("intuition_id") or "")
         self._critique_history.setdefault(key, []).append(payload)
@@ -878,6 +894,7 @@ class AgentProposalSource:
                 continue
             stats = factor_stats_from([verdict for verdict in verdicts if verdict.draft.name in set(names)])
             provenance = {
+                "producer": "factor_agent",
                 "source": "factor_agent",
                 "layer": "factor",
                 "strategy_name": str((node.provenance or {}).get("strategy_name", "")),
@@ -996,6 +1013,7 @@ class AgentProposalSource:
                     intuition=dict(node.intuition or {}),
                     rebalance_frequency=frequency,
                     provenance={
+                        "producer": "strategy_agent",
                         "source": "strategy_agent",
                         "layer": "strategy",
                         "frequency_note": note,
@@ -1119,6 +1137,7 @@ class AgentProposalSource:
                 # agent.
                 rebalance_frequency=None,
                 provenance={
+                    "producer": "factor_agent",
                     "source": "factor_agent",
                     "layer": "factor",
                     "strategy_name": str((node.provenance or {}).get("strategy_name", "")),
@@ -1290,6 +1309,7 @@ class AgentProposalSource:
                 intuition=dict(node.intuition or {}),
                 rebalance_frequency=frequency,
                 provenance={
+                    "producer": "strategy_agent",
                     "source": "strategy_agent",
                     "layer": "strategy",
                     "frequency_note": note,

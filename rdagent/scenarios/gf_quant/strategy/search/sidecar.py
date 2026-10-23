@@ -14,10 +14,13 @@ kind of failure that looks like a working run.
 **Version 2** adds the per-node readings the report and the viewer need: the
 node's own Q, whether that measurement is usable, its subtree best, the full
 metric and gate records, factor statistics, provenance, intuition, rebalance
-frequency, error and terminal flag.  Every one of them is optional on read, so a
-version-1 file still loads: :func:`tree_node_from_payload` rebuilds ``own_q``
-from the legacy mean and takes ``measurement_valid`` from ``q_valid``, which is
-exactly what the old files meant.  Writing is always version 2, even to a
+frequency, error and terminal flag.  It also carries the plan's record shape:
+the four-value ``kind``, the ``factors`` array, the ``strategy`` object and the
+provenance keys ``producer`` / ``critique_id`` / ``change_summary`` / the two
+directive boxes.  The loader has one branch per version rather than one set of
+field-presence guesses, so a version-1 file is read as what version 1 meant:
+:func:`tree_node_from_payload` rebuilds ``own_q`` from the legacy mean and takes
+``measurement_valid`` from ``q_valid``.  Writing is always version 2, even to a
 directory that holds a version-1 file, because a continuation is a new run and
 its record should say what it could measure.
 
@@ -116,9 +119,15 @@ def previous_sidecar_path(path: str | Path) -> Path:
 def load_state(path: str | Path) -> SidecarState | None:
     """Read a sidecar, or ``None`` when there is nothing to continue from.
 
-    Both versions load.  The version stays in the returned state so a caller can
-    tell a continued old tree from a fresh one; nothing downstream branches on
-    it, because the node payload's defaults already express the difference.
+    Both versions load, and each through its own reader: the version tag is read
+    once here and handed to :func:`tree_node_from_payload`, which has one branch
+    per version.  The tag is therefore a promise about the record's shape rather
+    than an admission ticket -- a version-1 node is rebuilt from the statistics
+    version 1 carried, and a version-2 node from the readings version 2 carries,
+    so neither file is interpreted as whatever its keys happen to look like.
+
+    The version stays in the returned state so a caller can tell a continued old
+    tree from a fresh one.
     """
 
     target = Path(path)
@@ -134,7 +143,7 @@ def load_state(path: str | Path) -> SidecarState | None:
             f"{' and '.join(str(item) for item in SIDECAR_READABLE_VERSIONS)}"
         )
     nodes = {
-        str(item["node_id"]): tree_node_from_payload(item)
+        str(item["node_id"]): tree_node_from_payload(item, version=version)
         for item in payload.get("nodes", ())
     }
     if not nodes:

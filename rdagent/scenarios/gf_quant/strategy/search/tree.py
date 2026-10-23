@@ -100,6 +100,103 @@ EDGE_KINDS = (
 NODE_KINDS = (EDGE_INTUITION_ROOT, EDGE_FACTOR_EDIT, EDGE_STRATEGY_EDIT, EDGE_JOINT_EDIT)
 
 
+def payload_kind(node_kind: str) -> str | None:
+    """The node program an edge kind is, or ``None`` when it is engine bookkeeping.
+
+    ``kind`` in a node record is the plan's closed set of four.  The engine still
+    needs ``branch`` (the empty-factor roots), ``seed`` (the synthetic source's
+    openings) and ``manual`` (a node assembled by hand or migrated) on the object
+    -- they name *how* a node came to exist, and the walk and the tests read them
+    -- but none of those is a program the plan names.  They are kept on
+    ``node_kind`` and written as ``null``, which is also what the virtual root
+    writes: it holds no factor and no strategy, so it is not a proposal of any
+    of the four kinds.
+    """
+
+    return node_kind if node_kind in NODE_KINDS else None
+
+
+def node_kind_from_payload(value: Any) -> str:
+    """The edge kind to keep on the object, read back from a record's ``kind``.
+
+    ``None`` (the virtual root's own record) restores the dataclass default,
+    ``manual``, because a record that names no program names no edge either.  A
+    string is kept as written -- which is how a sidecar written by an older build,
+    where ``kind`` already held ``branch`` or ``seed``, still loads with its
+    bookkeeping value intact.
+    """
+
+    text = "" if value is None else str(value).strip()
+    return text or EDGE_MANUAL
+
+
+def _edge_kind_from_payload(payload: Mapping[str, Any]) -> str:
+    """What edge produced this node, preferring the field that records it whole.
+
+    Three sources, in order:
+
+    1. ``edge_kind`` -- written by this build beside the plan's ``kind`` precisely
+       so the bookkeeping value survives a save and a continuation.  A synthetic
+       seed comes back a seed, not a hand-built node.
+    2. ``kind`` -- the plan's field.  It holds one of the four programs, and a
+       record written by an older build may also hold ``branch``/``seed``/
+       ``manual`` here, so its string is taken as written.
+    3. the shape of the record -- only for a record whose ``kind`` is ``null`` and
+       which has no parent at depth 0: that is the run's own root, whose edge is the
+       virtual branch.  Without this the root would come back as ``manual`` and the
+       report would label the virtual root as a node somebody assembled by hand.
+    """
+
+    edge_kind = payload.get("edge_kind")
+    if edge_kind is not None:
+        return node_kind_from_payload(edge_kind)
+    kind = payload.get("kind")
+    if kind is None and payload.get("parent") is None and int(payload.get("depth", 0)) == 0:
+        return EDGE_BRANCH
+    return node_kind_from_payload(kind)
+
+
+def change_summary(
+    previous: Sequence[str],
+    updated: Sequence[str],
+    *,
+    detail: str = "",
+) -> str:
+    """What one edit did to the factor set, in the plan's wording (4.3).
+
+    Counted from the two sets rather than described, because "替换 1 个，新增 1
+    个，删除 1 个" is a statement a reader can check against the two lists.  A
+    pair of one removal and one addition is a *replacement*, so it is counted
+    once: ``previous = [a, b]`` and ``updated = [a, c]`` is one replacement, not
+    one addition plus one deletion.  Whatever remains after pairing is added or
+    deleted, and a term of zero is left out instead of printed.
+
+    An edit that leaves the set alone gets ``因子集不变``; a strategy edit then
+    says what it did to the strategy in the producer's own words.  That prose is
+    the *only* part of this field that is not arithmetic, and it is quoted rather
+    than paraphrased so the report cannot attribute a reason to an agent that did
+    not give one.
+    """
+
+    before = [str(name) for name in previous]
+    after = [str(name) for name in updated]
+    added = [name for name in after if name not in set(before)]
+    removed = [name for name in before if name not in set(after)]
+    replaced = min(len(added), len(removed))
+    parts: list[str] = []
+    if replaced:
+        parts.append(f"替换 {replaced} 个")
+    if len(added) > replaced:
+        parts.append(f"新增 {len(added) - replaced} 个")
+    if len(removed) > replaced:
+        parts.append(f"删除 {len(removed) - replaced} 个")
+    if parts:
+        return "，".join(parts)
+    if before or after:
+        return f"因子集不变；策略改动：{detail}" if detail else "因子集不变"
+    return detail
+
+
 def configuration_hash(
     factor_names: Sequence[str],
     *,
@@ -236,7 +333,9 @@ class TreeNode:
     # ``critique`` is the whole record (
     # diagnosis/evidence/must_keep/success_criterion/confidence/source) because a
     # later reader has to be able to tell an agent's reading from the rule
-    # fallback's.
+    # fallback's.  The two boxes are also copied into ``provenance`` where plan 4.3
+    # puts them, and they stay two independent fields: a critique that filled one
+    # must not appear to have filled the other.
     critique: dict[str, Any] = field(default_factory=dict)
     factor_directive: str | None = None
     strategy_directive: str | None = None
@@ -298,6 +397,113 @@ class TreeNode:
         # takes.
         return max(self._q_sq_sum / self.q_valid - mean * mean, 0.0)
 
+    def factor_records(self) -> list[dict[str, Any]]:
+        """One record per factor in this node's set (plan 4.3's ``factors``).
+
+        ``role`` and ``data_ready`` are the plan's names for what the factor stage
+        calls ``family`` and ``data_available``; both spellings are written into
+        the record so a reader of the plan and a reader of an older report find
+        the same fact under the name they know, and neither can drift because the
+        two are filled from one source in one pass.
+
+        ``direction`` is the sign the evaluation *applied* -- the number that
+        reached the score -- and not a claim the factor agent made.  The search
+        used to keep it in the evaluator's memory only, which meant a leaf could
+        be reported with a RankIC that the reader had no way to re-read against
+        its sign.  It is ``None`` when the node was never evaluated or the
+        evaluator could not name a direction (the remote backend registers none),
+        because a missing sign is a fact and a ``+1`` default would be an
+        invented one.
+
+        ``hypothesis`` is the sentence the factor agent wrote for this factor:
+        which part of the intuition the expression is meant to capture.  It is
+        read from the node's own factor statistics and falls back to the draft
+        record in ``provenance``, which is where it used to live alone.
+        """
+
+        stats_all = self.factor_stats if isinstance(self.factor_stats, Mapping) else {}
+        drafts: dict[str, dict[str, Any]] = {}
+        for item in (self.provenance or {}).get("factor_drafts") or ():
+            if isinstance(item, Mapping) and item.get("name"):
+                drafts[str(item["name"])] = dict(item)
+        records: list[dict[str, Any]] = []
+        for name in self.factor_names:
+            entry = stats_all.get(name)
+            stats = dict(entry) if isinstance(entry, Mapping) else {}
+            draft = drafts.get(str(name)) or {}
+            role = stats.get("family") or draft.get("family")
+            available = stats.get("data_available")
+            direction = stats.get("direction")
+            records.append(
+                {
+                    "name": str(name),
+                    "expression": stats.get("expression") or draft.get("expression"),
+                    "role": role,
+                    "direction": None if direction is None else int(direction),
+                    "hypothesis": str(stats.get("hypothesis") or draft.get("hypothesis") or ""),
+                    "data_ready": available,
+                    "rank_ic": stats.get("rank_ic"),
+                    "rank_icir": stats.get("rank_icir"),
+                    "coverage": stats.get("coverage"),
+                    # ---- the older spellings, same values ----------------------
+                    "family": role,
+                    "data_available": available,
+                    "status": stats.get("status"),
+                    "turnover": stats.get("turnover"),
+                    "gate_status": stats.get("gate_status"),
+                    "gate_failures": list(stats.get("gate_failures") or ()),
+                    "gate_skipped": list(stats.get("gate_skipped") or ()),
+                }
+            )
+        return records
+
+    def strategy_record(self) -> dict[str, Any]:
+        """This node's strategy as one object (plan 4.3's ``strategy``).
+
+        The same four specs also sit at the top of the record, where every older
+        reader looks for them; this object is the plan's grouping, and ``name`` is
+        the one field that was only ever in ``provenance.strategy_name``.  An empty
+        name means no agent named this configuration -- the declared seeds hold a
+        structure but no strategy agent ever wrote one for it.
+        """
+
+        return {
+            "name": str((self.provenance or {}).get("strategy_name") or ""),
+            "top_n": self.composition.top_n,
+            "weighting": self.composition.weighting,
+            "rebalance_frequency": self.rebalance_frequency,
+            "signal": self.signal.as_payload(),
+            "gating": self.gating.as_payload(),
+            "composition": self.composition.as_payload(),
+        }
+
+    def provenance_record(self) -> dict[str, Any]:
+        """``provenance`` with the plan's keys present (4.3).
+
+        Three of them are written by whoever produced the node and are already in
+        the mapping (``producer``, ``critique_id``, ``change_summary``); the two
+        directive boxes are node attributes for older readers and are copied here
+        rather than moved, so a file written before this change still reads and a
+        file written after it carries them where the plan puts them.  The boxes
+        stay two independent fields -- a critique that filled one must not appear
+        to have filled the other.
+
+        ``producer`` falls back to the old ``source`` key: the producers that write
+        a node today call it ``source``, and a record that named no producer at all
+        would make "who wrote this" unanswerable in exactly the runs that predate
+        the rename.
+        """
+
+        record = dict(self.provenance or {})
+        record.setdefault("producer", record.get("source"))
+        record.setdefault("factor_directive", self.factor_directive)
+        record.setdefault("strategy_directive", self.strategy_directive)
+        critique_id = (self.critique or {}).get("critique_id")
+        if critique_id:
+            record.setdefault("critique_id", str(critique_id))
+        record.setdefault("change_summary", "")
+        return record
+
     def as_payload(self) -> dict[str, Any]:
         return {
             "node_id": self.node_id,
@@ -325,17 +531,29 @@ class TreeNode:
             "metrics": dict(self.metrics),
             "gate": dict(self.gate),
             "factor_stats": dict(self.factor_stats),
-            "provenance": dict(self.provenance),
+            "provenance": self.provenance_record(),
             "intuition": None if self.intuition is None else dict(self.intuition),
             "rebalance_frequency": self.rebalance_frequency,
             "error": self.error,
             "terminal": self.terminal,
             "credits_charged": self.credits_charged,
             "expanded": self.expanded,
-            "kind": self.node_kind,
+            # The plan's closed set of four, or ``null`` for the engine's own
+            # bookkeeping values; see ``payload_kind``.
+            "kind": payload_kind(self.node_kind),
+            # The bookkeeping value itself, kept whole.  ``kind`` cannot hold it --
+            # the plan closes that field to the four programs -- and dropping it
+            # would make a continued run's seeds come back as hand-built nodes,
+            # which is a fidelity loss in the save/resume path rather than a
+            # display detail.  Read in preference to ``kind``; see
+            # ``_edge_kind_from_payload``.
+            "edge_kind": self.node_kind,
             "critique": dict(self.critique),
             "factor_directive": self.factor_directive,
             "strategy_directive": self.strategy_directive,
+            # ---- plan 4.3 records --------------------------------------------
+            "factors": self.factor_records(),
+            "strategy": self.strategy_record(),
         }
 
 
@@ -343,24 +561,81 @@ def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def tree_node_from_payload(payload: Mapping[str, Any]) -> TreeNode:
-    """Rebuild a node from its sidecar record.
+#: The sidecar version whose record shape this module writes.  Kept here rather
+#: than imported from :mod:`sidecar` so the tree can be loaded without the writer.
+CURRENT_SIDECAR_VERSION = 2
 
-    Disabled sections restore to their default objects through the specs' own
-    ``from_payload`` contract, so a sidecar written before a new operator
-    existed still loads.  Every version-2 field is read with a default: a
-    version-1 sidecar has no ``own_q`` and no ``measurement_valid``, and the
-    legacy statistics it does carry are enough to rebuild ``own_q`` and the
-    validity flag -- dropping them would make every restored node unrankable and
-    the continuation would restart the search from nothing.
+
+def _directive(payload: Mapping[str, Any], name: str, provenance: Mapping[str, Any]) -> str | None:
+    """One directive box, read from the node or from its provenance (plan 4.3).
+
+    The plan puts both boxes under ``provenance``; the top-level pair is the older
+    position and stays readable.  Either one may be the only place a given file
+    carries it -- a record written before the move has the top-level field only,
+    and a record written by a producer that fills ``provenance`` directly has the
+    other -- so the read looks in both, top level first.
     """
 
-    payload_own_q = payload.get("own_q")
+    value = payload.get(name)
+    if value is None:
+        value = dict(provenance or {}).get(name)
+    return None if value is None else str(value)
+
+
+def _version_one_values(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The readings a version-1 record implies, and nothing it cannot.
+
+    Version 1 held the legacy statistics and no per-node readings: a node's Q was
+    the mean in ``q_sum``/``q_valid`` (one measurement per node, so the mean *is*
+    that node's own Q), whether it may be ranked was ``q_valid > 0``, and the
+    acceptance verdict was the ``gate_passed`` boolean plus its failure list.
+    Everything version 2 added is absent, and is restored to what "absent" means
+    rather than to a plausible-looking zero: no subtree best, no metric block, no
+    factor statistics, no provenance, no cadence of its own.
+
+    Reading a version-1 file this way is the whole point of the branch.  Inferring
+    per field instead would let a version-1 file that happened to carry a stray
+    ``metrics`` key be read as a version-2 record, which is how a file that says
+    one thing gets interpreted as another.
+    """
+
     q_valid = int(payload.get("q_valid", 0))
+    gate_passed = bool(payload.get("gate_passed", False))
+    failures = tuple(str(value) for value in payload.get("gate_failures", ()))
+    return {
+        "q_valid": q_valid,
+        "own_q": (float(payload.get("q_sum", 0.0)) / q_valid) if q_valid else None,
+        "measurement_valid": q_valid > 0,
+        "subtree_best": -math.inf,
+        "metrics": {},
+        "gate": {"passed": gate_passed, "failures": list(failures), "skipped": []},
+        "factor_stats": {},
+        "provenance": {},
+        "intuition": None,
+        "rebalance_frequency": None,
+        "error": None,
+        "terminal": False,
+        "credits_charged": 0,
+        "expanded": False,
+        "critique": {},
+    }
+
+
+def _version_two_values(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The readings a version-2 record carries, with its own defaults.
+
+    Every field here is written by :meth:`TreeNode.as_payload`, so the defaults
+    only fire for a record this build did not write -- a v2 file from an earlier
+    build that predates one of the fields.  ``own_q`` keeps the version-1
+    derivation for exactly that case: a v2 record without ``own_q`` still has the
+    legacy mean, and dropping it would make the node unrankable and restart the
+    search from nothing.
+    """
+
+    q_valid = int(payload.get("q_valid", 0))
+    payload_own_q = payload.get("own_q")
     own_q = None if payload_own_q is None else float(payload_own_q)
     if own_q is None and q_valid > 0:
-        # Version 1 carried only the mean; with one measurement per node that
-        # mean *is* the node's own Q.
         own_q = float(payload.get("q_sum", 0.0)) / q_valid
     if "measurement_valid" in payload:
         measurement_valid = bool(payload["measurement_valid"])
@@ -369,6 +644,70 @@ def tree_node_from_payload(payload: Mapping[str, Any]) -> TreeNode:
     subtree_best = payload.get("subtree_best")
     gate_passed = bool(payload.get("gate_passed", False))
     gate = _mapping(payload.get("gate"))
+    return {
+        "q_valid": q_valid,
+        "own_q": own_q,
+        "measurement_valid": measurement_valid,
+        "subtree_best": -math.inf if subtree_best is None else float(subtree_best),
+        "metrics": _mapping(payload.get("metrics")),
+        "gate": gate
+        or (
+            {
+                "passed": gate_passed,
+                "failures": list(payload.get("gate_failures", ())),
+                "skipped": [],
+            }
+        ),
+        "factor_stats": _mapping(payload.get("factor_stats")),
+        "provenance": _mapping(payload.get("provenance")),
+        "intuition": None if payload.get("intuition") is None else _mapping(payload["intuition"]),
+        "rebalance_frequency": payload.get("rebalance_frequency"),
+        "error": None if payload.get("error") is None else str(payload["error"]),
+        "terminal": bool(payload.get("terminal", False)),
+        "credits_charged": int(payload.get("credits_charged", 0)),
+        "expanded": bool(payload.get("expanded", False)),
+        "critique": _mapping(payload.get("critique")),
+    }
+
+
+def tree_node_from_payload(payload: Mapping[str, Any], *, version: int = CURRENT_SIDECAR_VERSION) -> TreeNode:
+    """Rebuild a node from its sidecar record, along the branch for its version.
+
+    Two versions, two readers.  The caller names the version because the file
+    does -- :func:`sidecar.load_state` reads the tag once and dispatches -- so the
+    record is interpreted as what it says it is instead of as whatever its keys
+    look like.  A version this module does not know is refused here as well as at
+    the file level, so no caller can load a node record whose shape nobody defined.
+
+    Disabled sections restore to their default objects through the specs' own
+    ``from_payload`` contract, so a sidecar written before a new operator existed
+    still loads.
+
+    The ``factors`` and ``strategy`` records a version-2 payload carries are
+    **not** read back: both are built from the node's own state by
+    :meth:`TreeNode.factor_records` and :meth:`TreeNode.strategy_record`, and
+    reading them would give one fact two sources that a later edit could let
+    disagree.  The state they are derived from -- factor names, factor statistics,
+    the specs and the provenance -- is restored below.
+
+    The edge kind is read from ``edge_kind`` first and only then from ``kind``.
+    ``edge_kind`` is the bookkeeping value (``branch``/``seed``/``manual`` or one
+    of the four programs), written so a continuation does not lose how a node came
+    to exist; ``kind`` is the plan's closed set and is ``null`` for the engine's
+    own values, so a record that carries only ``kind`` cannot distinguish a
+    synthetic seed from a hand-built node.  A file written before ``edge_kind``
+    existed therefore falls back to ``kind``, and one written after it never needs
+    the fallback.
+    """
+
+    if version == 1:
+        readings = _version_one_values(payload)
+    elif version == 2:
+        readings = _version_two_values(payload)
+    else:
+        raise ValueError(f"unsupported node record version {version}; this build reads versions 1 and 2")
+    provenance = readings["provenance"]
+    node_kind = _edge_kind_from_payload(payload)
     node = TreeNode(
         node_id=str(payload["node_id"]),
         path=tuple(str(value) for value in payload["path"]),
@@ -380,32 +719,30 @@ def tree_node_from_payload(payload: Mapping[str, Any]) -> TreeNode:
         depth=int(payload.get("depth", 0)),
         visits=int(payload.get("visits", 0)),
         q_sum=float(payload.get("q_sum", 0.0)),
-        q_valid=q_valid,
-        gate_passed=gate_passed,
+        q_valid=readings["q_valid"],
+        gate_passed=bool(payload.get("gate_passed", False)),
         gate_failures=tuple(str(value) for value in payload.get("gate_failures", ())),
         evaluated=bool(payload.get("evaluated", False)),
         parent=None if payload.get("parent") is None else str(payload["parent"]),
         children={str(key): str(value) for key, value in (payload.get("children") or {}).items()},
         child_labels={str(key): str(value) for key, value in (payload.get("child_labels") or {}).items()},
-        own_q=own_q,
-        measurement_valid=measurement_valid,
-        subtree_best=-math.inf if subtree_best is None else float(subtree_best),
-        metrics=_mapping(payload.get("metrics")),
-        gate=gate or ({"passed": gate_passed, "failures": list(payload.get("gate_failures", ())), "skipped": []}),
-        factor_stats=_mapping(payload.get("factor_stats")),
-        provenance=_mapping(payload.get("provenance")),
-        intuition=None if payload.get("intuition") is None else _mapping(payload["intuition"]),
-        rebalance_frequency=payload.get("rebalance_frequency"),
-        error=None if payload.get("error") is None else str(payload["error"]),
-        terminal=bool(payload.get("terminal", False)),
-        credits_charged=int(payload.get("credits_charged", 0)),
-        expanded=bool(payload.get("expanded", False)),
-        node_kind=str(payload.get("kind", EDGE_MANUAL)),
-        critique=_mapping(payload.get("critique")),
-        factor_directive=None if payload.get("factor_directive") is None else str(payload["factor_directive"]),
-        strategy_directive=None
-        if payload.get("strategy_directive") is None
-        else str(payload["strategy_directive"]),
+        own_q=readings["own_q"],
+        measurement_valid=readings["measurement_valid"],
+        subtree_best=readings["subtree_best"],
+        metrics=readings["metrics"],
+        gate=readings["gate"],
+        factor_stats=readings["factor_stats"],
+        provenance=provenance,
+        intuition=readings["intuition"],
+        rebalance_frequency=readings["rebalance_frequency"],
+        error=readings["error"],
+        terminal=readings["terminal"],
+        credits_charged=readings["credits_charged"],
+        expanded=readings["expanded"],
+        node_kind=node_kind,
+        critique=readings["critique"],
+        factor_directive=_directive(payload, "factor_directive", provenance),
+        strategy_directive=_directive(payload, "strategy_directive", provenance),
     )
     node._q_sq_sum = float(payload.get("q_sq_sum", 0.0))
     return node

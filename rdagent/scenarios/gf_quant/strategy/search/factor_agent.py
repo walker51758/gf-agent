@@ -118,6 +118,14 @@ class FactorVerdict:
     #: passed a return threshold" (plan 5.3 keeps those apart).
     gate_status: str = ""
     gate_failures: tuple[str, ...] = ()
+    #: The clauses the factor gate did *not* judge for this draft, in the gate's
+    #: own names.  This is the regime's trace: ``gate_policy`` switches eight
+    #: calibrated requirements off for the current window, and the acceptance
+    #: service moves each suppressed verdict into ``skipped_gates`` instead of
+    #: letting it disappear.  Carried for the same reason as the pair above -- the
+    #: report and the critique have to be able to say "this was measured and set
+    #: aside" -- and read by no branch of the search.
+    gate_skipped: tuple[str, ...] = ()
 
     AVAILABLE = "data_available"
     UNPARSEABLE = "expression_unparseable"
@@ -150,6 +158,7 @@ class FactorVerdict:
             # screens on it; see the field comment on the dataclass.
             "gate_status": self.gate_status,
             "gate_failures": list(self.gate_failures),
+            "gate_skipped": list(self.gate_skipped),
         }
 
 
@@ -227,6 +236,22 @@ def _read(source: Any, name: str, default: str = "") -> str:
     return "" if value is None else str(value)
 
 
+def _universe_line(intuition: Any) -> str:
+    """The intuition's own universe, labelled as the scope it was written for.
+
+    Every candidate in a run is scored on the run's universe, so this field never
+    reaches the execution path.  It is quoted to the factor agent because "this
+    effect shows up in large caps" is part of the economics -- it says which names
+    the expression is meant to describe -- and the label says so, so the agent
+    does not read it as a knob it can move or as a filter it should build in.
+    """
+
+    universe = _read(intuition, "universe")
+    if not universe:
+        return ""
+    return f"设想股票池：{universe}（这条直觉设想的范围；实际执行统一用 run 级股票池，不是可调参数）\n"
+
+
 def _intuition_block(intuition: Any) -> str:
     """The intuition, quoted whole: the mechanism is what the factors express."""
 
@@ -238,6 +263,7 @@ def _intuition_block(intuition: Any) -> str:
         f"信号来源：{_read(intuition, 'signal_source')}\n"
         f"预期修正期：{_read(intuition, 'signal_horizon_days')} 个交易日\n"
         f"预期方向：{_read(intuition, 'direction')}\n"
+        f"{_universe_line(intuition)}"
         f"反证条件：{_read(intuition, 'failure_mode')}\n"
     )
 
@@ -282,6 +308,12 @@ def factor_prompt(
         f"信号来源：{getattr(intuition, 'signal_source', '')}\n"
         f"预期修正期：{getattr(intuition, 'signal_horizon_days', '')} 个交易日\n"
         f"预期方向：{getattr(intuition, 'direction', '')}\n"
+        # The intended universe travels with the intuition and is labelled: a
+        # factor prompt that hid it would lose the sentence that says which names
+        # the effect is supposed to describe, and one that printed it unlabelled
+        # would let the agent believe it can choose a universe (plan 4.5 keeps it
+        # at run level).
+        f"{_universe_line(intuition)}"
         f"反证条件：{getattr(intuition, 'failure_mode', '')}\n",
         *_expression_rules(catalog),
         (
@@ -701,7 +733,10 @@ class DataValidationMiddleware:
     def process(self, draft: FactorDraft) -> FactorVerdict:
         """Validate one draft and, if it computes, hand it to the gate."""
 
-        from rdagent.scenarios.gf_quant.service import FactorCandidate
+        from rdagent.scenarios.gf_quant.service import (
+            BENCHMARK_SKIPPED_GATES_KEY,
+            FactorCandidate,
+        )
 
         absent = unavailable_fields(draft.expression, self.catalog)
         if absent:
@@ -765,12 +800,20 @@ class DataValidationMiddleware:
         # whether the factor gate rejected this" and "the report says so, and the
         # search still ignored it".
         gate_status = str(getattr(result.record, "status", "") or "")
+        metadata = getattr(result.record, "metadata", None) or {}
         gate_failures = tuple(
             str(item) for item in (getattr(result, "gate_failures", ()) or ())
         )
         if not gate_failures:
-            metadata = getattr(result.record, "metadata", None) or {}
             gate_failures = tuple(str(item) for item in (metadata.get("gate_failures") or ()))
+        # The regime's own trace: the calibrated gate keeps evaluating the
+        # requirements ``gate_policy`` switched off and files their verdicts under
+        # ``benchmark_skipped_gates`` instead of failing the candidate.  Dropped
+        # until now, which is why no node could ever say which clauses its judge
+        # had set aside.
+        gate_skipped = tuple(
+            str(item) for item in (metadata.get(BENCHMARK_SKIPPED_GATES_KEY) or ())
+        )
         verdict = FactorVerdict(
             draft=draft,
             status=FactorVerdict.AVAILABLE,
@@ -778,6 +821,7 @@ class DataValidationMiddleware:
             metrics=metrics,
             gate_status=gate_status,
             gate_failures=gate_failures,
+            gate_skipped=gate_skipped,
         )
         self.verdicts.append(verdict)
         return verdict

@@ -203,6 +203,12 @@ class ProcessingResult:
 
 DEVELOPMENT_FALLBACK_SOURCE = "development_fallback"
 
+#: Record metadata key carrying the gate clauses this regime did *not* judge.
+#: Defined here, where the acceptance record is written, and read by the search's
+#: data-validation middleware: the two modules have to agree on one string, and a
+#: second literal in the reader is exactly how the two would drift apart.
+BENCHMARK_SKIPPED_GATES_KEY = "benchmark_skipped_gates"
+
 
 class FactorAcceptanceService:
     """Gate candidates with the calibrated standards of their own family.
@@ -340,7 +346,7 @@ class FactorAcceptanceService:
         metadata = {
             "standards_source": "calibrated",
             "benchmark_percentiles": dict(report.percentiles),
-            "benchmark_skipped_gates": list(report.skipped_gates),
+            BENCHMARK_SKIPPED_GATES_KEY: list(report.skipped_gates),
             "benchmark_profile_available": report.profile_available,
             "standards": calibration.standards.to_payload(),
         }
