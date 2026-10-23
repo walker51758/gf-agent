@@ -354,26 +354,70 @@ _SYSTEM = (
 )
 
 
-def history_prompt_block(history: Sequence[Any]) -> str:
-    """Recent intuitions: title, tags, adopted-or-not.  No Q, on purpose.
+#: How a stored status is said in the prompt.  The word is not the whole
+#: story -- ``proposed`` and ``rejected`` both failed to become a root, and for
+#: opposite reasons -- so the raw status is printed beside it.  The three keys
+#: mirror ``novelty.STATUSES``; ``novelty`` imports this module, so the values
+#: are repeated here rather than imported and a test holds the two together.
+_STATUS_WORDS = {"selected": "已采用", "proposed": "未采用", "rejected": "已弃用"}
 
-    ``history`` is a sequence of :class:`novelty.HistoryEntry`-shaped objects;
-    only the three displayed fields are read.  There is no branch here that
-    would read ``best_q`` even if one were passed -- the plan's reason for
-    withholding it (7.5) is that a number anchors the next round onto variations
-    of whatever already scored, which is the failure mode the whole redesign is
-    meant to escape.
+#: What a missing outcome reads as.  Never ``0``: a round that did not get as
+#: far as writing ``best_q`` back and a round that wrote back a Q of zero are
+#: different facts, and a prompt that renders both as 0 teaches the agent that
+#: its own failures scored zero.
+NOT_WRITTEN_BACK = "未回写"
+
+
+def _format_q(value: Any) -> str:
+    if value is None:
+        return NOT_WRITTEN_BACK
+    return f"{float(value):.4f}"
+
+
+def _format_gate(value: Any) -> str:
+    if value is None:
+        return NOT_WRITTEN_BACK
+    return "已过" if value else "未过"
+
+
+def history_prompt_block(history: Sequence[Any]) -> str:
+    """Recent intuitions with what happened to them (plan 7.2, 7.5).
+
+    ``history`` is a sequence of :class:`novelty.HistoryEntry`-shaped objects.
+    Plan 7.2 says the next round's agent is shown 「这些机制已经试过、结果如何」,
+    so each line carries the tags, the status, the branch's best Q, whether it
+    ever cleared the gate, and the gate's rejection reason when there is one.
+
+    The one thing that must not be printed is a zero where there is no value.
+    A ``proposed`` row whose branch never ran, and a row written before the
+    outcome columns existed, both read 未回写 -- an absent result and a result
+    of zero are different findings, and the agent is being asked to choose the
+    next mechanism on the strength of them.
     """
 
     if not history:
         return ""
     lines = []
     for entry in history:
-        tags = "/".join(getattr(entry, "mechanism_tags", ()))
-        status = getattr(entry, "status", "proposed")
-        adopted = "已采用" if status == "selected" else "未采用"
-        lines.append(f"- {getattr(entry, 'title', '')}｜标签 {tags}｜{adopted}")
-    return "上一轮及更早的直觉（只列标题、机制标签与是否被采用）：\n" + "\n".join(lines) + "\n"
+        tags = "/".join(getattr(entry, "mechanism_tags", ()) or ())
+        status = getattr(entry, "status", "") or ""
+        word = _STATUS_WORDS.get(status)
+        state = f"{status}（{word}）" if word else status
+        line = (
+            f"- {getattr(entry, 'title', '')}｜标签 {tags}｜{state}"
+            f"｜最好 Q {_format_q(getattr(entry, 'best_q', None))}"
+            f"｜门槛 {_format_gate(getattr(entry, 'gate_passed', None))}"
+        )
+        reason = str(getattr(entry, "reason", "") or "").strip()
+        if reason:
+            line += f"｜拒绝原因 {reason}"
+        lines.append(line)
+    return (
+        "上一轮及更早的直觉（标题、机制标签、状态、以及试过之后的结果）：\n"
+        f"「{NOT_WRITTEN_BACK}」表示那一轮没有把结果写回记忆库，不是零。\n"
+        + "\n".join(lines)
+        + "\n"
+    )
 
 
 import json

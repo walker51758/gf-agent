@@ -3,8 +3,9 @@
 Everything here runs against a scripted fake backend.  The point is not that a
 model would produce these drafts -- it is that the *contract* holds whatever it
 produces: five typed drafts, one rewrite on a malformed batch, and a prompt that
-shows the mechanism list, the recent titles with their tags and adoption status,
-and the data families the cache can serve, while withholding Q.
+shows the mechanism list, the recent titles with their tags, adoption status and
+what each mechanism's branch turned out to be, and the data families the cache
+can serve.
 """
 
 from __future__ import annotations
@@ -207,21 +208,89 @@ def test_agent_does_not_pad_a_short_batch() -> None:
 # --- the prompt -------------------------------------------------------------
 
 
-def test_history_block_shows_titles_tags_and_adoption_but_never_q() -> None:
+def test_history_block_shows_what_each_mechanism_tried_and_how_it_went() -> None:
+    """Plan 7.2: the next round is shown 「这些机制已经试过、结果如何」."""
+
     history = [
-        HistoryEntry(title="存货积压与应计异象", mechanism_tags=("inventory_cycle",), status="selected"),
+        HistoryEntry(
+            title="存货积压与应计异象",
+            mechanism_tags=("inventory_cycle",),
+            status="selected",
+            run_id="run1",
+            best_q=0.42,
+            gate_passed=True,
+        ),
         HistoryEntry(title="换手率与流动性溢价", mechanism_tags=("limits_to_arbitrage",), status="proposed"),
+        HistoryEntry(
+            title="限电窗口下的高耗能行业毛利压缩",
+            mechanism_tags=("policy_and_regulation",),
+            status="rejected",
+            run_id="run0",
+            reason="与已入库的供给冲击条目讲同一个机制",
+        ),
     ]
     block = history_prompt_block(history)
     assert "存货积压与应计异象" in block
     assert "inventory_cycle" in block
-    assert "已采用" in block and "未采用" in block
-    assert "Q" not in block
-    assert "q" not in block.lower().replace("quality", "")
+    # Status, and which side of the drop it is on.
+    assert "selected" in block and "已采用" in block
+    assert "proposed" in block and "未采用" in block
+    assert "rejected" in block and "已弃用" in block
+    # The result of the branch that carried it.
+    assert "0.42" in block
+    assert "已过" in block
+    # And why the gate turned the third one down.
+    assert "与已入库的供给冲击条目讲同一个机制" in block
+
     prompt = intuition_prompt(history=history)
     assert "上一轮及更早的直觉" in prompt
-    # Nothing derived from best_q can leak in: the entry type has no such field.
-    assert not hasattr(history[0], "best_q")
+    assert "与已入库的供给冲击条目讲同一个机制" in prompt
+
+
+def test_history_block_renders_a_missing_result_as_not_written_back() -> None:
+    """NULL is 「未回写」, and never 0.
+
+    A branch that never ran and a branch that scored zero are different
+    findings; a prompt that prints both as 0 teaches the agent that its own
+    untested ideas scored zero.
+    """
+
+    entry = HistoryEntry(title="存货积压与应计异象", mechanism_tags=("inventory_cycle",), status="proposed")
+    (line,) = [row for row in history_prompt_block([entry]).splitlines() if row.startswith("- ")]
+    q_segment = line.split("｜最好 Q ", 1)[1].split("｜", 1)[0]
+    gate_segment = line.split("｜门槛 ", 1)[1].split("｜", 1)[0]
+    assert q_segment == "未回写"
+    assert gate_segment == "未回写"
+    assert "0" not in q_segment and "0" not in gate_segment
+    # A row with no reason gets no reason segment at all, rather than a blank one.
+    assert "拒绝原因" not in line
+
+
+def test_a_zero_q_and_a_failed_gate_are_printed_as_values() -> None:
+    """The other side of the same rule, so 未回写 cannot be implemented as a
+    blanket "hide anything falsy"."""
+
+    entry = HistoryEntry(
+        title="存货积压与应计异象",
+        mechanism_tags=("inventory_cycle",),
+        status="selected",
+        best_q=0.0,
+        gate_passed=False,
+    )
+    (line,) = [row for row in history_prompt_block([entry]).splitlines() if row.startswith("- ")]
+    assert "｜最好 Q 0.0000" in line
+    assert "｜门槛 未过" in line
+    assert "未回写" not in line
+
+
+def test_every_closed_status_has_a_word_in_the_history_block() -> None:
+    """``intuition`` repeats the status set instead of importing it (``novelty``
+    imports ``intuition``), so the two lists are held together here."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.intuition import _STATUS_WORDS
+    from rdagent.scenarios.gf_quant.strategy.search.novelty import STATUSES
+
+    assert set(_STATUS_WORDS) == set(STATUSES)
 
 
 def test_prompt_lists_the_data_families_it_is_given() -> None:

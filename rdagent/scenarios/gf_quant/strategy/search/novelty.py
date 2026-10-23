@@ -15,6 +15,10 @@ for one, and the two enumerated columns are closed sets:
   the plan's whole point (7.3 step 5) is that a rewritten holding period is not
   a new idea, so there is nothing to downgrade *to*.
 * ``verdict`` is ``duplicate`` / ``novel`` and nothing else.
+* ``reason`` is the gate's own account of a rejection (plan 7.3 step 6 「保留最近邻
+  和原因」).  It is empty for a row that was not rejected and empty rather than
+  invented when the gate said nothing; it is added to older memory files in
+  place, on open, by :func:`_migrate`.
 
 **The novelty decision** is a model call over the batch and its history, guarded
 so that a call that cannot be understood fails *closed*.  "Fail closed" here
@@ -93,6 +97,7 @@ COLUMNS = (
     "status",
     "nearest_id",
     "verdict",
+    "reason",
     "best_q",
     "gate_passed",
 )
@@ -113,12 +118,24 @@ CREATE TABLE IF NOT EXISTS intuitions (
     status             TEXT NOT NULL CHECK (status IN ('proposed', 'selected', 'rejected')),
     nearest_id         TEXT NOT NULL DEFAULT '',
     verdict            TEXT NOT NULL CHECK (verdict IN ('duplicate', 'novel')),
+    reason             TEXT NOT NULL DEFAULT '',
     best_q             REAL,
     gate_passed        INTEGER
 );
 CREATE INDEX IF NOT EXISTS intuitions_run ON intuitions (run_id);
 CREATE INDEX IF NOT EXISTS intuitions_status ON intuitions (status);
 """
+
+#: Columns added after the first memory file was written.  ``CREATE TABLE IF NOT
+#: EXISTS`` cannot add a column to a table that already exists, so a memory file
+#: from before a column was introduced keeps its old shape and every read of the
+#: new column raises.  Each pair is applied by ``ALTER TABLE`` on open when
+#: ``PRAGMA table_info`` does not list the name; the existing rows survive and
+#: SQLite fills in the declared default.  A rebuild was rejected -- ``reason``
+#: arrives at the same time as the back-filled outcomes it describes, and a
+#: copy-then-drop would be the one operation that can lose the fifteen rows the
+#: table exists to keep.
+_ADDED_COLUMNS: tuple[tuple[str, str], ...] = (("reason", "reason TEXT NOT NULL DEFAULT ''"),)
 
 
 def memory_root() -> Path:
@@ -140,9 +157,33 @@ def default_memory_path() -> Path:
     return memory_root() / MEMORY_FILENAME
 
 
+def _migrate(connection: sqlite3.Connection) -> None:
+    """Bring an existing table up to :data:`_ADDED_COLUMNS`, in place.
+
+    Called on every open, so it has to be a no-op once the column is there --
+    ``PRAGMA table_info`` is the check rather than a version number, because a
+    file that was copied between machines has no trustworthy version to read.
+    """
+
+    present = {row["name"] for row in connection.execute("PRAGMA table_info(intuitions)")}
+    for name, ddl in _ADDED_COLUMNS:
+        if name not in present:
+            connection.execute(f"ALTER TABLE intuitions ADD COLUMN {ddl}")
+    connection.commit()
+
+
 @dataclass(frozen=True)
 class Neighbour:
-    """One recalled intuition, as the judge and the prompt see it."""
+    """One recalled intuition, as the judge and the prompt see it.
+
+    The last four fields are what the row turned out to be, read from the table
+    as it stands.  They are on the object because a recalled mechanism without
+    its outcome answers "have we tried this" and not "how did it go", and the
+    next round's prompt is asked to say the second (plan 7.2).  ``None``
+    means the row has no value in that column -- for ``best_q`` and
+    ``gate_passed`` that is the state of a round that never got as far as
+    writing them back, which is not the same thing as a zero.
+    """
 
     intuition_id: str
     title: str
@@ -155,6 +196,10 @@ class Neighbour:
     direction: str
     status: str
     score: float
+    run_id: str = ""
+    best_q: float | None = None
+    gate_passed: bool | None = None
+    reason: str = ""
 
     @property
     def tag_overlap(self) -> tuple[str, ...]:
@@ -163,17 +208,28 @@ class Neighbour:
 
 @dataclass(frozen=True)
 class HistoryEntry:
-    """What the intuition prompt is shown about the past (plan 7.5).
+    """What the intuition prompt is shown about the past (plan 7.2, 7.5).
 
-    Title, tags and whether it was adopted -- and, by construction, no ``q``
-    field.  The absence is the feature: showing last round's Q anchors a new
-    round onto variations of whatever already scored.  ``best_q`` exists in the
-    table for the report; it is not read here.
+    Title, tags, whether it was adopted, and -- since the round's outcomes are
+    written back to the table -- how the branch that carried it ended up:
+    ``best_q``, whether it ever cleared the gate, and the reason the gate
+    rejected it.  Plan 7.2 is explicit that the next round sees 「这些机制已经
+    试过、结果如何」, so withholding the result would leave the agent proposing
+    mechanisms whose failure is already on record.
+
+    Every one of those may be ``None``: a ``proposed`` row whose branch never
+    ran, or a rejection recorded before the column existed, has no value.  The
+    renderer writes 未回写 for that and never a zero (see
+    :func:`intuition.history_prompt_block`).
     """
 
     title: str
     mechanism_tags: tuple[str, ...]
     status: str
+    run_id: str = ""
+    best_q: float | None = None
+    gate_passed: bool | None = None
+    reason: str = ""
 
     @property
     def adopted(self) -> bool:
@@ -184,6 +240,10 @@ class HistoryEntry:
             "title": self.title,
             "mechanism_tags": list(self.mechanism_tags),
             "status": self.status,
+            "run_id": self.run_id,
+            "best_q": self.best_q,
+            "gate_passed": self.gate_passed,
+            "reason": self.reason,
         }
 
 
@@ -238,6 +298,7 @@ class IntuitionMemory:
             connection.row_factory = sqlite3.Row
             connection.executescript(_SCHEMA)
             connection.commit()
+            _migrate(connection)
             self._connection = connection
         return self._connection
 
@@ -262,6 +323,7 @@ class IntuitionMemory:
         status: str = STATUS_PROPOSED,
         verdict: str = VERDICT_NOVEL,
         nearest_id: str = "",
+        reason: str = "",
         created_at: str | None = None,
     ) -> None:
         """Insert or replace one row.
@@ -269,6 +331,13 @@ class IntuitionMemory:
         Replace rather than insert-or-ignore: a rewrite that lands on the same
         title and mechanism as an earlier draft is the same idea and should
         update in place, not collide.
+
+        ``reason`` is the gate's own account of a rejection -- the judge's
+        sentence, or the intake's statement of why it could not ask (plan 7.3
+        step 6).  Empty for a row that was not rejected, and empty rather than
+        invented when nothing was said: the column is read back by the next
+        round as evidence, and a sentence this module made up would be
+        indistinguishable from one the judge wrote.
         """
 
         if status not in STATUSES:
@@ -281,8 +350,8 @@ class IntuitionMemory:
             INSERT INTO intuitions (
                 intuition_id, run_id, created_at, title, thesis, mechanism,
                 mechanism_tags, signal_source, signal_horizon_days, universe,
-                direction, status, nearest_id, verdict, best_q, gate_passed
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+                direction, status, nearest_id, verdict, reason, best_q, gate_passed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
             ON CONFLICT(intuition_id) DO UPDATE SET
                 run_id=excluded.run_id,
                 created_at=excluded.created_at,
@@ -296,7 +365,8 @@ class IntuitionMemory:
                 direction=excluded.direction,
                 status=excluded.status,
                 nearest_id=excluded.nearest_id,
-                verdict=excluded.verdict
+                verdict=excluded.verdict,
+                reason=excluded.reason
             """,
             (
                 intuition.intuition_id,
@@ -313,6 +383,7 @@ class IntuitionMemory:
                 status,
                 nearest_id,
                 verdict,
+                reason,
             ),
         )
         connection.commit()
@@ -324,13 +395,22 @@ class IntuitionMemory:
         connection.execute("UPDATE intuitions SET status = ? WHERE intuition_id = ?", (status, intuition_id))
         connection.commit()
 
-    def record_outcome(self, intuition: Intuition, *, run_id: str, status: str, created_at: str | None = None) -> None:
+    def record_outcome(
+        self,
+        intuition: Intuition,
+        *,
+        run_id: str,
+        status: str,
+        reason: str = "",
+        created_at: str | None = None,
+    ) -> None:
         self.record(
             intuition,
             run_id=run_id,
             status=status,
             verdict=intuition.verdict,
             nearest_id=intuition.nearest_id,
+            reason=reason,
             created_at=created_at,
         )
 
@@ -363,12 +443,38 @@ class IntuitionMemory:
             row = connection.execute("SELECT COUNT(*) AS n FROM intuitions WHERE run_id = ?", (run_id,)).fetchone()
         return int(row["n"])
 
-    def neighbour_pool(self, *, exclude_ids: Iterable[str] = ()) -> tuple[Neighbour, ...]:
+    def neighbour_pool(
+        self,
+        *,
+        exclude_ids: Iterable[str] = (),
+        current_run_id: str | None = None,
+    ) -> tuple[Neighbour, ...]:
         """Every row that retrieval may consider.
 
-        Excluded: this batch's own ids (they are judged as a batch, not as their
-        own history) and this round's rejected drafts, which are in the table
-        only so the report can name them.
+        Excluded, and only these:
+
+        * this batch's own ids (``exclude_ids``; the batch is judged against its
+          own peers and its history, not against itself);
+        * the drafts **this round** rejected -- ``status == rejected`` and
+          ``run_id == current_run_id``.
+
+        The second exclusion is scoped to the round on purpose.  ``rejected``
+        rows are written while the round is still deciding, so a rewrite can be
+        judged against the idea it was told to move away from (:meth:`_recall`'s
+        ``also`` does the handing over).  Left unscoped, the same exclusion
+        reaches every *later* round as well, and a mechanism the project already
+        found to be a duplicate becomes unfindable: the next round proposes it
+        again, the recall comes back without the one row that names it, and it is
+        judged novel.  A rejected row is a finding -- "this mechanism is the same
+        as that one" -- and it has to stay searchable after the round that found
+        it has ended.
+
+        ``current_run_id=None`` means the caller holds no round: nothing is then
+        hidden on account of status.
+
+        That a run and a round coincide today (one ``produce_round`` per
+        invocation) is what makes the run id the boundary; if a run ever holds
+        several rounds, the boundary has to become the round's own id.
         """
 
         excluded = set(exclude_ids)
@@ -376,7 +482,11 @@ class IntuitionMemory:
         for row in self.rows():
             if row["intuition_id"] in excluded:
                 continue
-            if row["status"] == STATUS_REJECTED:
+            if (
+                current_run_id is not None
+                and row["status"] == STATUS_REJECTED
+                and row["run_id"] == current_run_id
+            ):
                 continue
             pool.append(
                 Neighbour(
@@ -391,16 +501,25 @@ class IntuitionMemory:
                     direction=row["direction"],
                     status=row["status"],
                     score=0.0,
+                    run_id=row["run_id"],
+                    best_q=None if row["best_q"] is None else float(row["best_q"]),
+                    gate_passed=_gate_flag(row["gate_passed"]),
+                    reason=row["reason"],
                 )
             )
         return tuple(pool)
 
     def recent_history(self, limit: int = HISTORY_COUNT) -> tuple[HistoryEntry, ...]:
-        """The last ``limit`` intuitions, newest first, without Q."""
+        """The last ``limit`` intuitions, newest first, with their outcomes.
+
+        Newest first is the order the prompt wants: the mechanism the agent was
+        working on last is the one most likely to be paraphrased again.
+        """
 
         connection = self.connect()
         cursor = connection.execute(
-            "SELECT title, mechanism_tags, status FROM intuitions ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            "SELECT title, mechanism_tags, status, run_id, best_q, gate_passed, reason"
+            " FROM intuitions ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (limit,),
         )
         return tuple(
@@ -408,9 +527,27 @@ class IntuitionMemory:
                 title=row["title"],
                 mechanism_tags=tuple(json.loads(row["mechanism_tags"] or "[]")),
                 status=row["status"],
+                run_id=row["run_id"],
+                best_q=None if row["best_q"] is None else float(row["best_q"]),
+                gate_passed=_gate_flag(row["gate_passed"]),
+                reason=row["reason"],
             )
             for row in cursor.fetchall()
         )
+
+
+def _gate_flag(value: object) -> bool | None:
+    """The stored ``gate_passed`` as three states, not two.
+
+    ``NULL`` is "never written back"; ``0`` is "written back, did not clear the
+    gate".  Collapsing the first into ``False`` would report a branch that never
+    ran as one that failed, which is the difference the next round's prompt is
+    supposed to carry.
+    """
+
+    if value is None:
+        return None
+    return bool(int(value))
 
 
 def utc_now() -> str:
@@ -493,6 +630,10 @@ def nearest_neighbours(
                 direction=neighbour.direction,
                 status=neighbour.status,
                 score=score,
+                run_id=neighbour.run_id,
+                best_q=neighbour.best_q,
+                gate_passed=neighbour.gate_passed,
+                reason=neighbour.reason,
             )
         )
     scored.sort(key=lambda item: (-item.score, item.intuition_id))
@@ -522,6 +663,11 @@ def judge_prompt(
     blocks: list[str] = []
     for index, draft in enumerate(drafts, start=1):
         recalled = neighbours.get(draft.intuition_id, ())
+        # Mechanism only, deliberately: plan 7.2 says the judge dedups by
+        # mechanism and not by result (「查重智能体只按机制判重，不按结果判重」).
+        # The recalled rows carry ``best_q`` / ``gate_passed``, and printing them
+        # here would let a mechanism that scored badly come back ``novel`` simply
+        # because being different from a failure looks attractive.
         recall_text = "\n".join(
             f"    [{row.intuition_id}] {row.title}｜标签 {'/'.join(row.mechanism_tags)}｜{row.mechanism}"
             for row in recalled
@@ -675,20 +821,31 @@ class NoveltyAgent:
         nothing.
 
         It does not retrieve this round's *rejected* drafts either.  Those rows
-        exist so the report can name what was dropped; leaving them in the recall
-        would let a discarded idea veto every later attempt at its own mechanism
-        for the rest of the round.
+        exist so the report can name what was dropped, and so the next round can
+        find them; while this round is still deciding, leaving them in the
+        recall would let a rejected idea veto every later attempt at its own
+        mechanism within the same round.  The exclusion is scoped to this run
+        (see :meth:`IntuitionMemory.neighbour_pool`) -- a rejected row from an
+        earlier round stays visible, because "this mechanism is a duplicate of
+        that one" is a finding, not a discard.
 
         ``also`` is how a rewrite sees what it replaced.  The second pass judges
         one regenerated draft, and the duplicate it exists to differ from has
-        already been written down as ``rejected`` -- invisible to a plain recall.
-        Passing that row back in explicitly is the difference between a rewrite
-        that is checked against its original and one that is only checked against
-        older rounds, which is exactly the case where a paraphrase used to come
-        back ``novel``.
+        already been written down as ``rejected`` -- and is therefore hidden
+        from the plain recall by the rule above.  Passing that row back in
+        explicitly is the difference between a rewrite that is checked against
+        its original and one that is only checked against older rounds, which is
+        exactly the case where a paraphrase used to come back ``novel``.
         """
 
-        pool = self.memory.neighbour_pool() + tuple(also)
+        pooled: dict[str, Neighbour] = {}
+        # The table's own row wins over the passed-in view when an id is in both:
+        # the row carries whatever outcome was written back, the view does not.
+        for row in self.memory.neighbour_pool(current_run_id=self.run_id):
+            pooled.setdefault(row.intuition_id, row)
+        for row in also:
+            pooled.setdefault(row.intuition_id, row)
+        pool = tuple(pooled.values())
         return {
             draft.intuition_id: nearest_neighbours(
                 draft.mechanism_tags,
@@ -752,6 +909,7 @@ class NoveltyAgent:
         first = self.judge(drafts)
         survivors: list[Intuition] = []
         rejected: list[Intuition] = []
+        rejected_reasons: dict[str, str] = {}
         rewritten_titles: list[str] = []
 
         for draft in drafts:
@@ -770,6 +928,10 @@ class NoveltyAgent:
             rewritten = self._rewrite(judged)
             if rewritten is None:
                 rejected.append(_as_rejected(judged, reason=judged.reason or "重写未产出可用草稿"))
+                # The column gets the judge's sentence, not the sentence above:
+                # the latter is this module explaining a dropped slot, and the
+                # table is read back as evidence of what the gate decided.
+                rejected_reasons[judged.intuition_id] = verdict.reason
                 continue
             rewritten_titles.append(rewritten.title)
             # The duplicate is written before its rewrite is judged, so the
@@ -786,6 +948,7 @@ class NoveltyAgent:
                 status=STATUS_REJECTED,
                 verdict=VERDICT_DUPLICATE,
                 nearest_id=judged.nearest_id,
+                reason=verdict.reason,
             )
             second = self.judge((rewritten,), also=(judged,))[rewritten.intuition_id]
             again = rewritten.with_verdict(
@@ -804,9 +967,10 @@ class NoveltyAgent:
                         reason=again.reason or "重写后仍与该机制重复",
                     )
                 )
+                rejected_reasons[again.intuition_id] = second.reason
                 continue
 
-        statuses = self._persist(survivors, rejected)
+        statuses = self._persist(survivors, rejected, reasons=rejected_reasons)
         return NoveltyOutcome(
             accepted=tuple(
                 _with_status(draft, statuses.get(draft.intuition_id, STATUS_PROPOSED)) for draft in survivors
@@ -841,9 +1005,23 @@ class NoveltyAgent:
             return None
         return candidate
 
-    def _persist(self, survivors: Sequence[Intuition], rejected: Sequence[Intuition]) -> dict[str, str]:
-        """Write the round's intake.  Returns id -> status for the survivors."""
+    def _persist(
+        self,
+        survivors: Sequence[Intuition],
+        rejected: Sequence[Intuition],
+        *,
+        reasons: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Write the round's intake.  Returns id -> status for the survivors.
 
+        ``reasons`` carries the judge's rejection sentence per draft.  It is a
+        side channel rather than ``draft.reason`` because the returned
+        :class:`Intuition` objects are given a standing explanation of the drop
+        ("重写后仍与该机制重复") when the judge wrote none, and that sentence is
+        this module's, not the gate's.
+        """
+
+        lookup = reasons or {}
         statuses: dict[str, str] = {}
         for draft in survivors:
             self.memory.record(
@@ -861,12 +1039,19 @@ class NoveltyAgent:
                 status=STATUS_REJECTED,
                 verdict=VERDICT_DUPLICATE,
                 nearest_id=draft.nearest_id,
+                reason=lookup.get(draft.intuition_id, ""),
             )
         return statuses
 
 
 def _as_neighbour(draft: Intuition) -> Neighbour:
-    """A draft in the shape retrieval returns, for the rewrite's recall set."""
+    """A draft in the shape retrieval returns, for the rewrite's recall set.
+
+    The outcome fields stay empty: the draft being handed over is one the
+    current round has just rejected, so it has no branch result to show, and its
+    ``reason`` reaches the memory table through the row it was written to, not
+    through this view.
+    """
 
     return Neighbour(
         intuition_id=draft.intuition_id,

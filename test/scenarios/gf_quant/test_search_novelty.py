@@ -135,6 +135,31 @@ def _judge_json(verdicts: list[tuple[str, str]]) -> str:
 # --- the schema -------------------------------------------------------------
 
 
+#: The table as it was written before ``reason`` existed.  Frozen here on
+#: purpose: the migration is tested against the shape that is actually on disk
+#: in the memory file, not against the current ``_SCHEMA`` minus a string.
+_LEGACY_SCHEMA = """
+CREATE TABLE intuitions (
+    intuition_id       TEXT PRIMARY KEY,
+    run_id             TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    title              TEXT NOT NULL,
+    thesis             TEXT NOT NULL,
+    mechanism          TEXT NOT NULL,
+    mechanism_tags     TEXT NOT NULL,
+    signal_source      TEXT NOT NULL,
+    signal_horizon_days INTEGER NOT NULL,
+    universe           TEXT NOT NULL,
+    direction          TEXT NOT NULL,
+    status             TEXT NOT NULL CHECK (status IN ('proposed', 'selected', 'rejected')),
+    nearest_id         TEXT NOT NULL DEFAULT '',
+    verdict            TEXT NOT NULL CHECK (verdict IN ('duplicate', 'novel')),
+    best_q             REAL,
+    gate_passed        INTEGER
+);
+"""
+
+
 def test_status_and_verdict_are_closed_enumerations_without_a_variant() -> None:
     assert STATUSES == ("proposed", "selected", "rejected")
     assert "variant" not in STATUSES
@@ -205,6 +230,45 @@ def test_default_path_is_under_the_ignored_memory_directory() -> None:
     assert path.name == "intuitions.sqlite"
     assert path.parent.name == "intuition_memory"
     assert "git_ignore_folder" in path.parts
+
+
+def test_an_old_memory_file_gains_the_reason_column_without_losing_rows(tmp_path) -> None:
+    """The migration, against a file that predates the column.
+
+    Rebuilding the table would be the one operation that can lose the rows the
+    table exists to keep, so the check is both that the column arrives and that
+    the row -- including its back-filled outcome -- is still there afterwards.
+    """
+
+    path = tmp_path / "intuitions.sqlite"
+    legacy = sqlite3.connect(str(path))
+    legacy.executescript(_LEGACY_SCHEMA)
+    legacy.execute(
+        "INSERT INTO intuitions (intuition_id, run_id, created_at, title, thesis, mechanism, mechanism_tags,"
+        " signal_source, signal_horizon_days, universe, direction, status, nearest_id, verdict, best_q, gate_passed)"
+        " VALUES ('int_legacy','run0','2026-01-01T00:00:00+00:00','库存积压与应计异象',"
+        "'库存上升而毛利率下滑时，分析师下修滞后一个季度。','分析师跟踪存在时滞。','[\"inventory_cycle\"]',"
+        "'财务报表',60,'全部 A 股','long_short','rejected','int_000','duplicate',0.017,1)"
+    )
+    legacy.commit()
+    legacy.close()
+
+    with IntuitionMemory(path) as memory:
+        columns = {row["name"] for row in memory.connect().execute("PRAGMA table_info(intuitions)")}
+        assert "reason" in columns
+        (row,) = memory.rows()
+        assert row["intuition_id"] == "int_legacy"
+        # A row written before the column existed has no reason to show; SQLite
+        # fills the declared default, so it reads empty rather than NULL.
+        assert row["reason"] == ""
+        assert row["best_q"] == pytest.approx(0.017)
+        assert row["gate_passed"] == 1
+
+    # Opening again is the ordinary path, and the migration must be a no-op
+    # there -- a second ALTER TABLE on an existing column raises.
+    with IntuitionMemory(path) as memory:
+        assert memory.count() == 1
+        assert memory.recent_history()[0].reason == ""
 
 
 # --- retrieval --------------------------------------------------------------
@@ -378,6 +442,129 @@ def test_a_duplicate_that_stays_duplicate_is_dropped_and_stored_rejected(tmp_pat
     memory.close()
 
 
+def test_a_rejected_row_stores_the_judges_reason(tmp_path) -> None:
+    """Plan 7.3 step 6: 「保留最近邻和原因」, and the reason has to be readable.
+
+    Before this the sentence lived only in the report text, so the next round
+    could see that a mechanism had been dropped but not what the gate said about
+    it.
+    """
+
+    memory = _memory(tmp_path)
+    drafts = _drafts(2)
+    original, replacement = drafts[0], _rewrite_draft()
+    first = json.dumps(
+        [
+            {
+                "intuition_id": drafts[0].intuition_id,
+                "verdict": "duplicate",
+                "nearest_id": "",
+                "reason": "与历史上的存货积压条目讲同一套现金流逻辑",
+                "steer": "换一个机制族",
+            },
+            {
+                "intuition_id": drafts[1].intuition_id,
+                "verdict": "novel",
+                "nearest_id": "",
+                "reason": "新机制",
+                "steer": "",
+            },
+        ],
+        ensure_ascii=False,
+    )
+    second = json.dumps(
+        [
+            {
+                "intuition_id": replacement.intuition_id,
+                "verdict": "duplicate",
+                "nearest_id": drafts[0].intuition_id,
+                "reason": "换了股票池仍是同一套应计与修正时滞",
+                "steer": "换一个机制族",
+            }
+        ],
+        ensure_ascii=False,
+    )
+    outcome = _agent(memory, _Judge([first, second]), lambda draft: replacement).ensure_novel(drafts)
+    assert outcome.dropped_slots == 1
+    rows = {row["intuition_id"]: row for row in memory.rows()}
+    # The original, written so the rewrite could be judged against it.
+    assert rows[original.intuition_id]["status"] == STATUS_REJECTED
+    assert rows[original.intuition_id]["reason"] == "与历史上的存货积压条目讲同一套现金流逻辑"
+    # The rewrite that stayed a duplicate: the reason it was dropped.
+    assert rows[replacement.intuition_id]["status"] == STATUS_REJECTED
+    assert rows[replacement.intuition_id]["reason"] == "换了股票池仍是同一套应计与修正时滞"
+    memory.close()
+
+
+def test_a_rejection_with_no_reason_stores_nothing_rather_than_a_sentence(tmp_path) -> None:
+    """An empty judge reason is stored as empty, and stays distinguishable.
+
+    The returned objects carry a standing explanation of the drop so the report
+    can say why a slot is empty; that sentence is this module's and must not be
+    written into the column, which is read afterwards as evidence of what the
+    gate itself said.
+    """
+
+    memory = _memory(tmp_path)
+    drafts = _drafts(2)
+    replacement = _rewrite_draft()
+    first = json.dumps(
+        [
+            {
+                "intuition_id": drafts[0].intuition_id,
+                "verdict": "duplicate",
+                "nearest_id": "",
+                "reason": "",
+                "steer": "",
+            },
+            {
+                "intuition_id": drafts[1].intuition_id,
+                "verdict": "novel",
+                "nearest_id": "",
+                "reason": "",
+                "steer": "",
+            },
+        ],
+        ensure_ascii=False,
+    )
+    second = json.dumps(
+        [
+            {
+                "intuition_id": replacement.intuition_id,
+                "verdict": "duplicate",
+                "nearest_id": drafts[0].intuition_id,
+                "reason": "",
+                "steer": "",
+            }
+        ],
+        ensure_ascii=False,
+    )
+    outcome = _agent(memory, _Judge([first, second]), lambda draft: replacement).ensure_novel(drafts)
+    rows = {row["intuition_id"]: row for row in memory.rows()}
+    assert rows[drafts[0].intuition_id]["reason"] == ""
+    assert rows[replacement.intuition_id]["reason"] == ""
+    # The report still gets an explanation for the empty slot.
+    assert outcome.rejected[0].reason == "重写后仍与该机制重复"
+    memory.close()
+
+
+def test_record_and_record_outcome_forward_the_reason(tmp_path) -> None:
+    memory = _memory(tmp_path)
+    drafts = _drafts(2)
+    memory.record(drafts[0], run_id="run1", status=STATUS_REJECTED, reason="与历史条目语义相同")
+    memory.record_outcome(drafts[1], run_id="run1", status=STATUS_REJECTED, reason="重写后仍重复")
+    rows = {row["intuition_id"]: row["reason"] for row in memory.rows()}
+    assert rows[drafts[0].intuition_id] == "与历史条目语义相同"
+    assert rows[drafts[1].intuition_id] == "重写后仍重复"
+    # Re-recording the same idea replaces the sentence with the later verdict:
+    # a stale reason is read back as evidence, so it must not outlive the
+    # judgement that replaced it.
+    memory.record(drafts[0], run_id="run1", status=STATUS_REJECTED, reason="第二次判定")
+    rows = {row["intuition_id"]: row["reason"] for row in memory.rows()}
+    assert rows[drafts[0].intuition_id] == "第二次判定"
+    memory.close()
+
+
 def test_the_store_never_contains_a_variant_status_after_a_drop(tmp_path) -> None:
     memory = _memory(tmp_path)
     drafts = _drafts(2)
@@ -525,21 +712,31 @@ def test_second_round_sees_the_first_round_in_its_recall(tmp_path) -> None:
     memory.close()
 
 
-def test_history_for_the_prompt_carries_titles_tags_and_adoption_without_q(tmp_path) -> None:
+def test_history_for_the_prompt_carries_the_outcome_of_each_mechanism(tmp_path) -> None:
     memory = _memory(tmp_path)
     drafts = _drafts(2)
     memory.record(drafts[0], run_id="run1", status=STATUS_SELECTED)
-    memory.record(drafts[1], run_id="run1", status=STATUS_PROPOSED)
+    memory.record(drafts[1], run_id="run1", status=STATUS_REJECTED, reason="与历史条目语义相同")
     memory.write_branch_result(drafts[0].intuition_id, best_q=0.42, gate_passed=True)
 
     history = memory.recent_history(limit=20)
-    assert {entry.title for entry in history} == {drafts[0].title, drafts[1].title}
-    adopted = {entry.title: entry.adopted for entry in history}
-    assert adopted[drafts[0].title] and not adopted[drafts[1].title]
-    for entry in history:
-        payload = entry.as_payload()
-        assert set(payload) == {"title", "mechanism_tags", "status"}
-        assert "q" not in json.dumps(payload).lower()
+    by_title = {entry.title: entry for entry in history}
+    adopted = by_title[drafts[0].title]
+    assert adopted.adopted is True
+    assert adopted.best_q == pytest.approx(0.42)
+    assert adopted.gate_passed is True
+    assert adopted.run_id == "run1"
+    assert adopted.reason == ""
+    dropped = by_title[drafts[1].title]
+    # Not written back is None, not False and not 0: the difference is what the
+    # prompt is asked to render honestly.
+    assert dropped.best_q is None
+    assert dropped.gate_passed is None
+    assert dropped.reason == "与历史条目语义相同"
+    payload = dropped.as_payload()
+    assert payload["best_q"] is None and payload["gate_passed"] is None
+    assert payload["reason"] == "与历史条目语义相同"
+    assert payload["run_id"] == "run1"
     memory.close()
 
 
@@ -604,20 +801,115 @@ def test_the_system_message_carries_the_whole_clause_verbatim() -> None:
 # --- what retrieval may and may not see -------------------------------------
 
 
-def test_a_rejected_draft_is_not_recalled(tmp_path) -> None:
-    """F2: a discarded idea must not veto later attempts at its mechanism."""
+def test_only_this_rounds_rejections_are_hidden_from_the_pool(tmp_path) -> None:
+    """The scoping of the rejection rule, which is the whole point.
+
+    A rejected row is a finding -- "this mechanism is the same as that one".
+    Hiding it while the round is still deciding stops a dropped draft from
+    vetoing its own rewrite; hiding it from *later* rounds as well makes the
+    finding unreachable, and the next round proposes the same mechanism against
+    a recall that has been filtered to remove the row naming it.
+    """
 
     memory = _memory(tmp_path)
     (rejected,) = _drafts(1)
-    memory.record(rejected, run_id="run1", status=STATUS_REJECTED, verdict=VERDICT_NOVEL)
-    assert memory.neighbour_pool() == ()
+    memory.record(
+        rejected,
+        run_id="run1",
+        status=STATUS_REJECTED,
+        verdict=VERDICT_DUPLICATE,
+        nearest_id="int_000",
+        reason="与已入库的存货条目同一机制",
+    )
+    (kept_draft,) = parse_intuitions(json.dumps([_payload(7)], ensure_ascii=False))
+    memory.record(kept_draft, run_id="run1", status=STATUS_PROPOSED, verdict=VERDICT_NOVEL)
+
+    # Later round: the rejection is evidence and must be retrievable.
+    later = {row.intuition_id: row for row in memory.neighbour_pool(current_run_id="run2")}
+    assert rejected.intuition_id in later
+    assert kept_draft.intuition_id in later
+    assert later[rejected.intuition_id].reason == "与已入库的存货条目同一机制"
+    assert later[rejected.intuition_id].run_id == "run1"
+
+    # Its own round: dropped, because it is the idea whose rewrite is in flight.
+    own_round = {row.intuition_id for row in memory.neighbour_pool(current_run_id="run1")}
+    assert rejected.intuition_id not in own_round
+    assert kept_draft.intuition_id in own_round
+
+    # Without a round in hand nothing is hidden on account of status.
+    assert rejected.intuition_id in {row.intuition_id for row in memory.neighbour_pool()}
+
+    # ``exclude_ids`` still removes whatever the caller names.
+    assert rejected.intuition_id not in {
+        row.intuition_id for row in memory.neighbour_pool(exclude_ids=[rejected.intuition_id], current_run_id="run2")
+    }
     memory.close()
 
-    kept_memory = _memory(tmp_path / "kept")
-    (kept_draft,) = parse_intuitions(json.dumps([_payload(7)], ensure_ascii=False))
-    kept_memory.record(kept_draft, run_id="run1", status=STATUS_PROPOSED, verdict=VERDICT_NOVEL)
-    assert [row.intuition_id for row in kept_memory.neighbour_pool()] == [kept_draft.intuition_id]
-    kept_memory.close()
+
+def test_a_mechanism_rejected_in_an_earlier_round_reaches_the_next_rounds_recall(tmp_path) -> None:
+    """End to end through the agent: the id has to be in the *prompt*.
+
+    The pool test above says the row is eligible; this one says the eligibility
+    reaches the judge.  Without it the fix could be undone by ``_recall``
+    passing no round at all (which would be right) or by a later filter (which
+    would not), and the store-level assertion would not notice.
+    """
+
+    memory = _memory(tmp_path)
+    (dropped,) = _drafts(1)  # payload 0
+    memory.record(
+        dropped,
+        run_id="run1",
+        status=STATUS_REJECTED,
+        verdict=VERDICT_DUPLICATE,
+        nearest_id="int_000",
+        reason="与已入库的存货条目同一机制",
+    )
+    # A different draft -- different id, same mechanism tags, near-identical
+    # wording -- which is exactly the "same idea in new clothes" the bug let
+    # through.
+    (retry,) = parse_intuitions(json.dumps([_payload(11)], ensure_ascii=False))
+    judge = _Judge([_judge_json([(retry.intuition_id, "novel")])])
+    _agent(memory, judge, run_id="run2").ensure_novel((retry,))
+    assert dropped.intuition_id in judge.prompts[0]
+
+    # And the same draft judged inside the round that rejected it does not see
+    # it, so the original assertion still holds where it was meant to.
+    same_round = _Judge([_judge_json([(retry.intuition_id, "novel")])])
+    _agent(memory, same_round, run_id="run1").ensure_novel((retry,))
+    assert dropped.intuition_id not in same_round.prompts[0]
+    memory.close()
+
+
+def test_a_recalled_row_carries_the_three_states_of_an_outcome(tmp_path) -> None:
+    """``best_q``/``gate_passed`` survive retrieval, and NULL stays NULL.
+
+    ``gate_passed`` is three states: never written back, written back true,
+    written back false.  A pool that folds the first into ``False`` reports a
+    branch that never ran as one that failed.
+    """
+
+    memory = _memory(tmp_path)
+    drafts = parse_intuitions(json.dumps([_payload(3), _payload(4)], ensure_ascii=False))
+    for draft in drafts:
+        memory.record(draft, run_id="run0", status=STATUS_PROPOSED, verdict=VERDICT_NOVEL)
+    memory.write_branch_result(drafts[0].intuition_id, best_q=0.0, gate_passed=False)
+
+    pool = {row.intuition_id: row for row in memory.neighbour_pool(current_run_id="run9")}
+    ran = pool[drafts[0].intuition_id]
+    assert ran.best_q == pytest.approx(0.0)
+    assert ran.gate_passed is False
+    never = pool[drafts[1].intuition_id]
+    assert never.best_q is None
+    assert never.gate_passed is None
+
+    # ``nearest_neighbours`` rebuilds each row to attach its score; the outcome
+    # fields have to travel with it or the prompt silently loses them.
+    ranked = nearest_neighbours(drafts[1].mechanism_tags, "存货周转", tuple(pool.values()))
+    by_id = {row.intuition_id: row for row in ranked}
+    assert by_id[drafts[0].intuition_id].gate_passed is False
+    assert by_id[drafts[1].intuition_id].gate_passed is None
+    memory.close()
 
 
 def test_a_draft_never_sees_itself_in_its_own_recall(tmp_path) -> None:
