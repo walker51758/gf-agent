@@ -68,7 +68,15 @@ class _RejectMiddleware:
 
 
 class _FactorAgent:
-    """Returns scripted complete sets; records what the expansion asked for."""
+    """Returns scripted complete sets; records what the expansion asked for.
+
+    A set that reproduces ``existing`` is skipped here rather than offered: the
+    prompt already tells the agent what the node holds and asks it to move, so a
+    double that kept re-proposing the node's own factors would be modelling a
+    failure the real agent is instructed to avoid.  It also matters arithmetically
+    -- an expansion now needs ``min(2, k)`` usable plans (plan 5.4), and the
+    expansion of a factor child asks its own set's parent for two *new* sets.
+    """
 
     def __init__(self, sets, *, middleware=None) -> None:
         self.sets = list(sets)
@@ -78,11 +86,19 @@ class _FactorAgent:
 
     def propose_sets(self, intuition, *, count, feedback="", existing=(), avoid=()):
         self.calls.append({"count": int(count), "existing": tuple(existing)})
-        return tuple(self.sets[: int(count)])
+        held = tuple(existing)
+        fresh = [item for item in self.sets if tuple(draft.name for draft in item) != held]
+        return tuple(fresh[: int(count)])
 
 
 class _StrategyEngine:
-    """One candidate per call, over whatever factor set the context names."""
+    """One candidate per call, over whatever factor set the context names.
+
+    Each call moves ``top_n`` by one.  A real engine asked twice does not answer
+    the same configuration twice; a double that did would be deduplicated to a
+    single plan ("strategy #1 repeats an earlier proposal"), which would make the
+    shape tests measure the double rather than the wiring.
+    """
 
     def __init__(self) -> None:
         self.calls = 0
@@ -93,7 +109,7 @@ class _StrategyEngine:
         return StrategyCandidate(
             name=f"strategy_{self.calls}",
             universe=DEFAULT_UNIVERSE,
-            composition=CompositionSpec(top_n=8),
+            composition=CompositionSpec(top_n=7 + self.calls),
             factor_names=names,
             rule="cross-sectional rank blend",
             signal=SignalSpec(blend_weights={name: 1.0 for name in names}),
@@ -220,7 +236,7 @@ def test_a_failed_root_without_a_strategy_gets_factor_plans_only() -> None:
     """No strategy to edit and a failed measurement: fix the factors first."""
 
     source = _source(
-        [_drafts("a", "c")],
+        [_drafts("a", "c"), _drafts("a", "d")],
         critique=_critique_json(factor="把 a 的窗口拉长到 20 日", strategy=None),
     )
     engine = _engine(source)
@@ -228,17 +244,23 @@ def test_a_failed_root_without_a_strategy_gets_factor_plans_only() -> None:
 
     children = engine.expand(node)
 
-    assert [child.node_kind for child in children] == [EDGE_FACTOR_EDIT]
+    assert [child.node_kind for child in children] == [EDGE_FACTOR_EDIT, EDGE_FACTOR_EDIT]
+    assert {child.factor_names for child in children} == {("a", "c"), ("a", "d")}
 
 
 # ---- the three shapes --------------------------------------------------------
 
 
 def test_a_factor_only_expansion_rebinds_the_kept_strategy() -> None:
-    """Only the factor set moves; the blend weight follows the swap."""
+    """Only the factor set moves; the blend weight follows the swap.
+
+    Both plans replace ``b`` with a fresh factor, so both have to inherit its
+    weight rather than the mean.  The assertion is per child because the rule
+    gives a fork two plans; a single plan would be a failed expansion.
+    """
 
     source = _source(
-        [_drafts("a", "c")],
+        [_drafts("a", "c"), _drafts("a", "d")],
         critique=_critique_json(factor="把 a 的窗口拉长到 20 日", strategy=None),
     )
     engine = _engine(source)
@@ -247,13 +269,16 @@ def test_a_factor_only_expansion_rebinds_the_kept_strategy() -> None:
 
     children = engine.expand(node)
 
-    assert len(children) == 1
-    child = children[0]
-    assert child.node_kind == EDGE_FACTOR_EDIT
-    assert child.factor_names == ("a", "c")
-    # b left and c arrived, so c inherits b's weight rather than the mean.
-    assert child.signal.blend_weights["c"] == 2.5
-    assert "b" not in child.signal.blend_weights
+    assert len(children) == 2
+    for child in children:
+        assert child.node_kind == EDGE_FACTOR_EDIT
+        assert "b" not in child.signal.blend_weights
+        incoming = [name for name in child.factor_names if name not in ("a", "b")]
+        assert len(incoming) == 1, child.factor_names
+        # b left and the incoming factor arrived, so it inherits b's weight
+        # rather than the mean.
+        assert child.signal.blend_weights[incoming[0]] == 2.5
+    assert {child.factor_names for child in children} == {("a", "c"), ("a", "d")}
 
 
 def test_a_strategy_only_expansion_keeps_the_factor_set() -> None:
@@ -268,8 +293,11 @@ def test_a_strategy_only_expansion_keeps_the_factor_set() -> None:
 
     children = engine.expand(node)
 
-    # k=2 at this budget, so one strategy plan per credit the expansion asked for;
-    # what matters is that every child is a strategy edit over the same factors.
+    # k=2 at this budget, so the expansion asks the strategy channel for two
+    # plans; what matters is that every child is a strategy edit over the same
+    # factors.  The double moves top_n per call, which is what lets two distinct
+    # plans exist at all -- an engine answering the same configuration twice is
+    # deduplicated to one, and one plan is not a fork.
     assert children
     assert {child.node_kind for child in children} == {EDGE_STRATEGY_EDIT}
     assert {child.factor_names for child in children} == {("a", "b")}
@@ -358,7 +386,10 @@ def test_two_branches_each_reach_a_second_layer() -> None:
     """
 
     source = _source(
-        [_drafts("a", "c"), _drafts("b", "d")],
+        # Three sets, because the second layer runs under the factor child whose
+        # own set is ("a", "c"): the double skips that one, and a fork needs two
+        # fresh sets under it rather than the single one the old fixture left.
+        [_drafts("a", "c"), _drafts("b", "d"), _drafts("b", "e")],
         critique=_critique_json(factor="把 a 拉长到 20 日", strategy="把 top_n 调到 12"),
     )
     engine = _engine(source)
@@ -382,7 +413,7 @@ def test_a_credit_is_spent_only_when_a_backtest_actually_runs() -> None:
     """Expanding costs nothing; the first simulate is what charges."""
 
     source = _source(
-        [_drafts("a", "c")],
+        [_drafts("a", "c"), _drafts("a", "d")],
         critique=_critique_json(factor="把 a 拉长到 20 日", strategy=None),
     )
     engine = _engine(source, credits=10)
@@ -446,7 +477,7 @@ def test_the_critique_lands_on_the_child_it_produced() -> None:
     """The report reads "this configuration exists because of that critique"."""
 
     source = _source(
-        [_drafts("a", "c")],
+        [_drafts("a", "c"), _drafts("a", "d")],
         critique=_critique_json(factor="把 a 拉长到 20 日", strategy=None),
     )
     engine = _engine(source)
