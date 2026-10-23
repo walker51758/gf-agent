@@ -75,6 +75,25 @@ NO_CHANGE_SUMMARY = "（未记录改动摘要）"
 #: about the same cache.
 COVERAGE_REPORT_FILENAME = "coverage_report.json"
 
+#: The counters plan 6.4's model-call guard reports, in the order the markdown
+#: prints them.  Named once so the JSON and the markdown cannot drift apart, and
+#: so a payload that lost a field is reported as missing instead of defaulted to
+#: zero -- "the guard counted nothing" and "nobody counted" are different facts.
+LLM_COUNTER_FIELDS = (
+    "calls",
+    "limit",
+    "hit_limit",
+    "limit_hits",
+    "cache_hits",
+    "cache_misses",
+    "cache_entries",
+    "timeouts",
+    "timeout_seconds",
+    "calls_by_method",
+    "round_id",
+    "cache_path",
+)
+
 
 CRITIQUE_FIELDS = (
     "source",
@@ -338,6 +357,50 @@ def _data_coverage(cache_root: str | Path | None) -> dict[str, Any]:
     }
 
 
+def _llm_section(
+    payload: Mapping[str, Any] | None,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Plan 6.4's three guards, as the run's own guard counted them.
+
+    Every number comes from the guard object and none is recomputed here: a
+    total derived in the report would be a second version of the guard's count,
+    and the two would disagree the day one of them changed.  What the report does
+    compute is the one check a reader can make without the guard -- whether the
+    counters close -- and it prints the verdict beside them.
+
+    ``payload is None`` means no guard was installed, and every field is null
+    with the run's reason.  A zero would read as "the guard ran and counted
+    nothing", which is the opposite claim.
+    """
+
+    blank: dict[str, Any] = dict.fromkeys(LLM_COUNTER_FIELDS)
+    blank["reconciles"] = None
+    if payload is None:
+        return {
+            **blank,
+            "reason": reason or "no guard was installed, so no call was counted",
+        }
+    section = dict(blank)
+    missing: list[str] = []
+    for name in LLM_COUNTER_FIELDS:
+        if name not in payload:
+            missing.append(name)
+            continue
+        section[name] = payload[name]
+    section["reason"] = (
+        None if not missing else "the guard payload does not carry " + ", ".join(missing)
+    )
+    # A cache miss is every prompt that was not served from the cache: the calls
+    # actually made, plus the ones refused at the ceiling.  Printing the check
+    # lets a reader confirm the guard's arithmetic instead of trusting it.
+    counters = [section["calls"], section["cache_misses"], section["limit_hits"]]
+    if all(isinstance(value, int) and not isinstance(value, bool) for value in counters):
+        calls, misses, refusals = counters
+        section["reconciles"] = misses == calls + refusals
+    return section
+
+
 def build_report(
     state: SidecarState,
     *,
@@ -345,16 +408,18 @@ def build_report(
     journal_events: Sequence[Mapping[str, Any]] | None = None,
     cache_root: str | Path | None = None,
     intuition_round: Mapping[str, Any] | None = None,
+    llm: Mapping[str, Any] | None = None,
+    llm_reason: str = "",
 ) -> dict[str, Any]:
     """Group every leaf under its branch, rank the readable ones, keep the rest.
 
     ``run_frequency`` is only the fallback label for a node that never named its
     own cadence; a node that chose one reports what it chose.
 
-    ``journal_events``, ``cache_root`` and ``intuition_round`` feed the two
-    sections the sidecar cannot answer (the readings and the data coverage).
-    Each is optional, and each says in its own section what it would have needed
-    when it is absent.
+    ``journal_events``, ``cache_root``, ``intuition_round`` and ``llm`` feed the
+    sections the sidecar cannot answer (the readings, the data coverage and the
+    model calls).  Each is optional, and each says in its own section what it
+    would have needed when it is absent.
     """
 
     nodes = state.nodes
@@ -449,6 +514,7 @@ def build_report(
         },
         "readings": readings,
         "data_coverage": _data_coverage(cache_root),
+        "llm": _llm_section(llm, llm_reason),
         # Filled in by the run after the report is assembled, because it needs the
         # novelty memory handle and the writing happens against a live table.  The
         # key is present as ``None`` when nobody attempted it, so a reader can
@@ -725,6 +791,51 @@ def _coverage_lines(coverage: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _llm_lines(llm: Mapping[str, Any]) -> list[str]:
+    """The three model-call guards of plan 6.4, in one block.
+
+    Printed even when nothing was counted, because "no guard was installed" is
+    the answer to the question this section asks; a missing section would look
+    like a report from before the field existed.
+    """
+
+    if not llm:
+        return []
+    lines = ["## Model calls", ""]
+    calls = llm.get("calls")
+    if calls is None:
+        lines.append(f"- not guarded: {llm.get('reason') or 'no reason recorded'}")
+        lines.append("")
+        return lines
+    ceiling = "ceiling reached" if llm.get("hit_limit") else "below the ceiling"
+    lines.append(f"- calls: {calls} of a {llm.get('limit')}-call ceiling ({ceiling})")
+    lines.append(f"- refused at the ceiling: {llm.get('limit_hits')}")
+    cache_path = llm.get("cache_path")
+    where = f"file `{cache_path}`" if cache_path else "kept in memory only (the run named no cache directory)"
+    lines.append(
+        f"- prompt cache: {llm.get('cache_hits')} hits, {llm.get('cache_misses')} misses, "
+        f"{llm.get('cache_entries')} entries, {where}"
+    )
+    lines.append(
+        f"- timeouts: {llm.get('timeouts')} "
+        f"(ceiling {_number(llm.get('timeout_seconds'), places=1)}s per call)"
+    )
+    by_method = llm.get("calls_by_method") or {}
+    if by_method:
+        rendered = ", ".join(f"{name} {count}" for name, count in sorted(by_method.items()))
+        lines.append(f"- by call shape: {rendered}")
+    if llm.get("reason"):
+        lines.append(f"- note: {llm['reason']}")
+    if llm.get("reconciles") is False:
+        lines.append(
+            f"> The guard's counters do not close: {llm.get('cache_misses')} cache misses against "
+            f"{calls} calls plus {llm.get('limit_hits')} refusals. The call count is the number the "
+            "ceiling was applied to; read the other two with that in mind."
+        )
+    lines.append("")
+    return lines
+
+
 def _writeback_lines(writeback: Mapping[str, Any]) -> list[str]:
     """What the run wrote back into the intuition table, and what it did not.
 
@@ -787,6 +898,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.append("")
     lines.extend(_reading_lines(report.get("readings") or {}))
     lines.extend(_coverage_lines(report.get("data_coverage") or {}))
+    lines.extend(_llm_lines(report.get("llm") or {}))
     lines.extend(_writeback_lines(report.get("intuition_writeback") or {}))
 
     for branch_index, branch in enumerate(report.get("branches") or (), start=1):

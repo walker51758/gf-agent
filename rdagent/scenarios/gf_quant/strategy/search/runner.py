@@ -89,6 +89,10 @@ from rdagent.scenarios.gf_quant.strategy.search.journal import (
     journal_path,
     read_events,
 )
+from rdagent.scenarios.gf_quant.strategy.search.llm_guard import (
+    CACHE_DIRECTORY_NAME,
+    LlmGuard,
+)
 from rdagent.scenarios.gf_quant.strategy.search.report import build_report, write_report
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
     load_state,
@@ -618,14 +622,32 @@ class DeclaredProposalSource:
         return proposals
 
 
-def _resolve_agent_backend() -> Any | None:
-    """The repository's LLM backend for the four agents, or ``None``.
+def _resolve_agent_backend(
+    *,
+    cache_dir: str | Path | None = None,
+    round_id: str | None = None,
+) -> Any | None:
+    """The repository's LLM backend, wrapped in this round's guard, or ``None``.
 
     Configuration goes through ``configure_gf_llm_backend`` -- the same entry
     point the two GF loops and the factor proposer use -- so there is one
     settings path rather than a fourth.  A missing credential is ``None`` and the
     caller records it: a run with no model has no intuition, and inventing one is
     the failure this returns instead of.
+
+    The backend comes back inside an :class:`LlmGuard`, which is where plan 6.4's
+    three model-call guards live.  One instance per invocation, because the
+    ceiling is 单轮: the caller builds this once and hands it to every agent in
+    the chain, so five agents spend from one count rather than five agents
+    spending 200 calls each.  ``round_id`` names the prompt cache file and
+    ``cache_dir`` places it, both under this run's own work directory, so a
+    continuation that reuses the directory starts with an empty cache.
+
+    A caller that injects its own backend through ``run_search(agent_backend=…)``
+    does not come through here and is not wrapped.  That is deliberate on the
+    tests' account -- a cache between a scripted backend and its assertions would
+    stop the second identical prompt from reaching the script -- and the run says
+    in the report that the guard was not installed, rather than reporting zeros.
     """
 
     from rdagent.app.gf_rd_loop.conf import configure_gf_llm_backend
@@ -634,7 +656,7 @@ def _resolve_agent_backend() -> Any | None:
     try:
         from rdagent.oai.llm_utils import APIBackend
 
-        return APIBackend()
+        return LlmGuard(APIBackend(), cache_dir=cache_dir, round_id=round_id)
     except Exception as error:  # noqa: BLE001 - reported by the caller as a note
         warnings.warn(f"LLM backend unavailable for the agent chain: {type(error).__name__}: {error}", stacklevel=2)
         return None
@@ -921,10 +943,42 @@ def run_search(
     # minted here and the sidecar got a second one minted below, so the table was
     # stamped with an id no file ever named.
     run_id = f"search_{uuid.uuid4().hex[:12]}"
+    # Plan 6.4's model-call guards.  Held out here rather than inside the branch
+    # below because the report reads their counters after the loop has finished,
+    # and it has to read the object the agents actually called through.  Both stay
+    # empty when no guard was installed, and ``llm_guard_reason`` then carries the
+    # run's own words for why -- the report never prints a zero for "not measured".
+    llm_guard: LlmGuard | None = None
+    llm_guard_reason = "no agent chain ran in this invocation, so no model call was made to guard"
     if proposals is None:
         if agent_chain:
-            backend_object = agent_backend if agent_backend is not None else _resolve_agent_backend()
+            if agent_backend is not None:
+                backend_object = agent_backend
+                llm_guard_reason = (
+                    "the caller injected the backend, so the per-round call ceiling, the per-call "
+                    "timeout and the prompt cache were not installed on it"
+                )
+            else:
+                backend_object = _resolve_agent_backend(
+                    cache_dir=work / CACHE_DIRECTORY_NAME, round_id=run_id
+                )
+                if isinstance(backend_object, LlmGuard):
+                    # One guard for the whole chain: it goes to the strategy engine
+                    # and the factor agent below and, through
+                    # ``build_agent_proposal_source``, to intuition, novelty and
+                    # critique.  Five agents, one count and one cache, which is
+                    # what 「单轮最多 200 次」 means -- per agent it would be 1000.
+                    llm_guard = backend_object
+                elif backend_object is not None:
+                    # Only reachable when this function has been replaced: the
+                    # real one always returns a guard or ``None``.  Said plainly
+                    # rather than reported as "no agent chain ran", which would
+                    # be a different -- and false -- explanation.
+                    llm_guard_reason = (
+                        "the resolved backend came back unguarded, so no call was counted"
+                    )
             if backend_object is None:
+                llm_guard_reason = "no LLM backend was available, so no model call was made to guard"
                 notes.append("no LLM backend: the four-agent root chain cannot produce roots")
                 proposals = DeclaredProposalSource(factor_names=resolved_names, seed_count=root_count)
                 notes.append("proposal source: declared factor sets (the agent chain found no backend)")
@@ -1181,6 +1235,11 @@ def run_search(
             journal_events=read_events(journal_path(sidecar_dir)) if journal_enabled else None,
             cache_root=search_cache.root,
             intuition_round=_round_tally(proposals),
+            # The guard's own counters, read here and not recomputed: the report
+            # says what the object counted, and says why there is no count when
+            # no guard was installed.
+            llm=None if llm_guard is None else llm_guard.as_payload(),
+            llm_reason=llm_guard_reason,
         )
         # Plan 7.5, before the file is rendered: the intuition table and the
         # report are two statements about one run, and a back-fill done after the

@@ -896,3 +896,106 @@ def test_the_table_and_the_sidecar_name_the_same_run(tmp_path: Path, monkeypatch
     assert rows[0]["run_id"] == handed[0]
     assert rows[0]["run_id"] == state.run_id, "the table must be filterable by the sidecar's id"
     assert rows[0]["run_id"] == run.run_id
+
+
+# ---- plan 6.4: the model-call guards ----------------------------------------
+
+
+def _llm_payload(**overrides: object) -> dict:
+    payload: dict = {
+        "calls": 7,
+        "limit": 200,
+        "hit_limit": False,
+        "limit_hits": 0,
+        "cache_hits": 2,
+        "cache_misses": 7,
+        "cache_entries": 7,
+        "timeouts": 1,
+        "timeout_seconds": 300.0,
+        "calls_by_method": {"create": 3, "build_messages_and_create_chat_completion": 4},
+        "round_id": "search_abc",
+        "cache_path": "C:/runs/one/llm_cache/llm_cache_search_abc.jsonl",
+        "reason": None,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_the_guards_counters_are_printed_as_they_were_counted(tmp_path: Path) -> None:
+    report = build_report(_sidecar(tmp_path), llm=_llm_payload())
+    section = report["llm"]
+
+    assert section["calls"] == 7
+    assert section["limit"] == 200
+    assert section["timeouts"] == 1
+    assert section["timeout_seconds"] == 300.0
+    assert section["reason"] is None
+    assert section["reconciles"] is True, "7 misses against 7 calls and no refusals"
+
+    markdown = render_markdown(report)
+    assert "7 of a 200-call ceiling (below the ceiling)" in markdown
+    assert "2 hits, 7 misses, 7 entries" in markdown
+    assert "llm_cache_search_abc.jsonl" in markdown
+    assert "ceiling 300s per call" in markdown
+    assert "create 3" in markdown
+
+
+def test_a_run_that_installed_no_guard_says_so_instead_of_printing_zeros(tmp_path: Path) -> None:
+    """A zero would read as "the guard ran and counted nothing", which is false."""
+
+    report = build_report(
+        _sidecar(tmp_path),
+        llm_reason="the caller injected the backend, so no guard was installed",
+    )
+    section = report["llm"]
+
+    assert section["calls"] is None
+    assert section["cache_entries"] is None
+    assert section["reconciles"] is None
+    assert section["reason"] == "the caller injected the backend, so no guard was installed"
+
+    markdown = render_markdown(report)
+    assert "## Model calls" in markdown
+    assert "not guarded: the caller injected the backend" in markdown
+    assert "0 hits" not in markdown
+
+
+def test_a_guard_payload_that_lost_a_counter_names_the_field_instead_of_zeroing_it(tmp_path: Path) -> None:
+    payload = _llm_payload()
+    payload.pop("timeouts")
+
+    section = build_report(_sidecar(tmp_path), llm=payload)["llm"]
+
+    assert section["timeouts"] is None
+    assert section["calls"] == 7, "the counters that did arrive are still reported"
+    assert "timeouts" in section["reason"]
+
+
+def test_counters_that_do_not_close_are_flagged_beside_the_numbers(tmp_path: Path) -> None:
+    """The guard's own check, so a reader is not asked to trust it."""
+
+    report = build_report(_sidecar(tmp_path), llm=_llm_payload(cache_misses=9))
+    assert report["llm"]["reconciles"] is False
+    assert "do not close" in render_markdown(report)
+
+
+def test_the_report_reads_every_counter_the_guard_actually_emits(tmp_path: Path) -> None:
+    """The field list lives in the report and the counters live in the guard.
+
+    Every other test here feeds a hand-built payload, so a counter renamed on
+    one side would print as "the payload does not carry …" on every real run
+    while the suite stayed green.  This one takes the guard's own payload.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.llm_guard import LlmGuard
+
+    guard = LlmGuard(object())
+    section = build_report(_sidecar(tmp_path), llm=guard.as_payload())["llm"]
+
+    assert section["reason"] is None, section["reason"]
+    assert section["calls"] == 0
+    assert section["limit"] == 200
+    assert section["timeout_seconds"] == 300.0
+    assert section["cache_path"] is None, "a guard built without a cache directory has no file"
+    assert section["reconciles"] is True
+
