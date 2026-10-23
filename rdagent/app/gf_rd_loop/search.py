@@ -111,6 +111,16 @@ def main(
         ),
     ),
     no_proposals: bool = typer.Option(False, help="Registry-only action space, no LLM proposal rounds."),
+    agent_chain: bool = typer.Option(
+        True,
+        "--agent-chain/--no-agent-chain",
+        help=(
+            "Build and call the four-agent root chain (intuition, novelty, factor, "
+            "critique).  --no-agent-chain falls back to declared factor sets, so a "
+            "mechanical run spends no model calls.  Plan 6.6: a run without an LLM may "
+            "check the accounting and the scoring, and is not evidence about a proposal."
+        ),
+    ),
     seed: int = typer.Option(
         DEFAULT_RUN_SEED,
         help="Seed for the factor pool draw and the expansion draw.  One seed governs "
@@ -207,6 +217,11 @@ def main(
         continue_existing=not fresh_tree,
         checkpoint_every=checkpoint_every,
         auto_wire_proposals=not no_proposals,
+        # The one switch that keeps a mechanical run off the model.  ``--no-proposals``
+        # only drops the factor-proposal wiring; ``agent_chain`` is separate and
+        # defaults on, so without this flag a "mechanical" run still resolves a
+        # backend and calls four agents.
+        agent_chain=agent_chain,
         work_dir=paths.work,
         seed=seed,
         journal_enabled=not no_journal,
