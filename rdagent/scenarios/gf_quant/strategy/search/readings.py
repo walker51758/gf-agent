@@ -38,6 +38,7 @@ import statistics
 from typing import Any, Mapping, Sequence
 
 from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    CANDIDATE_WIDEN,
     EVENT_RUN_END,
     EVENT_SELECT,
 )
@@ -95,11 +96,20 @@ def _decisions(
 
     The third return value counts what was excluded and why, so the basis string
     can say "17 of 24 select events" instead of implying the journal held 17.
+
+    A hop that took the widen arm is not a decision between siblings: it bought
+    the fork another batch, and the row that won it carries the *fork's* own Q
+    rather than a child's.  Those events are counted under ``widen`` and left out
+    of both the rate and the spread -- there was no pair of competing readings to
+    put on either side of the comparison.  The same exclusion is applied to the
+    candidate list before the siblings are read, because a widen row that lost
+    still sat in the list with its parent's Q and would otherwise widen the
+    "every sibling's Q" the decision is scored against.
     """
 
     decisions: list[tuple[float, list[float]]] = []
     total = 0
-    skipped = {"refused": 0, "single_sibling": 0, "missing_q": 0, "truncated": 0}
+    skipped = {"refused": 0, "single_sibling": 0, "missing_q": 0, "truncated": 0, "widen": 0}
     for event in events:
         if str(event.get("event", "")) != EVENT_SELECT:
             continue
@@ -112,12 +122,21 @@ def _decisions(
             # "no children" from "no reachable child", but no child was chosen.
             skipped["refused"] += 1
             continue
+        # ``chosen_category`` is the event's own answer; the winner's entry is the
+        # fallback for a journal written before the field existed.
+        if str(event.get("chosen_category") or chosen.get("category") or "") == CANDIDATE_WIDEN:
+            skipped["widen"] += 1
+            continue
         if event.get("candidates_truncated"):
             # The event carries a slice of the siblings.  A rate computed on a
             # slice would call the best of a listed subset "the best sibling".
             skipped["truncated"] += 1
             continue
-        candidates = [item for item in event.get("candidates") or () if isinstance(item, Mapping)]
+        candidates = [
+            item
+            for item in event.get("candidates") or ()
+            if isinstance(item, Mapping) and str(item.get("category") or "") != CANDIDATE_WIDEN
+        ]
         participating = [item for item in candidates if not item.get("terminal")]
         if len(participating) < 2:
             skipped["single_sibling"] += 1
@@ -145,6 +164,11 @@ def _exclusion_note(skipped: Mapping[str, int]) -> str:
         ("single_sibling", "hop(s) with a single live sibling"),
         ("missing_q", "hop(s) with an unmeasured sibling"),
         ("truncated", "hop(s) with a truncated candidate list"),
+        # Named in the reader's terms: what the hop bought, and the fact that it
+        # is outside the rate.  A count listed without that says "dropped", which
+        # is the opposite of the truth -- the widen arm is deliberately not a
+        # sibling comparison, not a comparison that failed.
+        ("widen", "choice(s) that bought another batch (widen arm), outside the decision rate"),
     )
     parts = [f"{skipped[key]} {label}" for key, label in labels if skipped.get(key)]
     return "; excluded: " + ", ".join(parts) if parts else ""

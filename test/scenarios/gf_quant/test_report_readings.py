@@ -297,6 +297,105 @@ def test_the_sibling_spread_is_the_median_of_the_decisions_that_were_compared(tm
     assert "median of 3" in reading["basis"]
 
 
+# ---- the widen arm is not a sibling comparison --------------------------------
+
+
+def _widen_row(own_q: float) -> dict[str, Any]:
+    """The "ask this fork for another batch" candidate, as the engine scores it.
+
+    Its ``own_q`` belongs to the fork, not to a child, so a reader comparing
+    siblings must drop it rather than put the parent into the children's list.
+    """
+
+    return {
+        **_candidate("widen:root/a", own_q),
+        "label": "widen:root/a",
+        "category": "widen",
+    }
+
+
+def _extra_events(tmp_path: Path, name: str, hops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Write extra hops through the production writer and read the select rows back."""
+
+    extra = tmp_path / name
+    extra.mkdir()
+    journal = EventJournal(journal_path(extra), run_id="run-readings")
+    for hop in hops:
+        journal.emit_select(**hop)
+    journal.close()
+    return [item for item in read_events(journal_path(extra)) if item["event"] == EVENT_SELECT]
+
+
+def _readings(tmp_path: Path, events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return build_report(
+        _sidecar(tmp_path),
+        journal_events=events,
+        intuition_round={"generated": 5, "duplicates": 1, "first_pass_duplicates": 3},
+    )["readings"]
+
+
+def test_a_hop_that_bought_another_batch_is_outside_the_decision_rate(tmp_path: Path) -> None:
+    """The widen winner is the fork itself, so there was no pair of children to score.
+
+    Appending that hop must move neither the rate nor the spread; the only trace
+    it may leave is the count the basis prints.
+    """
+
+    base_events = read_events(_journal(tmp_path))
+    base = _readings(tmp_path, base_events)
+    zero, one = _candidate("root/a/0", 0.20), _candidate("root/a/1", 0.05)
+    widen = _widen_row(0.10)
+    extra = _extra_events(
+        tmp_path,
+        "widen_hop",
+        [
+            {
+                "parent_id": "root/a",
+                "chosen_label": "widen:root/a",
+                "candidates": [zero, one, widen],
+                "chosen": widen,
+                "margin": 0.05,
+            }
+        ],
+    )
+
+    readings = _readings(tmp_path, base_events + extra)
+
+    assert readings["q_decision_rate"]["value"] == base["q_decision_rate"]["value"]
+    assert readings["sibling_q_range_median"]["value"] == base["sibling_q_range_median"]["value"]
+    assert (
+        "1 choice(s) that bought another batch (widen arm), outside the decision rate"
+        in readings["q_decision_rate"]["basis"]
+    )
+    assert "8 select events" in readings["q_decision_rate"]["basis"]
+
+
+def test_a_widen_row_in_a_childs_candidate_list_is_not_a_sibling(tmp_path: Path) -> None:
+    """The row that lost is still in the list, carrying the fork's own Q.
+
+    Left in, an extreme value there would turn the child that won into "not the
+    best" and stretch the spread by the parent's distance.  The two reports have
+    to agree with each other, and the widen row is the only difference.
+    """
+
+    base_events = read_events(_journal(tmp_path))
+    zero, one = _candidate("root/a/0", 0.20), _candidate("root/a/1", 0.05)
+    hop = {"parent_id": "root/a", "chosen_label": "0", "chosen": zero, "margin": 0.15}
+    without = _extra_events(tmp_path, "plain_hop", [{**hop, "candidates": [zero, one]}])
+    with_widen = _extra_events(
+        tmp_path, "widen_row", [{**hop, "candidates": [zero, one, _widen_row(0.99)]}]
+    )
+
+    plain = _readings(tmp_path, base_events + without)
+    widened = _readings(tmp_path, base_events + with_widen)
+
+    assert widened["q_decision_rate"]["value"] == plain["q_decision_rate"]["value"]
+    assert widened["sibling_q_range_median"]["value"] == plain["sibling_q_range_median"]["value"]
+    assert widened["q_decision_rate"]["value"] == pytest.approx(2 / 4)
+
+
+
+
 def test_a_run_with_no_journal_says_so_instead_of_reporting_zero(tmp_path: Path) -> None:
     """Both journal readings are null with a reason, never 0.
 

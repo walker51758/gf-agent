@@ -1163,12 +1163,25 @@ class SearchEngine:
                 continue
             seen.add(referenced)
             accepted.append(proposal)
-        if not accepted:
+        required = min(K_MIN, budget)
+        if len(accepted) < required:
+            # Plan 5.1 step 4: a batch that yields fewer than two usable proposals
+            # is not a fork.  One child leaves the parent with nothing to choose
+            # between, and the tree the plan asks for is a fork whose children
+            # compete -- a run of single-child batches is a chain that reports
+            # every step as a decision.
+            #
+            # ``min(K_MIN, budget)`` rather than a flat two: with one credit left
+            # the batch cannot be two however many are asked for, and demanding
+            # two there would fail every remaining expansion.  That self-lock is
+            # the M0 behaviour this milestone deletes.
             self.journal.emit(
                 EVENT_SKIP,
                 node_id=node.node_id,
-                reason="no_usable_proposals",
+                reason="too_few_usable_proposals",
                 offered=len(offered),
+                accepted=len(accepted),
+                required=required,
             )
             self._register_failure(node)
             return []

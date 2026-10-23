@@ -377,3 +377,87 @@ def test_a_batch_is_capped_by_the_remaining_credits() -> None:
     seed_row = [row for row in result.trace if row["depth"] == 1]
     assert len(seed_row) == 1
     assert seed_row[0]["offered_proposals"] == 1
+
+
+# ---- a batch of one is not a fork (plan 5.1 step 4) ----------------------------
+
+
+def _one_proposal_source() -> _Source:
+    """Seeds one leaf; every expansion of it offers a single usable proposal."""
+
+    return _Source(
+        seeds=[_proposal("seed:a", ("a",), kind="seed")],
+        expansions={("a",): [_proposal("only", ("a", "b"))]},
+    )
+
+
+def test_a_batch_with_one_usable_proposal_is_a_failed_expansion(tmp_path) -> None:
+    """One child is a chain, not a fork: the parent has nothing to choose between.
+
+    Nothing is built, nothing is charged, and the attempt is counted so the
+    sibling fallback can retire the leaf after the configured number of tries.
+    The journal carries both numbers, because "too few" without them does not say
+    whether the source offered one and one was refused or the source offered none.
+    """
+
+    journal = EventJournal(journal_path(tmp_path), run_id="one_child_batch")
+    evaluator = _Fixed()
+    engine = SearchEngine(evaluate=evaluator, proposals=_one_proposal_source(), total_credits=10, journal=journal)
+    root = root_node()
+    engine.seed_root(root, seed_branches=True)
+    leaf = engine.nodes[root.children["seed:a"]]
+    nodes_before = set(engine.nodes)
+    spent_before = engine.ledger.spent
+
+    assert engine.expand(leaf) == []
+
+    assert leaf.children == {}
+    assert set(engine.nodes) == nodes_before
+    assert engine.ledger.spent == spent_before, "a refused batch spends nothing"
+    assert evaluator.calls == [], "no child means nothing to evaluate"
+    assert engine._failure_counts[leaf.node_id] == 1
+
+    skipped = [
+        event
+        for event in read_events(journal.path)
+        if event["event"] == EVENT_SKIP and event.get("reason") == "too_few_usable_proposals"
+    ]
+    assert skipped, [event["event"] for event in read_events(journal.path)]
+    assert skipped[0]["node_id"] == leaf.node_id
+    assert skipped[0]["accepted"] == 1
+    assert skipped[0]["required"] == 2
+
+
+def test_two_such_batches_retire_the_leaf(tmp_path) -> None:
+    """The same failure counter as an empty answer, so the walk moves to the sibling."""
+
+    journal = EventJournal(journal_path(tmp_path), run_id="one_child_twice")
+    engine = SearchEngine(evaluate=_Fixed(), proposals=_one_proposal_source(), total_credits=10, journal=journal)
+    root = root_node()
+    engine.seed_root(root, seed_branches=True)
+    leaf = engine.nodes[root.children["seed:a"]]
+
+    engine.expand(leaf)
+    assert leaf.terminal is False
+    engine.expand(leaf)
+    assert leaf.terminal is True
+    assert engine.select_leaf(root) is None
+
+
+def test_one_credit_left_asks_for_one_so_a_lone_proposal_still_expands(tmp_path) -> None:
+    """The floor is ``min(2, budget)``, not a flat two.
+
+    Asking for two when only one credit remains would fail every expansion from
+    then on -- the M0 self-lock this milestone deletes.  A single proposal under a
+    one-credit budget is a complete batch.
+    """
+
+    engine = SearchEngine(evaluate=_Fixed(), proposals=_one_proposal_source(), total_credits=2)
+    root = root_node()
+    engine.seed_root(root, seed_branches=True)
+    leaf = engine.nodes[root.children["seed:a"]]
+
+    children = engine.expand(leaf, k=1)
+
+    assert len(children) == 1, "with one credit the batch cannot be two"
+    assert engine._failure_counts.get(leaf.node_id) is None

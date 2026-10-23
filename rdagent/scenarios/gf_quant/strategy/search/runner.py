@@ -794,6 +794,11 @@ def run_search(
     root_count: int = 5,
     q_scale: float = 0.05,
     c_puct: float = 1.0,
+    # Plan 5.2's AB arm: how many extra batches an internal node may be asked
+    # for, per node.  0 is the default rule (only a leaf expands).  Forwarded as
+    # given -- the engine is the one place that refuses a negative value, and a
+    # second check here would be a second answer to the same question.
+    widen_cap: int = 0,
     agent_chain: bool = True,
     agent_backend: Any | None = None,
     context_factory: Any | None = None,
@@ -1068,6 +1073,7 @@ def run_search(
         seed=seed,
         q_scale=q_scale,
         c_puct=c_puct,
+        widen_cap=widen_cap,
         rebalance_frequency=rebalance_frequency,
     )
     journal = (
