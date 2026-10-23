@@ -6,12 +6,14 @@ search had already written down, and none of it could be tested without a DOM.
 Both are answered by building the card here, from the sidecar and nothing else.
 
 What a card holds is the plan's list (M5): the intuition in its own words with
-its mechanism tags, the edge that produced the node, the critique that prompted
-the edit with both directive boxes, the node's metrics, its per-factor readings
-(availability and Rank IC as separate fields, never one verdict), the cadence it
-runs at, and the credits it cost.  On top of that sits the history the acceptance
-asks for: the chain from the branch root to this node, each step carrying what the
-parent read, what the critique said, what was asked for, and what the result was.
+its mechanism tags, the edge that produced the node named by its title, who
+produced it and what its edit changed, the critique that prompted the edit with
+both directive boxes, the node's metrics, its per-factor readings (availability
+and Rank IC as separate fields, never one verdict), the cadence it runs at, and
+the credits it cost.  On top of that sits the history the acceptance asks for:
+the chain from the branch root to this node, each step carrying who edited it and
+what the edit changed, what the parent read, what the critique said, what was
+asked for, and what the result was.
 
 Two rules are load-bearing:
 
@@ -36,6 +38,11 @@ EDGE_TITLES = {
     "strategy_edit": "strategy edit",
     "joint_edit": "joint edit (factor and strategy together)",
     "manual": "seed",
+    # The two bookkeeping edges.  Both are written to ``edge_kind`` and neither is
+    # one of the plan's four programs, so a card that fell back to the raw key
+    # would print ``branch`` / ``seed`` at a reader who has no key to look it up in.
+    "branch": "virtual branch root (no factors yet, the walk starts here)",
+    "seed": "synthetic seed (an opening drawn from the seed source)",
 }
 
 CRITIQUE_FIELDS: tuple[tuple[str, str], ...] = (
@@ -102,8 +109,62 @@ def _chain(node: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]]) -> l
 
 
 def _edge(node: Mapping[str, Any]) -> dict[str, Any]:
-    kind = str(node.get("kind") or "manual")
+    """The edge that produced this node, read from the field that holds it whole.
+
+    ``edge_kind`` first: it is the bookkeeping value (the plan's four programs plus
+    the engine's own ``branch`` / ``seed`` / ``manual``), written beside ``kind``
+    so a continued run's seed comes back a seed.  ``kind`` is the plan's closed
+    set of four and is ``null`` for the other three, so reading it first is how a
+    seed card came out labelled ``manual``.  A record written before ``edge_kind``
+    existed has only ``kind`` and keeps working through that fallback.  A record
+    that names neither field is the one case the final ``manual`` covers.
+    """
+
+    kind = node.get("edge_kind")
+    if not kind:
+        kind = node.get("kind")
+    kind = str(kind or "manual")
     return {"kind": kind, "title": EDGE_TITLES.get(kind, kind)}
+
+
+def _provenance(node: Mapping[str, Any]) -> dict[str, Any]:
+    return _mapping(node.get("provenance"))
+
+
+def _provenance_text(node: Mapping[str, Any], key: str) -> str | None:
+    """One provenance field, with absence kept as ``None``.
+
+    The engine writes ``provenance.change_summary`` as an empty string for a node
+    that is not an edit of anything (a seed has no earlier configuration to be
+    compared with), and the report reads that empty string as "no summary" too.
+    The card says the same thing the same way, so there is one absence in the
+    payload rather than two spellings of it.
+    """
+
+    value = _provenance(node).get(key)
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _critique_id(node: Mapping[str, Any]) -> str | None:
+    """The critique this node's edit was asked for, or ``None`` when none was.
+
+    The critique record is the primary copy and provenance the copy the engine
+    makes for readers that only look there; both are written from the same id, so
+    either answers when the other is absent.  The key is present on every card
+    even when the value is ``None``: a page cannot tell "this node was never
+    critiqued" from "the card forgot to fetch it" if the key is simply missing.
+    """
+
+    value = _mapping(node.get("critique")).get("critique_id")
+    if value is None or not str(value).strip():
+        value = _provenance(node).get("critique_id")
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 def _label(node: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]]) -> str:
@@ -217,6 +278,18 @@ def _cadence(node: Mapping[str, Any], run_default: str) -> dict[str, Any]:
 
 
 def _step(node: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]], parent_q: float | None) -> dict[str, Any]:
+    """One link in the node's path: what was read, who edited it, what changed.
+
+    ``producer`` and ``change_summary`` are read here for the same reason the node
+    card reads them: the acceptance asks a reader to see, for *every* step of the
+    path, why the edit was asked for, what it did and how it turned out.  A step
+    already carries the critique and the Q that answer the first and the third, so
+    the summary is the one fact a step was missing -- and it was missing on every
+    step above the selected node, which is exactly the part a reader cannot
+    reconstruct from the leaf's own card.  Same source and same reading as the
+    node card: ``provenance``, an empty string arriving as ``None``.
+    """
+
     own_q = node.get("own_q")
     delta = None
     if isinstance(own_q, (int, float)) and isinstance(parent_q, (int, float)):
@@ -226,6 +299,8 @@ def _step(node: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]], paren
         "depth": node.get("depth"),
         "edge": _edge(node),
         "edge_label": _label(node, by_id),
+        "producer": _provenance_text(node, "producer"),
+        "change_summary": _provenance_text(node, "change_summary"),
         "own_q": own_q,
         "measurement_valid": bool(node.get("measurement_valid")),
         "gate_passed": bool(node.get("gate_passed")),
@@ -250,7 +325,14 @@ def _history(node: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]]) ->
 
 
 def node_card(node: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]], run_default: str = "monthly") -> dict[str, Any]:
-    """One node's card, with the history that explains how it came to exist."""
+    """One node's card, with the history that explains how it came to exist.
+
+    ``producer``, ``change_summary`` and ``critique_id`` are the plan's 4.3
+    record of *how* this node came to exist: who wrote it, what its edit changed
+    against the parent, and which critique asked for the edit.  All three are on
+    every card, ``None`` when the record holds none, so the page can tell an
+    absent fact from a field it never received.
+    """
 
     chain = _chain(node, by_id)
     branch_root = chain[1] if len(chain) > 1 else chain[0]
@@ -259,6 +341,9 @@ def node_card(node: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]], r
         "edge": _edge(node),
         "edge_label": _label(node, by_id),
         "depth": node.get("depth"),
+        "producer": _provenance_text(node, "producer"),
+        "change_summary": _provenance_text(node, "change_summary"),
+        "critique_id": _critique_id(node),
         "intuition": _intuition(node, branch_root),
         "critique": _critique(node),
         "metrics": _mapping(node.get("metrics")),

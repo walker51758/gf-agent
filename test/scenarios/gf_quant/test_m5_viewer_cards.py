@@ -28,7 +28,7 @@ from rdagent.scenarios.gf_quant.strategy.search.journal import (
 from rdagent.scenarios.gf_quant.strategy.search.report import build_report, write_report
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import load_state, sidecar_path, write_state
 from rdagent.scenarios.gf_quant.strategy.search.tree import TreeNode
-from rdagent.scenarios.gf_quant.strategy.search.viewer.cards import build_cards
+from rdagent.scenarios.gf_quant.strategy.search.viewer.cards import EDGE_TITLES, build_cards
 from rdagent.scenarios.gf_quant.strategy.search.viewer.server import make_server
 
 INTUITION = {
@@ -425,6 +425,130 @@ def _three_sources(tmp_path: Path) -> tuple[Path, str]:
         effective_evaluation_end="2024-12-31",
     )
     return tmp_path / "runs", "sources"
+
+
+# ---- the edge kind, and who wrote the node ---------------------------------
+
+def test_the_edge_kind_is_read_before_the_kinds_program() -> None:
+    """``kind`` names one of four programs; ``edge_kind`` names the edge.
+
+    The two agree for the four programs and disagree for the engine's own
+    bookkeeping values, which ``kind`` writes as ``null``.  A card that read
+    ``kind`` first therefore labelled every restored seed a hand-built node --
+    the one case the field was added for.  The fixture makes them disagree.
+    """
+
+    cards = build_cards(
+        [
+            {"node_id": "n1", "parent": None, "depth": 0, "kind": "manual",
+             "edge_kind": "intuition_root"},
+            # A record written before ``edge_kind`` existed carries only ``kind``.
+            {"node_id": "n2", "parent": "n1", "depth": 1, "kind": "factor_edit"},
+            # Neither field: the same fallback the tree applies.
+            {"node_id": "n3", "parent": "n2", "depth": 2},
+        ]
+    )
+    assert cards["n1"]["edge"]["kind"] == "intuition_root"
+    assert cards["n1"]["edge"]["title"] == EDGE_TITLES["intuition_root"]
+    assert cards["n2"]["edge"]["kind"] == "factor_edit"
+    assert cards["n3"]["edge"]["kind"] == "manual"
+
+    # The engine's own two bookkeeping values are not in the plan's four, so they
+    # reach the page as a title too -- an edge named ``seed`` is a key, not English.
+    seeded = build_cards([{"node_id": "s", "edge_kind": "seed"}])["s"]
+    assert seeded["edge"]["title"] == EDGE_TITLES["seed"]
+    assert seeded["edge"]["title"] != "seed", "a bookkeeping kind must not print as its key"
+
+
+def test_the_card_says_who_wrote_the_node_what_changed_and_which_critique(tmp_path: Path) -> None:
+    """Plan 4.3's three provenance fields, on the card, present even when ``None``."""
+
+    cards = build_cards(
+        [
+            {"node_id": "root", "parent": None, "depth": 0, "kind": None, "edge_kind": "branch",
+             "provenance": {"producer": "agent_root_round", "change_summary": ""}},
+            {"node_id": "root/a", "parent": "root", "depth": 1, "edge_kind": "factor_edit",
+             "provenance": {"producer": "factor_agent", "change_summary": "替换 1 个，新增 1 个",
+                            "critique_id": "c_0007"},
+             "critique": {"critique_id": "c_0007", "diagnosis": "换手过高"}},
+            # Provenance is the second copy of the critique id, and either may be
+            # the only place a record carries it.
+            {"node_id": "root/b", "parent": "root", "depth": 1, "edge_kind": "strategy_edit",
+             "provenance": {"critique_id": "c_0008"}},
+            {"node_id": "root/c", "parent": "root", "depth": 1, "edge_kind": "joint_edit",
+             "critique": {"critique_id": "c_0009"}},
+        ]
+    )
+
+    leaf = cards["root/a"]
+    assert leaf["producer"] == "factor_agent"
+    assert leaf["change_summary"] == "替换 1 个，新增 1 个"
+    assert leaf["critique_id"] == "c_0007"
+
+    # A seed is not an edit of anything: the engine writes an empty summary, and
+    # the card says "no summary" rather than passing the empty string on.
+    assert cards["root"]["producer"] == "agent_root_round"
+    assert cards["root"]["change_summary"] is None
+    assert cards["root"]["critique_id"] is None
+
+    assert cards["root/b"]["critique_id"] == "c_0008", "provenance answers when the critique does not"
+    assert cards["root/c"]["critique_id"] == "c_0009", "the critique answers when provenance does not"
+
+    # The keys exist on every card.  A missing key and a null value are different
+    # facts, and only the second one means "this node has none".
+    for node_id, card in cards.items():
+        for key in ("producer", "change_summary", "critique_id"):
+            assert key in card, f"{node_id} has no {key} key"
+
+
+def test_a_real_sidecar_reaches_the_card_with_these_fields_empty(tmp_path: Path) -> None:
+    """The same three fields on a card built from a written sidecar, nothing invented."""
+
+    cards = _cards(tmp_path)
+    for node_id in ("root", "root/a", "root/a/0"):
+        card = cards[node_id]
+        assert card["critique_id"] is None, node_id
+        assert card["producer"] is None, node_id
+        assert card["change_summary"] is None, node_id
+        # Every step of the path carries the two fields as well, not only the node.
+        for step in card["history"]:
+            assert step["change_summary"] is None, (node_id, step["node_id"])
+            assert step["producer"] is None, (node_id, step["node_id"])
+    # ``root/a/0`` carries a critique; it simply names no id, which the card keeps
+    # apart from "never critiqued" by having the keys on both cards regardless.
+    assert cards["root/a/0"]["critique"] is not None
+
+
+def test_every_step_on_the_path_says_who_edited_it_and_what_changed() -> None:
+    """The summary belongs to each step, not to the selected node alone.
+
+    A card that filled only the leaf would satisfy every assertion about the node
+    and still leave the reader unable to answer "what did step two change" -- the
+    one question the path exists for.  So the middle step carries its own wording,
+    distinct from the node's, and the two are asserted apart.
+    """
+
+    cards = build_cards(
+        [
+            {"node_id": "root", "parent": None, "depth": 0, "edge_kind": "branch",
+             "provenance": {"producer": "agent_root_round", "change_summary": ""}},
+            {"node_id": "root/a", "parent": "root", "depth": 1, "edge_kind": "factor_edit",
+             "provenance": {"producer": "factor_agent", "change_summary": "只替换 1 个"}},
+            {"node_id": "root/a/0", "parent": "root/a", "depth": 2, "edge_kind": "strategy_edit",
+             "provenance": {"producer": "strategy_agent", "change_summary": "因子集不变"}},
+        ]
+    )
+
+    card = cards["root/a/0"]
+    assert card["change_summary"] == "因子集不变", "the node's own card still carries its own step"
+    history = card["history"]
+    assert [step["node_id"] for step in history] == ["root", "root/a", "root/a/0"]
+    assert history[1]["change_summary"] == "只替换 1 个", "the middle step's wording, not the leaf's"
+    assert history[1]["producer"] == "factor_agent"
+    assert history[0]["change_summary"] is None, "a seed is not an edit of anything"
+    assert history[0]["producer"] == "agent_root_round"
+    for step in history:
+        assert "change_summary" in step and "producer" in step, step["node_id"]
 
 
 def test_the_report_and_the_card_agree_on_where_the_intuition_came_from(tmp_path: Path) -> None:

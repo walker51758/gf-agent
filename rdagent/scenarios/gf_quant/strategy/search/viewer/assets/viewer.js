@@ -1778,6 +1778,31 @@ const CARD_CRITIQUE_ORDER = [
   'must_keep', 'success_criterion', 'confidence', 'issues', 'reading_rule',
 ];
 
+// How much of a factor's hypothesis the table cell carries.  The whole sentence
+// goes on the cell's title attribute; see ``cardFactors``.
+const HYPOTHESIS_MAX = 48;
+
+// A text field off the card, with absence drawn as a dash.  An empty string is
+// absence here: the server writes an empty change summary for a node that is not
+// an edit of anything, and a blank cell would read as a value the panel failed to
+// load.  A ``0`` or a ``false`` is a reading rather than an absence and is printed
+// as one -- only "no value" becomes a dash.
+function cardText(value) {
+  const text = str(value).trim();
+  return text ? text : DASH;
+}
+
+// Data availability is true, false, or "the record holds no reading for this
+// factor".  The third is a dash.  ``false`` is a fact -- the factor's inputs could
+// not be assembled -- and it says "no" rather than folding into the dash: a page
+// that drew both the same way could not tell a factor whose data never loaded from
+// a field it never received.
+function readyText(value) {
+  if (value === true) return 'yes';
+  if (value === false) return 'no';
+  return DASH;
+}
+
 // The two directive boxes, drawn as two boxes.  Which one the critique filled is
 // the server's answer (``boxes``); an unfilled box says so instead of vanishing,
 // because "nothing was asked of the strategy layer" is the fact that explains why
@@ -1816,7 +1841,8 @@ function cardFactors(card) {
   const columns = [
     { label: 'factor' },
     { label: 'expression' },
-    { label: 'data available' },
+    { label: 'hypothesis' },
+    { label: 'data ready' },
     { label: 'rank ic', numeric: true },
     { label: 'rank icir', numeric: true },
     { label: 'coverage', numeric: true },
@@ -1828,11 +1854,17 @@ function cardFactors(card) {
     const gate = factor.gate_status
       ? `${str(factor.gate_status)}${failures.length ? ` (${failures.join(', ')})` : ''}`
       : DASH;
+    // The hypothesis is a sentence, not a label, and it shares the table with
+    // seven other columns.  The cell carries as much as fits and the whole
+    // sentence rides on its title, so the reading is shortened and never dropped.
+    const hypothesis = str(factor.hypothesis).trim();
     return {
       cells: [
         { text: str(factor.name) },
         { text: factor.expression ? str(factor.expression) : DASH },
-        { text: factor.data_available === true ? TICK : factor.data_available === false ? CROSS : DASH },
+        { text: hypothesis ? truncate(hypothesis, HYPOTHESIS_MAX) : DASH,
+          title: hypothesis || null },
+        { text: readyText(factor.data_ready) },
         { text: fmtQ(factor.rank_ic) },
         { text: fmtQ(factor.rank_icir) },
         { text: fmtQ(factor.coverage) },
@@ -1844,7 +1876,7 @@ function cardFactors(card) {
   const body = el('div');
   body.appendChild(dataTable(columns, rows));
   body.appendChild(el('p', 'note',
-    'The gate column is the factor gate\u2019s verdict. The search admits a factor on data availability and never screens on it; the gate on the node itself is the strategy gate.'));
+    'Data ready is whether the factor\u2019s inputs could be assembled (yes / no), and it is a separate column from Rank IC on purpose: a factor can be ready and worthless. The gate column is the factor gate\u2019s verdict. The search admits a factor on data availability and never screens on it; the gate on the node itself is the strategy gate.'));
   return section(`factors (${factors.length})`, body);
 }
 
@@ -1868,6 +1900,17 @@ function cardHistory(card) {
         `${sign}${change.toFixed(4)} vs parent`));
     }
     block.appendChild(head);
+
+    // Who made this step and what it changed.  The plan asks the path to answer
+    // "why was it edited, what did the edit do, what came of it" at every step;
+    // the critique below answers the first, this answers the second, and the head's
+    // own Q answers the third.  Drawn per step rather than once for the node: the
+    // steps above the selected node are the ones a reader cannot recover from the
+    // leaf's own card.
+    block.appendChild(kvTable([
+      ['producer', cardText(step.producer)],
+      ['change summary', cardText(step.change_summary)],
+    ]));
 
     const credits = num(step.credits_charged, 0);
     if (credits > 0) block.appendChild(el('p', 'note', `${plural(credits, 'credit')} charged`));
@@ -1900,10 +1943,23 @@ function renderCard(card) {
     ['read from', intuition.source],
   ].filter((row) => row[1] !== null && row[1] !== undefined && row[1] !== '');
 
+  const edge = isObj(card.edge) ? card.edge : {};
   holder.appendChild(section('edge', kvTable([
-    ['kind', str(isObj(card.edge) ? card.edge.kind : '')],
-    ['label', card.edge_label ? str(card.edge_label) : DASH],
+    // The edge's title rather than its key: ``intuition_root`` is a field value,
+    // and a reader looking at the page has no key to look it up in.  The title is
+    // the server's EDGE_TITLES entry, so an unknown kind still reads as itself.
+    ['edge kind', cardText(edge.title || edge.kind)],
+    ['label', cardText(card.edge_label)],
     ['depth', has(card.depth, DASH)],
+  ])));
+  // How this node came to exist: who wrote it, what its edit changed against the
+  // parent, and which critique asked for it.  All three rows are drawn even when
+  // the record holds none of them, because a dash is a readable fact -- it says
+  // "no such record" rather than leaving the panel to be guessed at.
+  holder.appendChild(section('provenance', kvTable([
+    ['producer', cardText(card.producer)],
+    ['change summary', cardText(card.change_summary)],
+    ['critique id', cardText(card.critique_id)],
   ])));
   holder.appendChild(section('intuition',
     intuitionRows.length ? kvTable(intuitionRows) : el('p', 'note', 'no intuition on record')));
