@@ -243,7 +243,10 @@ def test_orientation_sign_and_direction_adjusted_profile_metrics() -> None:
     assert metrics is not None and metrics.direction == -1
     assert metrics.annualized_return == pytest.approx(0.252, rel=1e-6)
     assert metrics.max_drawdown_abs == pytest.approx(0.0)  # monotonic after re-signing
-    assert metrics.sharpe > 0
+    # The series is constant, so it has no dispersion and Sharpe is 0/0: undefined,
+    # not merely large.  ``profile_metrics`` writes NaN for that case on purpose and
+    # the calibration drops non-finite values, so NaN is the contract this asserts.
+    assert math.isnan(metrics.sharpe)
 
     flipped = profile_metrics(down, rank_ic=0.05)
     assert flipped is not None and flipped.direction == 1
