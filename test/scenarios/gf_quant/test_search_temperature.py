@@ -29,6 +29,11 @@ from rdagent.scenarios.gf_quant.strategy.search.intuition import (
     IntuitionAgent,
     judge_backend,
 )
+from rdagent.scenarios.gf_quant.strategy.search.factor_agent import (
+    FACTOR_TEMPERATURE,
+    FactorAgent,
+)
+from rdagent.scenarios.gf_quant.strategy.search.field_catalog import FieldCatalog
 
 JUDGE_TEMPERATURE = 0.2
 
@@ -104,6 +109,47 @@ def test_generation_and_the_judge_do_not_share_one_number() -> None:
     IntuitionAgent(backend=generating).generate()
     judge_backend(judging)(user_prompt="查重", system_prompt="judge")
     assert generating.temperatures != judging.temperatures
+
+
+# --- the factor agent -------------------------------------------------------
+
+_CATALOG = FieldCatalog(direct=("adjclose", "volume"), financial={}, industry=None, absent={})
+
+_FACTOR_INTUITION = {
+    "intuition_id": "i1",
+    "title": "存货周转与毛利率背离",
+    "thesis": "库存上升而毛利率未降时，后续下修",
+    "mechanism": "分析师跟踪存在时滞",
+    "mechanism_tags": ["inventory_cycle"],
+    "signal_source": "财报",
+    "signal_horizon_days": 60,
+    "universe": "全部 A 股",
+    "direction": "long_short",
+    "failure_mode": "同期下修发生",
+}
+
+
+class _FactorRecordingBackend:
+    """A callable that answers every factor request and records its temperature."""
+
+    def __init__(self) -> None:
+        self.temperatures: list[float | None] = []
+
+    def __call__(self, *, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
+        self.temperatures.append(temperature)
+        return json.dumps(
+            {"factors": [{"name": "mom", "family": "price_volume", "expression": "adjclose"}]},
+            ensure_ascii=False,
+        )
+
+
+def test_factor_proposals_ask_for_the_plan_temperature() -> None:
+    """Plan 4.4 gives the factor row 1.2; before this the tag mapped onto 2.0."""
+
+    backend = _FactorRecordingBackend()
+    FactorAgent(backend=backend, catalog=_CATALOG).propose(_FACTOR_INTUITION)
+    assert backend.temperatures == [FACTOR_TEMPERATURE]
+    assert FACTOR_TEMPERATURE == pytest.approx(1.2)
 
 
 # --- the transport ----------------------------------------------------------
@@ -222,6 +268,34 @@ def test_the_judge_temperature_reaches_the_transport(litellm_backend) -> None:
     backend = module.LiteLLMAPIBackend()
     judge_backend(backend)(user_prompt="查重", system_prompt="judge")
     assert recorded and recorded[-1]["temperature"] == pytest.approx(JUDGE_TEMPERATURE)
+
+
+def test_the_factor_temperature_wins_over_the_proposal_tag(litellm_backend, monkeypatch) -> None:
+    """The regression this pins: the tag's entry says 2.0, the plan says 1.2.
+
+    ``conf.py`` maps ``gf_factor_proposal`` onto a model *and* a temperature of
+    2.0, and the factor agent used to let that entry decide.  The explicit
+    argument has to arrive at ``completion`` anyway, or the number in plan 4.4 is
+    decorative.
+    """
+
+    from rdagent.log import rdagent_logger as logger
+    from rdagent.scenarios.gf_quant.conf import FACTOR_PROPOSAL_LOGGER_TAG
+
+    module, recorded = litellm_backend
+    monkeypatch.setattr(
+        module.LITELLM_SETTINGS,
+        "chat_model_map",
+        {FACTOR_PROPOSAL_LOGGER_TAG: {"model": module.LITELLM_SETTINGS.chat_model, "temperature": "2.0"}},
+    )
+    backend = module.LiteLLMAPIBackend()
+    with logger.tag(FACTOR_PROPOSAL_LOGGER_TAG):
+        # The tag alone would have supplied 2.0; that is the value being beaten.
+        assert backend.get_complete_kwargs()["temperature"] == pytest.approx(2.0)
+
+    FactorAgent(backend=backend, catalog=_CATALOG).propose(_FACTOR_INTUITION)
+    assert recorded, "completion was never called"
+    assert recorded[-1]["temperature"] == pytest.approx(FACTOR_TEMPERATURE)
 
 
 # --- the production entry point ---------------------------------------------

@@ -22,6 +22,7 @@ import math
 import re
 from typing import Any, Mapping, Sequence
 
+from rdagent.log import rdagent_logger as logger
 from rdagent.scenarios.gf_quant.strategy.candidate import (
     BOOK_SIZE_RUNGS,
     GATE_DIRECTIONS,
@@ -70,6 +71,25 @@ PROPOSAL_WEIGHTING_SCHEMES: tuple[str, ...] = (
 INJECTED_ONLY_WEIGHTING_SCHEMES: tuple[str, ...] = (
     "hierarchical",
     "factor_risk_budget",
+)
+
+#: The strategy agent's temperature (plan 4.4, the 策略 row: 0.8).  Passed on
+#: every call.  It used to inherit ``llm_conf.chat_temperature`` (0.5) by
+#: omission, which is a number the plan never named.
+STRATEGY_TEMPERATURE = 0.8
+
+#: Structural retries before the proposal is voided (plan 4.4: 「结构校验失败
+#: 重试 1 次，仍失败则该方案作废」).  One, and not a loop, for the same reason
+#: the factor agent's is one: a retry budget has to be readable off the plan.
+STRUCTURE_RETRIES = 1
+
+#: Appended to the prompt when a candidate was refused.  The validator's own
+#: message goes in verbatim: it names the offending field, and a paraphrase would
+#: lose the one thing the model needs to correct.
+_REFUSAL_FEEDBACK = (
+    "\n\nThe previous answer was refused by the structure validator:\n{error}\n"
+    "Return one complete corrected JSON object with exactly the keys listed above. "
+    "Do not repeat that mistake.\n"
 )
 
 
@@ -234,6 +254,8 @@ class LLMStrategyProposalEngine:
         max_factors: int = 6,
         book_size_rungs: Sequence[int] = BOOK_SIZE_RUNGS,
         rebalance_frequency: str = "monthly",
+        temperature: float = STRATEGY_TEMPERATURE,
+        retries: int = STRUCTURE_RETRIES,
     ) -> None:
         if api_backend is None:
             from rdagent.oai.llm_utils import APIBackend
@@ -259,6 +281,8 @@ class LLMStrategyProposalEngine:
         self.max_factors = max_factors
         self.book_size_rungs = rungs
         self.rebalance_frequency = frequency
+        self.temperature = float(temperature)
+        self.retries = int(retries)
 
     @property
     def book_size_text(self) -> str:
@@ -680,15 +704,49 @@ cost or fee key.
         )
 
     def __call__(self, context: StrategyProposalContext) -> StrategyCandidate:
-        response = self.api_backend.build_messages_and_create_chat_completion(
-            user_prompt=self._prompt(context),
-            system_prompt=(
-                "You are the portfolio-construction component of a fundamental quant research agent. "
-                "Return strict JSON specifications; deterministic framework code performs every backtest."
-            ),
-            json_mode=True,
-            json_target_type=dict[str, Any],
-        )
+        """One strategy, with the plan's single structural retry (4.4).
+
+        A refused candidate is not dropped on the first answer: the prompt is
+        sent again with the validator's own message appended, which makes the
+        second call a correction rather than another sample.  ``retries`` is one
+        and the loop is bounded by it -- a model that answers the same way twice
+        voids the plan, it does not extend the budget.
+        """
+
+        prompt = self._prompt(context)
+        attempts = max(1, 1 + self.retries)
+        last_error = ""
+        for attempt in range(1, attempts + 1):
+            user_prompt = prompt if not last_error else prompt + _REFUSAL_FEEDBACK.format(error=last_error)
+            try:
+                response = self.api_backend.build_messages_and_create_chat_completion(
+                    user_prompt=user_prompt,
+                    system_prompt=(
+                        "You are the portfolio-construction component of a fundamental quant research agent. "
+                        "Return strict JSON specifications; deterministic framework code performs every backtest."
+                    ),
+                    json_mode=True,
+                    json_target_type=dict[str, Any],
+                    temperature=self.temperature,
+                )
+                return self._decode(response, context)
+            except ValueError as error:
+                # ``json.JSONDecodeError`` included: an answer that is not JSON is
+                # a structure failure like any other, and the message is what the
+                # retry prompt quotes back to the model.
+                last_error = str(error)
+                # The retry spends a model call the caller's tally does not see,
+                # so it says so here: a report that counted calls per strategy
+                # would otherwise be off by one without any trace.
+                if attempt < attempts:
+                    logger.warning(f"strategy proposal refused on attempt {attempt}/{attempts}: {error}; retrying once")
+                else:
+                    logger.warning(f"strategy proposal voided after {attempt} attempt(s): {error}")
+        raise ValueError(last_error)
+
+    def _decode(self, response: str, context: StrategyProposalContext) -> StrategyCandidate:
+        """The validated candidate, or ``ValueError`` naming what is wrong."""
+
         payload = json.loads(response)
         if not isinstance(payload, Mapping):
             raise ValueError("strategy proposal must be a JSON object")

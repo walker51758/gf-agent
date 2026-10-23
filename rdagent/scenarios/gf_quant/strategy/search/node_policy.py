@@ -18,10 +18,11 @@ makes the choice mean anything.
 **Which edge is this?**  The four production edges are the plan's (4.2):
 ``intuition_root`` (a root: one intuition becomes a factor set), ``factor_edit``
 (the factor agent is asked for a different set), ``strategy_edit`` (the strategy
-agent re-designs a node that already has factors) and ``joint_edit`` (reserved
-for M3, when the critique layer can fill both directive boxes).  M2b produces the
-first three; ``joint_edit`` is never emitted here because nothing yet produces
-both directives at once.
+agent re-designs a node that already has factors) and ``joint_edit`` (a critique
+that fills both directive boxes: each factor set gets its own strategy, and the
+child carries this edge).  All four are emitted by the proposal source -- the
+joint one from ``agent_source._joint_propositions`` whenever an expansion asks
+for both boxes.
 
 **Is the factor set admissible?**  One to ``MAX_FACTORS`` names, all distinct.
 The floor of one is not a rule about branching -- an empty node branches freely
@@ -61,8 +62,11 @@ REBALANCE_FREQUENCIES: tuple[str, ...] = ("daily", "weekly", "biweekly", "monthl
 #: choose one.  The pre-M2 default, kept so an old caller's tree is unchanged.
 DEFAULT_REBALANCE_FREQUENCY = "monthly"
 
-#: Edge kinds M2b can emit.  ``joint_edit`` is listed separately below because it
-#: is a legal edge the tree understands but this stage never produces.
+#: Edge kinds the policy admits.  ``joint_edit`` is kept in a second tuple
+#: because it was held back while the critique layer did not exist; the source
+#: emits it now too, and the check below accepts both tuples, so the split is
+#: bookkeeping for callers that ask each tuple separately rather than a
+#: restriction on what may become a node.
 PRODUCIBLE_EDGES: tuple[str, ...] = (EDGE_INTUITION_ROOT, EDGE_FACTOR_EDIT, EDGE_STRATEGY_EDIT)
 RESERVED_EDGES: tuple[str, ...] = (EDGE_JOINT_EDIT,)
 

@@ -13,7 +13,7 @@ from rdagent.scenarios.gf_quant.strategy.candidate import (
     SignalSpec,
 )
 from rdagent.scenarios.gf_quant.strategy.orchestrator import StrategyProposalContext, TrialOutcomeSummary
-from rdagent.scenarios.gf_quant.strategy.proposal import LLMStrategyProposalEngine
+from rdagent.scenarios.gf_quant.strategy.proposal import STRATEGY_TEMPERATURE, LLMStrategyProposalEngine
 from rdagent.scenarios.gf_quant.strategy.snapshot import build_factor_universe_snapshot, build_factor_working_set
 
 
@@ -25,6 +25,19 @@ class FakeBackend:
     def build_messages_and_create_chat_completion(self, **kwargs):
         self.calls.append(kwargs)
         return json.dumps(self.payload)
+
+
+class SequencedBackend:
+    """One payload per call; the last payload repeats if more calls arrive."""
+
+    def __init__(self, *payloads):
+        self.payloads = list(payloads)
+        self.calls = []
+
+    def build_messages_and_create_chat_completion(self, **kwargs):
+        self.calls.append(kwargs)
+        payload = self.payloads[min(len(self.calls) - 1, len(self.payloads) - 1)]
+        return json.dumps(payload)
 
 
 def _context(tmp_path) -> StrategyProposalContext:
@@ -84,6 +97,43 @@ def test_llm_strategy_proposal_uses_strict_frozen_contract(tmp_path) -> None:
     assert backend.calls[0]["json_mode"] is True
     assert "old" in backend.calls[0]["user_prompt"]
     assert "cashflow" in backend.calls[0]["user_prompt"]
+
+
+# ---- the plan's temperature and its one structural retry --------------------
+
+
+def test_the_strategy_agent_asks_for_the_plan_temperature(tmp_path) -> None:
+    """Plan 4.4 gives the strategy row 0.8; by omission it used to be 0.5."""
+
+    backend = FakeBackend(_valid_payload())
+    LLMStrategyProposalEngine(backend)(_context(tmp_path))
+    assert backend.calls[0]["temperature"] == pytest.approx(STRATEGY_TEMPERATURE)
+    assert STRATEGY_TEMPERATURE == pytest.approx(0.8)
+
+
+def test_a_refused_candidate_is_retried_once_with_the_validator_message(tmp_path) -> None:
+    refused = {**_valid_payload(), "factor_names": ["value", "invented"]}
+    backend = SequencedBackend(refused, _valid_payload())
+
+    candidate = LLMStrategyProposalEngine(backend)(_context(tmp_path))
+
+    assert candidate.factor_names == ("value", "quality")
+    # Exactly one retry: two calls in total, whatever the model did.
+    assert len(backend.calls) == 2
+    # The second call is a correction: the validator's own message is quoted.
+    assert "invented" in backend.calls[1]["user_prompt"]
+    assert backend.calls[1]["user_prompt"].startswith(backend.calls[0]["user_prompt"])
+    # The retry keeps the plan's temperature rather than drifting to the default.
+    assert all(call["temperature"] == pytest.approx(STRATEGY_TEMPERATURE) for call in backend.calls)
+
+
+def test_a_candidate_refused_twice_voids_the_plan_after_one_retry(tmp_path) -> None:
+    refused = {**_valid_payload(), "factor_names": ["value", "invented"]}
+    backend = SequencedBackend(refused, refused)
+
+    with pytest.raises(ValueError, match="invented"):
+        LLMStrategyProposalEngine(backend)(_context(tmp_path))
+    assert len(backend.calls) == 2
 
 
 @pytest.mark.parametrize(

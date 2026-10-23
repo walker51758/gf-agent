@@ -64,10 +64,17 @@ MIN_FACTORS_PER_ROOT = 1
 #: ``amount`` as a field and ``ts_mean`` as an operator.
 _IDENTIFIER = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b\s*(?!\()")
 
-#: Evaluation temperature for factor proposals.  Colder than the intuition
-#: agent's 1.2: the mechanism is already fixed by the intuition, and what is
-#: wanted here is a careful expression rather than a new idea.
-FACTOR_TEMPERATURE_NOTE = "factor proposals reuse the repository's own proposal tag"
+#: Evaluation temperature for factor proposals (plan 4.4, the 因子 row: 1.2).
+#: It is passed explicitly on every call.  The logger tag below is still used,
+#: because the tag is what maps this caller onto the factor-proposal *model*;
+#: the tag's own entry also carries a temperature (``conf.py`` sets 2.0), and an
+#: explicit argument is what decides the number the model actually sees.
+FACTOR_TEMPERATURE = 1.2
+
+#: Rewrites allowed after data validation refuses a factor (plan 5.1 step 4:
+#: 「带着原因重写该因子；仍不可用的，从这个因子集里剔除」).  One, and not a loop:
+#: the retry budget has to be a number somebody can read off the plan.
+FACTOR_REPAIR_ATTEMPTS = 1
 
 
 @dataclass(frozen=True)
@@ -204,6 +211,52 @@ _SYSTEM = (
 )
 
 
+def _read(source: Any, name: str, default: str = "") -> str:
+    """One intuition field, from an object or from its ``as_payload()`` mapping.
+
+    The two call sites differ: the root round hands over a ``dict``
+    (``_intuition_payload``), an expansion over ``node.intuition``, which is also
+    a mapping.  ``getattr`` on a mapping answers the default for every field,
+    which is how a prompt can quote an intuition it never received; reading both
+    shapes keeps the block the same whichever way the caller arrived.
+    """
+
+    value = source.get(name, default) if isinstance(source, Mapping) else getattr(source, name, default)
+    if isinstance(value, (list, tuple)):
+        return "/".join(str(item) for item in value)
+    return "" if value is None else str(value)
+
+
+def _intuition_block(intuition: Any) -> str:
+    """The intuition, quoted whole: the mechanism is what the factors express."""
+
+    return (
+        f"标题：{_read(intuition, 'title')}\n"
+        f"论点：{_read(intuition, 'thesis')}\n"
+        f"机制：{_read(intuition, 'mechanism')}\n"
+        f"机制标签：{_read(intuition, 'mechanism_tags')}\n"
+        f"信号来源：{_read(intuition, 'signal_source')}\n"
+        f"预期修正期：{_read(intuition, 'signal_horizon_days')} 个交易日\n"
+        f"预期方向：{_read(intuition, 'direction')}\n"
+        f"反证条件：{_read(intuition, 'failure_mode')}\n"
+    )
+
+
+def _expression_rules(catalog: FieldCatalog) -> tuple[str, str, str]:
+    """The three blocks every factor prompt has to carry: fields, operators, grammar."""
+
+    return (
+        "本机缓存实际可用的字段（只能引用这些，写别的字段整条会失败）：\n" + render_prompt_block(catalog),
+        "安全算子，每行一组：\n" + describe_operators(),
+        (
+            "表达式语法：只允许上面这些算子、字段名、数值字面量与 + - * / ** 和括号。"
+            "窗口与滞后必须是正整数常量，winsorize 的分位必须是 (0, 0.5) 内的常量。"
+            "财务字段按公告日对齐，是时点数据；季度口径的算子必须直接接收原始财务字段，"
+            "按报告期对齐，不要用交易日滞后去仿造同比环比。\n"
+        ),
+    )
+
+
 def factor_prompt(
     *,
     intuition: Any,
@@ -230,14 +283,7 @@ def factor_prompt(
         f"预期修正期：{getattr(intuition, 'signal_horizon_days', '')} 个交易日\n"
         f"预期方向：{getattr(intuition, 'direction', '')}\n"
         f"反证条件：{getattr(intuition, 'failure_mode', '')}\n",
-        "本机缓存实际可用的字段（只能引用这些，写别的字段整条会失败）：\n" + render_prompt_block(catalog),
-        "安全算子，每行一组：\n" + describe_operators(),
-        (
-            "表达式语法：只允许上面这些算子、字段名、数值字面量与 + - * / ** 和括号。"
-            "窗口与滞后必须是正整数常量，winsorize 的分位必须是 (0, 0.5) 内的常量。"
-            "财务字段按公告日对齐，是时点数据；季度口径的算子必须直接接收原始财务字段，"
-            "按报告期对齐，不要用交易日滞后去仿造同比环比。\n"
-        ),
+        *_expression_rules(catalog),
         (
             f"要求：\n"
             f"1. 给出 1 到 {count_max} 个因子，覆盖这条直觉的完整表达；"
@@ -329,12 +375,17 @@ def _drafts_from_entries(entries: Any, *, intuition_id: str = "") -> tuple[Facto
 
 
 class FactorAgent:
-    """Asks one intuition for a factor set, once.
+    """Asks one intuition for a factor set, plus one repair pass when it is refused.
 
-    One call, no retry on structure: the plan's retry budget belongs to the
-    intuition agent (4.4), and a factor set that cannot be parsed is recorded as
-    a root without factors.  Retrying would cost a model call without a rule
-    saying how many, which is how a round's cost becomes unbounded.
+    The retry budget is the plan's (4.4 and 5.1 step 4), not this module's:
+
+    * a *structure* failure -- the response is not the ``factors`` shape -- is not
+      retried.  Nothing in the plan grants a second call for it, and retrying
+      would cost a model call without a rule saying how many.
+    * a *data-validation* failure is repaired once: :meth:`repair` carries the
+      refused factors and their reasons back to the model, and the caller screens
+      the replacements again.  Whatever still does not compute is dropped from
+      the set (``FACTOR_REPAIR_ATTEMPTS`` is 1 and is not a loop).
     """
 
     def __init__(
@@ -343,16 +394,22 @@ class FactorAgent:
         backend: Any,
         catalog: FieldCatalog,
         count_max: int = MAX_FACTORS_PER_ROOT,
+        temperature: float = FACTOR_TEMPERATURE,
     ) -> None:
         self.backend = backend
         self.catalog = catalog
         self.count_max = int(count_max)
+        self.temperature = float(temperature)
 
     def _create(self, *, user_prompt: str, system_prompt: str) -> str:
         from rdagent.scenarios.gf_quant.strategy.search.intuition import _ClientAdapter
 
         adapter = _ClientAdapter(self.backend)
-        return adapter.create(user_prompt=user_prompt, system_prompt=system_prompt)
+        return adapter.create(
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            temperature=self.temperature,
+        )
 
     def propose(
         self,
@@ -372,13 +429,47 @@ class FactorAgent:
         )
         intuition_id = str(getattr(intuition, "intuition_id", "") or "")
         try:
-            # The tag is the same one the repository's factor proposer uses, so
-            # whatever temperature the backend applies to factor proposals
-            # applies here too rather than being re-decided in this module.
+            # The tag still selects the factor-proposal *model*; the temperature
+            # is passed by ``_create`` so the number is the plan's 1.2 rather than
+            # whatever the tag's ``chat_model_map`` entry carries.
             with logger.tag(FACTOR_PROPOSAL_LOGGER_TAG):
                 response = self._create(user_prompt=prompt, system_prompt=_SYSTEM)
             return parse_factors(response, intuition_id=intuition_id)
         except Exception:  # noqa: BLE001 - a failed call is a root without factors
+            return ()
+
+    def repair(
+        self,
+        intuition: Any,
+        *,
+        failures: Sequence[FactorVerdict],
+        keep: Sequence[FactorDraft] = (),
+    ) -> tuple[FactorDraft, ...]:
+        """One rewrite of the factors data validation refused (plan 5.1 step 4).
+
+        One call and no loop.  The refused names, their expressions and the
+        reason each was refused travel into the prompt; the factors that already
+        passed are named as untouchable so the model cannot trade a working
+        factor for a fresh one.  A failed call or an unparseable answer returns
+        ``()``, and the caller's rule is the same in that case as when a
+        replacement still does not compute: drop what is left of the refused
+        factors and keep the rest of the set.
+        """
+
+        if not failures:
+            return ()
+        prompt = factor_repair_prompt(
+            intuition=intuition,
+            catalog=self.catalog,
+            failures=failures,
+            keep=keep,
+        )
+        intuition_id = str(_read(intuition, "intuition_id"))
+        try:
+            with logger.tag(FACTOR_PROPOSAL_LOGGER_TAG):
+                response = self._create(user_prompt=prompt, system_prompt=_SYSTEM)
+            return parse_factors(response, intuition_id=intuition_id)
+        except Exception:  # noqa: BLE001 - a failed repair means the factor is dropped
             return ()
 
 
@@ -457,14 +548,7 @@ def factor_sets_prompt(
         f"预期修正期：{getattr(intuition, 'signal_horizon_days', '')} 个交易日\n"
         f"预期方向：{getattr(intuition, 'direction', '')}\n"
         f"反证条件：{getattr(intuition, 'failure_mode', '')}\n",
-        "本机缓存实际可用的字段（只能引用这些，写别的字段整条会失败）：\n" + render_prompt_block(catalog),
-        "安全算子，每行一组：\n" + describe_operators(),
-        (
-            "表达式语法：只允许上面这些算子、字段名、数值字面量与 + - * / ** 和括号。"
-            "窗口与滞后必须是正整数常量，winsorize 的分位必须是 (0, 0.5) 内的常量。"
-            "财务字段按公告日对齐，是时点数据；季度口径的算子必须直接接收原始财务字段，"
-            "按报告期对齐，不要用交易日滞后去仿造同比环比。\n"
-        ),
+        *_expression_rules(catalog),
         (
             f"要求：\n"
             f"1. 给出 {count} 套方案，每套是一个完整因子集，含 1 到 {count_max} 个因子。\n"
@@ -489,6 +573,52 @@ def factor_sets_prompt(
         '"family": "fundamental", "expression": "YOY(income__revenue) - YOY(income__cost_of_goods_sold)", '
         '"hypothesis": "营收增速快于成本增速时毛利率扩张"}]}]}'
     )
+    return "\n".join(parts)
+
+
+def factor_repair_prompt(
+    *,
+    intuition: Any,
+    catalog: FieldCatalog,
+    failures: Sequence[FactorVerdict],
+    keep: Sequence[FactorDraft] = (),
+) -> str:
+    """The prompt for the one rewrite plan 5.1 step 4 allows.
+
+    It differs from :func:`factor_prompt` in what it asks for: not a fresh
+    complete set, but replacements for the named factors, each carrying the
+    reason its predecessor was refused.  Asking for a whole set again would let
+    the model quietly drop a factor that was fine and hand back a different
+    factor set, which is the substitution the plan forbids -- the intuition is
+    kept and only the implementation is repaired.
+    """
+
+    listed = "\n".join(
+        f"- {verdict.draft.name}（{verdict.draft.family}）：{verdict.draft.expression}\n"
+        f"  失败原因（{verdict.status}）：{verdict.reason}"
+        for verdict in failures
+    )
+    usable = "、".join(draft.name for draft in keep) or "（无）"
+    parts = [
+        "下面这些因子没有通过数据校验，请只重写它们，其余因子保持不动。\n",
+        _intuition_block(intuition),
+        *_expression_rules(catalog),
+        "没通过校验的因子：\n" + listed + "\n",
+        f"已经通过校验、不要出现在答案里的因子：{usable}\n",
+        (
+            f"要求：\n"
+            f"1. 只返回上面列出的那 {len(failures)} 个因子的替代表达式，不要整套重写。\n"
+            f"2. 每个替代因子仍然表达同一条直觉的同一部分；名字可以沿用，也可以换成更准确的名字。\n"
+            f"3. 表达式只能引用上面列出的字段；导致上次失败的那个字段或那个算子必须换掉。\n"
+            f"4. 一个因子最多给一个替代；不要为了凑数加不相关的因子。\n"
+            f"5. 如果这条直觉在现有字段下确实无法实现，返回空的 factors 数组，不要编造字段。\n"
+        ),
+        "返回 JSON 对象，键为 factors，每个元素包含 name、family（price_volume 或 fundamental）、"
+        "expression、hypothesis：\n"
+        '{"factors": [{"name": "inventory_turnover_gap", "family": "fundamental", '
+        '"expression": "YOY(income__revenue) - YOY(income__cost_of_goods_sold)", '
+        '"hypothesis": "营收增速快于成本增速时毛利率扩张"}]}'
+    ]
     return "\n".join(parts)
 
 

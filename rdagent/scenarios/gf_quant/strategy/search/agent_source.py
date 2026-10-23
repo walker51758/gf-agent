@@ -36,8 +36,11 @@ plan's production edges, and neither replaces the other.
 **A proposal that cannot be evaluated is not offered.**  Factors are screened by
 :class:`~rdagent.scenarios.gf_quant.strategy.search.factor_agent.DataValidationMiddleware`
 before they reach a factor set, and the strategy engine's own validation runs
-before a strategy becomes a proposition.  A refused candidate is recorded in
-:attr:`AgentProposalSource.log` rather than silently dropped.
+before a strategy becomes a proposition.  A factor the screen refuses is rewritten
+once, with the refusal as the feedback (plan 5.1 step 4), and dropped if the
+rewrite still does not compute: the set survives as long as one factor does, and
+a set with nothing left is the only case that fails.  A refused candidate is
+recorded in :attr:`AgentProposalSource.log` rather than silently dropped.
 
 **Nothing here spends a credit.**  The source only proposes; the engine charges
 per candidate it evaluates, which keeps the accounting in one place.
@@ -157,6 +160,11 @@ class ChainLog:
     root_round: RootRound = field(default_factory=RootRound)
     factor_scored: list[FactorVerdict] = field(default_factory=list)
     factor_refusals: list[tuple[str, str]] = field(default_factory=list)
+    #: One line per repair pass: which factors were refused, which of them came
+    #: back usable and which were dropped.  Plan 5.1 step 4 asks the report to
+    #: mark a dropped factor; the mark is only readable next to the rewrite that
+    #: was tried first, so the two travel together.
+    factor_repairs: list[dict[str, Any]] = field(default_factory=list)
     strategy_refusals: list[tuple[str, str]] = field(default_factory=list)
     frequency_notes: list[str] = field(default_factory=list)
     calls: dict[str, int] = field(default_factory=dict)
@@ -175,6 +183,7 @@ class ChainLog:
             "root_round": self.root_round.as_payload(),
             "factor_scored": [verdict.as_payload() for verdict in self.factor_scored],
             "factor_refusals": [{"node": a, "reason": b} for a, b in self.factor_refusals],
+            "factor_repairs": [dict(item) for item in self.factor_repairs],
             "strategy_refusals": [{"node": a, "reason": b} for a, b in self.strategy_refusals],
             "frequency_notes": list(self.frequency_notes),
             "calls": dict(self.calls),
@@ -376,7 +385,12 @@ class AgentProposalSource:
             outcome.refusal = "factor agent returned no draft"
             self.log.factor_refusals.append((str(payload.get("intuition_id", "")), outcome.refusal))
             return outcome
-        kept, verdicts = self._screen(drafts)
+        kept, verdicts = self._screen_with_repair(
+            drafts,
+            payload,
+            anchor=str(payload.get("intuition_id", "")),
+            limit=self.max_factors,
+        )
         outcome.verdicts = tuple(verdicts)
         if not kept:
             outcome.refusal = "no factor passed data validation: " + "; ".join(
@@ -841,7 +855,9 @@ class AgentProposalSource:
 
         proposals: list[Any] = []
         for index, drafts in enumerate(sets):
-            accepted, verdicts = self._screen(drafts, limit=self.max_factors)
+            accepted, verdicts = self._screen_with_repair(
+                drafts, intuition, anchor=f"{node.node_id}:set{index}", limit=self.max_factors
+            )
             if not accepted:
                 reason = "; ".join(f"{verdict.draft.name}: {verdict.reason}" for verdict in verdicts)
                 self._refuse(node, "factor_set", f"set #{index} passed no data validation: {reason}")
@@ -1070,7 +1086,9 @@ class AgentProposalSource:
         if not drafts:
             self.log.factor_refusals.append((node.node_id, "factor agent returned no usable draft"))
             return []
-        accepted, verdicts = self._screen(drafts, limit=self.max_factors)
+        accepted, verdicts = self._screen_with_repair(
+            drafts, intuition, anchor=node.node_id, limit=self.max_factors
+        )
         if not accepted:
             reasons = "; ".join(f"{verdict.draft.name}: {verdict.reason}" for verdict in verdicts)
             self.log.factor_refusals.append((node.node_id, f"no factor passed data validation: {reasons}"))
@@ -1140,6 +1158,78 @@ class AgentProposalSource:
         if limit is not None:
             kept = kept[:limit]
         return kept, verdicts
+
+    def _screen_with_repair(
+        self,
+        drafts: Sequence[FactorDraft],
+        intuition: Any,
+        *,
+        anchor: str,
+        limit: int | None = None,
+    ) -> tuple[list[FactorDraft], list[FactorVerdict]]:
+        """Screen the drafts, rewrite the refused ones once, screen the rewrite.
+
+        Plan 5.1 step 4: 「有因子因为字段缺失或表达式不合法而不可用的，带着原因
+        重写该因子；仍不可用的，从这个因子集里剔除……只要还剩至少 1 个可用因子，
+        就继续做策略」.  The set is never voided because one factor failed: what
+        survives the second screen is what the node carries, and only a set with
+        nothing left fails.
+
+        The rewrite is one call (``FACTOR_REPAIR_ATTEMPTS``) and it is skipped
+        when there is nowhere to put the replacement -- a set already at the
+        factor ceiling would pay a model call for a draft that ``limit`` drops
+        again.
+        """
+
+        accepted, verdicts = self._screen(drafts, limit=limit)
+        failures = [verdict for verdict in verdicts if not verdict.available]
+        repair = getattr(self.factor_agent, "repair", None)
+        if not failures or repair is None:
+            return accepted, verdicts
+        if limit is not None and len(accepted) >= limit:
+            return accepted, verdicts
+
+        refused = [verdict.draft.name for verdict in failures]
+        self.log.count("factor_repair")
+        # Only names the node does not already hold: re-screening a factor that
+        # already passed would evaluate a duplicate row and let a repaired
+        # expression shadow a working one under the same name.
+        held = {draft.name for draft in accepted}
+        replacements = tuple(
+            draft for draft in repair(intuition, failures=failures, keep=tuple(accepted)) if draft.name not in held
+        )
+        if not replacements:
+            self.log.factor_repairs.append(
+                {
+                    "anchor": anchor,
+                    "refused": refused,
+                    "repaired": [],
+                    "dropped": refused,
+                    "reason": "the repair call returned no usable replacement",
+                }
+            )
+            return accepted, verdicts
+
+        repaired, repaired_verdicts = self._screen(replacements)
+        # ``verdicts`` keeps the first screen's record as well: the reason a
+        # factor was refused is what the report shows beside its replacement.
+        merged = [*accepted, *repaired]
+        if limit is not None:
+            merged = merged[:limit]
+        survived = {draft.name for draft in merged}
+        held_names = {draft.name for draft in accepted}
+        self.log.factor_repairs.append(
+            {
+                "anchor": anchor,
+                "refused": refused,
+                "repaired": [draft.name for draft in merged if draft.name not in held_names],
+                # A name that is in neither back means the factor is gone: either
+                # the rewrite failed the second screen or the ceiling cut it.
+                "dropped": [name for name in refused if name not in survived],
+                "reason": "",
+            }
+        )
+        return merged, [*verdicts, *repaired_verdicts]
 
     def _field_only_middleware(self) -> DataValidationMiddleware:
         middlewares = getattr(self, "_field_only", None)

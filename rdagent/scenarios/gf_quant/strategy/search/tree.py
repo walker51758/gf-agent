@@ -73,8 +73,8 @@ MIN_MEASUREMENT_HOLDINGS = 3.0
 # What an edge means.  The first four are the plan's production edges; ``branch``
 # and ``seed`` are the two shapes the M1 engine still creates itself (a seeded
 # root and the first expansion of a fresh leaf), and ``manual`` covers a node
-# assembled by hand in a test or a migrated sidecar.  ``joint_edit`` is reserved
-# now and produced in M3, when the critique layer can fill both directive boxes.
+# assembled by hand in a test or a migrated sidecar.  ``joint_edit`` is produced
+# by the proposal source when a critique fills both directive boxes.
 EDGE_INTUITION_ROOT = "intuition_root"
 EDGE_FACTOR_EDIT = "factor_edit"
 EDGE_STRATEGY_EDIT = "strategy_edit"
