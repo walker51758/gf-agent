@@ -41,6 +41,11 @@ SIDECAR_READABLE_VERSIONS = (1, 2)
 
 SIDECAR_FILENAME = "mcts_tree.json"
 
+# Where a run parks the tree it is about to replace.  One file, not a
+# timestamped stack: the question this answers is "the tree I just abandoned may
+# be the last good one", and that is only ever about the most recent handover.
+SIDECAR_PREVIOUS_SUFFIX = ".prev"
+
 
 @dataclass(frozen=True)
 class SidecarState:
@@ -90,6 +95,22 @@ class SidecarState:
 
 def sidecar_path(directory: str | Path) -> Path:
     return Path(directory) / SIDECAR_FILENAME
+
+
+def previous_sidecar_path(path: str | Path) -> Path:
+    """The name a run parks an existing sidecar under before replacing it.
+
+    Appended to the full name rather than swapped in as a suffix, so
+    ``mcts_tree.json`` becomes ``mcts_tree.json.prev`` with the extension it
+    came from still readable.
+
+    Repeated replacements overwrite this one file, which is deliberate: keeping
+    one previous tree is what makes the handover recoverable, and keeping every
+    tree forever turns a run directory into a directory nobody can read.
+    """
+
+    target = Path(path)
+    return target.with_name(target.name + SIDECAR_PREVIOUS_SUFFIX)
 
 
 def load_state(path: str | Path) -> SidecarState | None:

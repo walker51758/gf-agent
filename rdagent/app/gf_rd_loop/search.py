@@ -75,6 +75,15 @@ def main(
         "monthly", help="Rebalance schedule: daily, weekly, monthly or quarterly."
     ),
     fresh_tree: bool = typer.Option(False, help="Ignore an existing sidecar and start a new tree."),
+    checkpoint_every: int = typer.Option(
+        5,
+        help=(
+            "Write the tree to the sidecar every N credits, so an interrupted run can "
+            "be continued with the same command.  The checkpoint never advances "
+            "'runs completed'; only a finished run does.  0 or a negative number "
+            "turns it off, leaving the single write at the end."
+        ),
+    ),
     no_proposals: bool = typer.Option(False, help="Registry-only action space, no LLM proposal rounds."),
     seed: int = typer.Option(
         DEFAULT_RUN_SEED,
@@ -164,6 +173,7 @@ def main(
         evaluation_end=eval_end,
         rebalance_frequency=rebalance_frequency,
         continue_existing=not fresh_tree,
+        checkpoint_every=checkpoint_every,
         auto_wire_proposals=not no_proposals,
         work_dir=paths.work,
         seed=seed,

@@ -404,9 +404,17 @@ class SearchEngine:
         q_scale: float = DEFAULT_Q_SCALE,
         terminal_after_failures: int = DEFAULT_TERMINAL_AFTER_FAILURES,
         rebalance_frequency: str = "monthly",
+        checkpoint: Callable[["SearchEngine"], None] | None = None,
     ) -> None:
         self.evaluate = evaluate
         self.proposals = proposals
+        # Called after every credit has been spent and booked.  The engine does
+        # not know what a checkpoint *is* -- a caller uses it to persist the tree
+        # mid-run so an interrupted search leaves something to continue from.
+        # The hook is read at call time rather than captured, so a caller may
+        # attach it after construction (``run_search`` does, because it needs
+        # the tree it is about to restore).
+        self.checkpoint = checkpoint
         self.ledger = CreditLedger(total=total_credits)
         self.universe = universe
         self.policy = policy
@@ -1228,6 +1236,33 @@ class SearchEngine:
         )
         return outcome
 
+    def _checkpoint(self) -> None:
+        """Offer the caller the tree as it stands, once per booked credit.
+
+        Called after ``_evaluate_and_record`` rather than before it, so whatever
+        the caller writes describes a state where the credit is spent, the node
+        carries its outcome and the ancestors' visits have gone up: the three
+        facts must agree, and the only moment they do is after backpropagation.
+
+        The hook is not allowed to end the run.  A checkpoint is a safety net
+        for a crash; a full disk must not become the crash.  It is recorded as a
+        skip instead, which puts the failure in the journal where an operator
+        will see it rather than in a stderr line nobody reads.
+        """
+
+        hook = self.checkpoint
+        if hook is None:
+            return
+        try:
+            hook(self)
+        except Exception as error:  # noqa: BLE001 - a failed save is not a run-ending event
+            self.journal.emit(
+                EVENT_SKIP,
+                node_id="",
+                reason="checkpoint_failed",
+                error=f"{type(error).__name__}: {error}",
+            )
+
     def run(self, root: TreeNode, *, max_nodes: int = 200) -> SearchRunResult:
         """Run until the budget is spent or no expandable leaf is left.
 
@@ -1237,6 +1272,9 @@ class SearchEngine:
         exits are the budget, an exhausted tree, and the control gate;
         ``exit_reason`` names which one, because "the run ended" and "the run ran
         out" are different facts about the tree.
+
+        ``checkpoint``, when set, is called after every credit is booked; see
+        :meth:`_checkpoint`.  It changes nothing about which credits are spent.
         """
 
         seeds = self.seed_root(root, seed_branches=True)
@@ -1263,6 +1301,7 @@ class SearchEngine:
                 metrics_by_node=metrics_by_node,
                 operator_units=operator_units,
             )
+            self._checkpoint()
         while not self.ledger.exhausted:
             if not self._control_gate():
                 stopped = True
@@ -1308,6 +1347,7 @@ class SearchEngine:
                     metrics_by_node=metrics_by_node,
                     operator_units=operator_units,
                 )
+                self._checkpoint()
         if exit_reason == EXIT_BUDGET and not self.ledger.exhausted and not stopped:
             exit_reason = EXIT_NODE_RAIL
         best = self.best_node()

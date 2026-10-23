@@ -82,6 +82,7 @@ from rdagent.scenarios.gf_quant.strategy.search.field_catalog import (
 from rdagent.scenarios.gf_quant.strategy.search.journal import (
     EVENT_RUN_END,
     EVENT_RUN_START,
+    EVENT_STATE,
     EventJournal,
     NullJournal,
     journal_path,
@@ -89,6 +90,7 @@ from rdagent.scenarios.gf_quant.strategy.search.journal import (
 from rdagent.scenarios.gf_quant.strategy.search.report import build_report, write_report
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
     load_state,
+    previous_sidecar_path,
     sidecar_path,
     write_state,
 )
@@ -693,6 +695,7 @@ def run_search(
     policy: StrategyAcceptancePolicy | None = None,
     max_nodes: int = 200,
     continue_existing: bool = True,
+    checkpoint_every: int = 5,
     auto_wire_proposals: bool = True,
     work_dir: str | Path | None = None,
     seed: int = DEFAULT_RUN_SEED,
@@ -732,6 +735,23 @@ def run_search(
     ``continue_existing`` loads an existing sidecar (version 1 or 2) and
     continues it; the tree statistics accumulate while the credit budget
     restarts.
+
+    ``checkpoint_every`` writes the sidecar every N booked credits, so a run
+    that is killed mid-flight still leaves a tree to continue from -- without it
+    the only write is the one after the loop, which is exactly the write an
+    interrupted run never reaches.  The checkpoint is the same file, at the same
+    path, written through the same atomic replace, so a reader never sees a
+    half-written tree.  The hook fires after every single evaluation and one
+    evaluation costs at most one credit, so the spent count rises by zero or one
+    between two checks and a multiple of N is never stepped over: with ``N=5``
+    the writes land on exactly 5, 10, 15.  Zero or negative turns the mechanism
+    off, and then the run behaves exactly as it did before.
+
+    The checkpoint never advances ``runs_completed``: it records the number of
+    runs that have *finished*, which only the write after the loop increments.
+    ``credits_spent_total`` is written as the previous runs' total plus what
+    this run has spent so far, which is the same figure the final write lands
+    on.
 
     Every run writes an event journal beside the sidecar unless
     ``journal_enabled`` is false.  The journal records what the search decided
@@ -894,6 +914,20 @@ def run_search(
 
     target = sidecar_path(sidecar_dir)
     state = load_state(target) if continue_existing else None
+    # A run that was told to start fresh is about to write over whatever tree is
+    # already there, and with checkpoints on that happens mid-run rather than at
+    # the end.  Parking the old file first means an interrupted replacement still
+    # leaves the previous tree readable, instead of trading a good tree for a
+    # partial one.  Done once, here, not on every checkpoint: the handover this
+    # protects is the one at the start.
+    #
+    # Only with checkpoints on.  With them off nothing is written until the loop
+    # returns, which is the behaviour a fresh-tree run had before this existed,
+    # and moving the file early would be a change nobody asked for.
+    if state is None and checkpoint_every > 0 and target.exists():
+        parked = previous_sidecar_path(target)
+        target.replace(parked)
+        notes.append(f"parked the previous sidecar at {parked.name}")
     root = root_node()
     run_id = f"search_{uuid.uuid4().hex[:12]}"
 
@@ -949,6 +983,30 @@ def run_search(
         engine.seed_root(root, seed_branches=False)
         notes.append(f"continued sidecar v{state.version} with {len(state.nodes)} nodes")
 
+    # Attached after the restore, so a checkpoint taken on the first credit
+    # already contains the inherited tree rather than only this run's additions.
+    # ``runs_completed`` is the number *before* this run, which is the whole
+    # point: only the final write below adds one.
+    checkpoint = _MidRunCheckpoint(
+        target,
+        every=checkpoint_every,
+        run_id=run_id,
+        root=root,
+        runs_completed=0 if state is None else state.runs_completed,
+        previous_credits=0 if state is None else state.credits_spent_total,
+        evaluation_start=start,
+        evaluation_end=end,
+        effective_evaluation_start=effective_start,
+        effective_evaluation_end=effective_end,
+    )
+    engine.checkpoint = checkpoint
+    journal.emit(
+        EVENT_STATE,
+        state="checkpoint",
+        every=int(checkpoint_every),
+        enabled=int(checkpoint_every) > 0,
+    )
+
     try:
         result = engine.run(root, max_nodes=max_nodes)
         journal.emit(
@@ -961,6 +1019,7 @@ def run_search(
             stopped=result.stopped,
             exit_reason=result.exit_reason,
             credits_unspent=result.credits_unspent,
+            checkpoints_written=checkpoint.writes,
         )
     finally:
         # Closed on the way out of a failed run too.  A journal left open would
@@ -995,12 +1054,41 @@ def run_search(
         effective_evaluation_start=effective_start,
         effective_evaluation_end=effective_end,
     )
-    # Rendered from the file that was just written rather than from the in-memory
-    # tree.  The acceptance asks the report and the sidecar to agree on node ids,
-    # metrics and credits, and rendering the file is the only version of that
-    # agreement worth asserting: a tree re-rendered from objects would agree with
-    # itself while the file said something else.
-    written = load_state(target)
+    # What is left to go wrong *after* the write.  Every checkpoint is written
+    # inside ``engine.run``, which has returned by the time this code runs, so
+    # "a checkpoint overwrote the finished count" is not reachable here: the old
+    # comment claimed to catch that and could not, because it read the file the
+    # final write had just produced and was therefore true by construction in the
+    # single-writer path.  Two failures are still reachable, and both leave a
+    # readable file that is wrong:
+    #
+    # * the final write did not land -- a no-op, or a write rejected without
+    #   raising -- leaving the pre-run file or nothing at all;
+    # * another process wrote the same path between that write and this read, so
+    #   the file describes a different run.
+    #
+    # ``runs_completed`` catches the first only when a previous file existed;
+    # ``run_id`` catches both, because it is minted per invocation and nothing
+    # but this invocation's final write puts it in the file.
+    #
+    # A raise rather than an ``assert``: this guards the difference between a
+    # tree that is resumable and one that silently restarts its run count, and an
+    # interpreter run under ``-O`` strips asserts -- the one build that could
+    # reach production without this check is the one optimised for speed.
+    final_state = load_state(target)
+    found_runs = None if final_state is None else final_state.runs_completed
+    found_run_id = None if final_state is None else final_state.run_id
+    if found_runs != previous_runs + 1 or found_run_id != run_id:
+        raise RuntimeError(
+            "the sidecar after a completed run must record this run: "
+            f"wanted runs_completed {previous_runs + 1} and run_id {run_id!r}, "
+            f"found runs_completed {found_runs} and run_id {found_run_id!r}"
+        )
+    # Rendered from the state that was just validated, not from the in-memory
+    # tree and not from a second read: the report and the guard have to describe
+    # the same file, or an overwrite between the two reads would be checked here
+    # and rendered there.
+    written = final_state
     report_json: Path | None = None
     report_markdown: Path | None = None
     if written is not None:
@@ -1037,6 +1125,85 @@ def run_search(
         report_json=report_json,
         report_markdown=report_markdown,
     )
+
+
+class _MidRunCheckpoint:
+    """Write the sidecar every ``every`` booked credits while the loop runs.
+
+    The final write after ``engine.run`` returns is the authoritative one; this
+    exists for the case where the loop never returns.  Three properties make the
+    two writes interchangeable rather than merely similar:
+
+    * **Same path, same writer.**  ``sidecar_path`` and ``sidecar.write_state``,
+      so the file is replaced atomically and no temporary residue survives an
+      interrupt partway through the write itself.
+    * **Same credit arithmetic.**  ``credits_spent_total`` is the previous runs'
+      total plus the ledger's spend at that moment, which is what the final
+      write computes from the finished ledger.
+    * **``runs_completed`` is the count of *finished* runs.**  It is captured
+      once, before the loop, and never incremented here: a checkpoint taken
+      during run N describes a tree on which N runs have not yet completed.  A
+      resume then adds one on the final write, so ten interrupts cannot make the
+      file claim eleven runs.
+
+    ``every <= 0`` disables it.  The threshold is measured on the run's own
+    spend, not on the session total, so each run checkpoints at its own N, 2N,
+    ... regardless of what earlier runs spent.
+    """
+
+    def __init__(
+        self,
+        target: Path,
+        *,
+        every: int,
+        run_id: str,
+        root: TreeNode,
+        runs_completed: int,
+        previous_credits: int,
+        evaluation_start: str,
+        evaluation_end: str,
+        effective_evaluation_start: str,
+        effective_evaluation_end: str,
+    ) -> None:
+        self.target = target
+        self.every = int(every)
+        self.run_id = run_id
+        self.root = root
+        self.runs_completed = int(runs_completed)
+        self.previous_credits = int(previous_credits)
+        self.evaluation_start = evaluation_start
+        self.evaluation_end = evaluation_end
+        self.effective_evaluation_start = effective_evaluation_start
+        self.effective_evaluation_end = effective_evaluation_end
+        self.writes = 0
+        # What the last checkpoint saw.  Kept so a caller can report "the file on
+        # disk describes 7 credits and 12 nodes" without re-reading it.
+        self.last_credits: int | None = None
+        self.last_nodes: int | None = None
+
+    def __call__(self, engine: Any) -> None:
+        if self.every <= 0:
+            return
+        spent = int(engine.ledger.spent)
+        if spent // self.every <= (self.last_credits or 0) // self.every:
+            # Nothing crossed a multiple of ``every`` since the last write.
+            return
+        total = self.previous_credits + spent
+        write_state(
+            self.target,
+            run_id=self.run_id,
+            nodes=dict(engine.nodes),
+            root_id=self.root.node_id,
+            runs_completed=self.runs_completed,
+            credits_spent_total=total,
+            evaluation_start=self.evaluation_start,
+            evaluation_end=self.evaluation_end,
+            effective_evaluation_start=self.effective_evaluation_start,
+            effective_evaluation_end=self.effective_evaluation_end,
+        )
+        self.writes += 1
+        self.last_credits = spent
+        self.last_nodes = len(engine.nodes)
 
 
 def _agent_log(proposals: Any) -> Any | None:

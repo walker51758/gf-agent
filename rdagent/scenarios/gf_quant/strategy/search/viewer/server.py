@@ -445,11 +445,20 @@ def resolve_run(root: str | Path, run_id: str) -> RunEntry | None:
 def _events_beyond_sidecar(entry: RunEntry, stream: list[Mapping[str, Any]]) -> bool:
     """True when the journal holds events the sidecar on disk cannot describe.
 
-    A sidecar is written once, after its run's loop returns, and it records that
-    run's id.  So the sidecar is current exactly when the journal's newest run is
-    that same run -- the run the sidecar was written for.  If the journal's newest
-    ``run_id`` is anything else, a later run has since appended to it and the
-    sidecar is a snapshot of a tree those later events have moved past.
+    A sidecar records the id of the run that wrote it, and it is written more
+    than once over a run's life: after the loop returns, and -- when
+    checkpointing is on -- every N credits while the run is still going.  So the
+    id in the file is the id of the run that last *wrote* it, not necessarily a
+    run that has *finished*.  What this function asks is the narrower question:
+    has a later run appended to the journal since that write?  When it has, the
+    journal's newest ``run_id`` is that later run, the sidecar belongs to an
+    earlier one, and the file is a snapshot the newer events have moved past.
+
+    A mid-run checkpoint carries the live run's own id, which is also the
+    journal's newest, so this returns ``False`` and the tree route serves a
+    snapshot taken during the run rather than reporting that no tree is written.
+    That is the intended reading: the snapshot is real and one checkpoint old at
+    most, not a leftover from a previous run.
 
     Nothing here compares timestamps: the run id in the sidecar and the run id on
     the last event are both facts the writers left behind, and neither is affected
