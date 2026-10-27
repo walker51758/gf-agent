@@ -51,6 +51,10 @@
         <span class="v" id="stat-evals">&mdash;</span>
       </div>
       <div class="stat">
+        <span class="k">agent turns</span>
+        <span class="v" id="stat-agent-turns">&mdash;</span>
+      </div>
+      <div class="stat">
         <span class="k">cache hits</span>
         <span class="v" id="stat-cache">&mdash;</span>
       </div>
@@ -103,11 +107,17 @@
           <span class="legend-item"><span class="swatch verdict-failed" aria-hidden="true">&#10005;</span>gate failed</span>
           <span class="legend-item"><span class="swatch verdict-pending" aria-hidden="true">?</span>not evaluated</span>
         </div>
+        <div class="legend legend-edges" role="group" aria-label="Edge kinds">
+          <span class="legend-item"><span class="legend-line kind-intuition_root" aria-hidden="true"></span>intuition</span>
+          <span class="legend-item"><span class="legend-line kind-factor_edit" aria-hidden="true"></span>factor</span>
+          <span class="legend-item"><span class="legend-line kind-strategy_edit" aria-hidden="true"></span>strategy</span>
+          <span class="legend-item"><span class="legend-line kind-joint_edit" aria-hidden="true"></span>joint</span>
+        </div>
         <div class="panel-tools">
           <button type="button" id="fit-btn" class="btn">Fit</button>
         </div>
       </div>
-      <p class="hint">drag the background to pan, wheel to zoom, click a node for its detail</p>
+      <p class="hint">drag the background to pan, wheel to zoom, click a node for its detail and its conversation</p>
       <div class="canvas-wrap" id="canvas-wrap">
         <svg id="tree-svg" class="tree-svg" xmlns="http://www.w3.org/2000/svg"></svg>
         <div id="node-tip" class="tooltip" hidden></div>
@@ -115,22 +125,46 @@
     </section>
 
     <aside class="detail" id="detail-panel">
-      <p class="empty">Select a node to see its configuration, its offered actions and the scores it was chosen on.</p>
+      <p class="empty">Select a node to see its configuration and the scores it was chosen on.</p>
     </aside>
   </main>
 
-  <section class="lower">
-    <div class="card" id="factor-coverage-card">
-      <h2 class="panel-title">Factor coverage</h2>
-      <div class="card-body" id="factor-coverage"></div>
+  <section class="observatory" id="observatory">
+    <div class="obs-head">
+      <div class="tabs" role="tablist" aria-label="Observatory">
+        <button type="button" class="tab is-active" id="tab-talk" role="tab"
+                aria-selected="true" aria-controls="pane-talk" data-tab="talk">Talk</button>
+        <button type="button" class="tab" id="tab-decisions" role="tab"
+                aria-selected="false" aria-controls="pane-decisions" data-tab="decisions">Decisions</button>
+        <button type="button" class="tab" id="tab-branches" role="tab"
+                aria-selected="false" aria-controls="pane-branches" data-tab="branches">Branches</button>
+        <button type="button" class="tab" id="tab-coverage" role="tab"
+                aria-selected="false" aria-controls="pane-coverage" data-tab="coverage">Coverage</button>
+      </div>
+      <div class="obs-meta" id="obs-meta"></div>
     </div>
-    <div class="card" id="action-coverage-card">
-      <h2 class="panel-title">Action coverage</h2>
-      <div class="card-body" id="action-coverage"></div>
-    </div>
-    <div class="card" id="credit-flow-card">
-      <h2 class="panel-title">Credit flow</h2>
-      <div class="card-body" id="credit-flow"></div>
+    <div class="obs-body">
+      <section class="tabpane" id="pane-talk" data-pane="talk" role="tabpanel" aria-labelledby="tab-talk">
+        <div class="talk-bar" id="talk-bar"></div>
+        <div class="talk-scroll" id="talk-scroll"></div>
+      </section>
+      <section class="tabpane" id="pane-decisions" data-pane="decisions" role="tabpanel"
+               aria-labelledby="tab-decisions" hidden></section>
+      <section class="tabpane" id="pane-branches" data-pane="branches" role="tabpanel"
+               aria-labelledby="tab-branches" hidden></section>
+      <section class="tabpane" id="pane-coverage" data-pane="coverage" role="tabpanel"
+               aria-labelledby="tab-coverage" hidden>
+        <div class="cov-grid">
+          <div class="card" id="factor-coverage-card">
+            <h2 class="panel-title">Factor coverage</h2>
+            <div class="card-body" id="factor-coverage"></div>
+          </div>
+          <div class="card" id="credit-flow-card">
+            <h2 class="panel-title">Credit flow</h2>
+            <div class="card-body" id="credit-flow"></div>
+          </div>
+        </div>
+      </section>
     </div>
   </section>
 

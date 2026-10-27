@@ -412,6 +412,15 @@ body {
   stroke-width: 1.4;
 }
 
+/* Which program built the child.  The four names are the engine's own; a kind
+   outside the four stays on the neutral stroke above.  Hue is reinforced by the
+   legend in the panel head and by the edge's own tooltip, so the colour is a
+   second reading of a fact that is also written down. */
+.edge.kind-intuition_root { stroke: #4d8bd4; }
+.edge.kind-factor_edit { stroke: #d0a24a; }
+.edge.kind-strategy_edit { stroke: #5fbf8f; }
+.edge.kind-joint_edit { stroke: #b98ae0; }
+
 .edge.is-descent {
   stroke: var(--accent);
   stroke-width: 2.4;
@@ -556,6 +565,11 @@ body {
    writing the same offset. */
 .detail {
   overflow-y: auto;
+  /* The last resort.  A child that cannot shrink below the panel's width -- a
+     path of nine labels, an unbroken hash in a value cell -- scrolls the panel
+     sideways instead of being cut at the edge, where nothing on the page says
+     the text continues. */
+  overflow-x: auto;
   overscroll-behavior: contain;
   overflow-anchor: none;
   padding: 10px 12px 24px;
@@ -792,24 +806,1191 @@ tr.is-not-taken td:first-child { color: #9aa7b8; }
   margin: 4px 0 0;
 }
 
-/* ---- coverage / credit flow ------------------------------------------- */
-
-/* The cards already sat after the stage, so with the page scrolling they land
-   below the fold at the full width of the window and get roughly a third more
-   room each than they had when they shared the viewport with the tree.  A card
-   scrolls inside itself rather than stretching, so the row keeps its height no
-   matter how many bars the run put in it. */
-.lower {
+/* ---- the observatory ---------------------------------------------------- */
+/* A full-width reading of the run under the tree: the conversation, the
+   decisions, the branch summaries, and the two coverage cards the page already
+   had.  The panel gets a real height rather than a share of the viewport --
+   a transcript needs a fixed viewport of its own for "keep my place" to mean
+   anything -- and grows with its content up to a cap, after which each pane
+   scrolls inside itself.  The document still scrolls: this is the last section
+   on the page, and a tall ledger must not become a strip. */
+.observatory {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  height: 218px;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 0;
+  min-height: 420px;
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
 }
+
+.obs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tabs {
+  display: flex;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+
+.tab {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--muted);
+  padding: 4px 12px;
+  font-family: var(--sans);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tab:hover { color: var(--text); }
+
+.tab.is-active {
+  color: #cfe3ff;
+  background: #16202e;
+  border-color: var(--border);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.obs-meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.obs-body {
+  display: grid;
+  min-height: 420px;
+  max-height: min(78vh, 780px);
+  min-width: 0;
+}
+
+/* `display: grid` on the pane beats the UA's `[hidden] { display: none }`, so
+   the hidden rule has to be repeated here against a selector that wins. */
+.tabpane {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px 12px 14px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+}
+
+.tabpane[hidden] { display: none; }
+
+#pane-talk {
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+/* ---- Talk --------------------------------------------------------------- */
+
+.talk-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* `display: flex` above beats the UA's rule for `[hidden]`, so the empty bar
+   needs its own. */
+.talk-bar[hidden] { display: none; }
+
+.talk-scroll {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-height: 0;
+  padding: 10px 12px 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+}
+
+.role-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.role-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 8px 1px 2px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text);
+  font-family: var(--sans);
+  cursor: pointer;
+}
+
+.role-toggle.is-off { opacity: 0.4; }
+
+.role-toggle.is-off .role-name { text-decoration: line-through; }
+
+.role-count {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.scope-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.scope-toggle input { accent-color: var(--accent); }
+
+/* A role is a hue plus a letter.  The letter is what makes the five read apart
+   for a reader who cannot separate the hues, and it is the same letter in the
+   chip, the filter and the block rule -- one glyph, three places. */
+.role-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px 1px 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.role-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.role-name { text-transform: lowercase; letter-spacing: 0.2px; }
+
+.role-intuition { background: #10222f; border-color: #27536f; color: #a8d3ef; }
+.role-intuition .role-glyph { background: #27536f; color: #eaf6ff; }
+.role-novelty { background: #1e1832; border-color: #4b3a76; color: #cbb6f2; }
+.role-novelty .role-glyph { background: #4b3a76; color: #f4ecff; }
+.role-factor { background: #2a2110; border-color: #6b5620; color: #e8cd8f; }
+.role-factor .role-glyph { background: #6b5620; color: #fff6df; }
+.role-strategy { background: #0f2620; border-color: #1f6f4a; color: #9fe3c0; }
+.role-strategy .role-glyph { background: #1f6f4a; color: #eafff4; }
+.role-critique { background: #2b1512; border-color: #6b2b26; color: #ffb4ad; }
+.role-critique .role-glyph { background: #6b2b26; color: #fff0ef; }
+.role-other { background: var(--panel-2); border-color: var(--border); color: var(--muted); }
+.role-other .role-glyph { background: var(--border); color: var(--text); }
+
+.talk-thread {
+  min-width: 0;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+/* The node the tree just asked about.  A left rule rather than a glow: the card
+   below it is dense, and a halo around dense text is a smudge. */
+.talk-thread.is-focused {
+  border-color: #6b5620;
+  box-shadow: inset 3px 0 0 #ffd479;
+}
+
+.talk-thread-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: #18202b;
+  border-radius: 6px 6px 0 0;
+}
+
+.talk-thread-id {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.talk-thread-title {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.talk-thread-key,
+.talk-thread-depth {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: #6c788a;
+}
+
+.talk-thread-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.talk-thread-body {
+  display: grid;
+  gap: 4px;
+  padding: 4px 10px 8px;
+}
+
+.talk-block {
+  min-width: 0;
+  padding: 4px 0 4px 9px;
+  border-left: 2px solid var(--border);
+}
+
+.talk-block.role-intuition { border-left-color: #27536f; }
+.talk-block.role-novelty { border-left-color: #4b3a76; }
+.talk-block.role-factor { border-left-color: #6b5620; }
+.talk-block.role-strategy { border-left-color: #1f6f4a; }
+.talk-block.role-critique { border-left-color: #6b2b26; }
+
+.talk-block-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.talk-block-count {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.talk-steps {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.talk-turn { min-width: 0; }
+
+.talk-turn-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 1px 3px;
+  border-radius: 3px;
+}
+
+.talk-verb {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #8fa3bd;
+}
+
+.talk-turn-title {
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.talk-time {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: #6c788a;
+  white-space: nowrap;
+}
+
+/* The node a turn was spoken on, on the turn's own line: the descent path's mono
+   link, sized to sit beside the verb.  A node the log does not hold draws muted,
+   because a chip that cannot be clicked must not look clickable. */
+.node-chip {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: #9dc0e6;
+  background: none;
+}
+
+.mini-chip.node-chip.is-muted { color: #6c788a; border-color: #33404f; }
+
+/* What the expansion offered, and what the tree did with it.  One line above the
+   disclosure: "who accepted what" is the reason the turn is opened. */
+.turn-outcome {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 1px 0 2px 6px;
+}
+
+.turn-outcome-piece { display: inline-flex; gap: 5px; align-items: baseline; }
+
+/* One pulse per new turn, not one per poll: the animation restarts only when a
+   class is added, and the page adds it once per unseen seq. */
+.talk-turn.is-new .talk-turn-line { animation: turn-flash 1.5s ease-out 1; }
+
+@keyframes turn-flash {
+  0% { background: #1d3a5c; }
+  100% { background: transparent; }
+}
+
+.disclosure { margin: 1px 0 4px 3px; }
+
+.disclosure-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  list-style: none;
+  cursor: pointer;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: #7f8ea3;
+}
+
+.disclosure-head::-webkit-details-marker { display: none; }
+
+.disclosure-head::before {
+  content: '\25B8';
+  font-size: 9px;
+  color: #5f6d80;
+}
+
+.disclosure[open] > .disclosure-head::before { content: '\25BE'; }
+.disclosure[open] > .disclosure-head { color: var(--muted); }
+
+.talk-body-block {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 3px;
+}
+
+.talk-body-block > * { min-width: 0; }
+
+/* A table wider than its card scrolls inside the card.  The wrapper is what
+   keeps an eleven-column screen result from widening the page, which would put
+   a horizontal scrollbar on the document and read as a broken layout. */
+.table-scroll {
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+/* width:100% would win over the table's own content width and squeeze nine
+   columns into a 237px card, breaking `procurement_cash_cost_intensity` across
+   five lines.  A table in a scroll wrapper keeps its content width instead --
+   the wrapper is the thing that gives, not the words. */
+.table-scroll > table.grid {
+  width: max-content;
+  min-width: 100%;
+}
+
+/* The cap stops one long expression from making the table a thousand pixels
+   wide; past this a cell wraps at its own spaces. */
+#detail-panel table.grid td {
+  max-width: 220px;
+}
+
+table.grid td { overflow-wrap: anywhere; }
+
+.set-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 0;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: #7f8ea3;
+}
+
+.note.is-error { color: #ffb4ad; }
+
+.mini-chip {
+  display: inline-block;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.mini-chip.status-ok,
+.mini-chip.status-accepted { color: #7ee2b8; border-color: #1f6f4a; background: #10281e; }
+.mini-chip.status-partial { color: #f2cc60; border-color: #6b5620; background: #2b2411; }
+.mini-chip.status-refused,
+.mini-chip.status-rejected { color: #ffb4ad; border-color: #6b2b26; background: #2b1512; }
+.mini-chip.status-error { color: #ffb4ad; border-color: #a03c3c; background: #2b1512; }
+
+.verdict-chip {
+  display: inline-block;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.verdict-chip.verdict-novel { color: #9fe3c0; border-color: #1f6f4a; background: #10281e; }
+.verdict-chip.verdict-duplicate { color: #ffb4ad; border-color: #6b2b26; background: #2b1512; }
+
+tr.is-duplicate td { background: #251315; }
+tr.is-dropped td { color: #b9908c; }
+
+.tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tag-chip {
+  padding: 0 5px;
+  border: 1px solid #33415a;
+  border-radius: 3px;
+  background: #1a2330;
+  color: #a9bcd4;
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.tag-chip.is-keep { border-color: #1f6f4a; color: #9fe3c0; }
+.tag-chip.is-dropped { border-color: #6b2b26; color: #ffb4ad; text-decoration: line-through; }
+
+.draft-cell {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.draft-detail > summary {
+  list-style: none;
+  cursor: pointer;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.draft-detail > summary::-webkit-details-marker { display: none; }
+.draft-detail > summary::before {
+  content: '\25B8';
+  color: #5f6d80;
+  font-size: 9px;
+  margin-right: 4px;
+}
+.draft-detail[open] > summary::before { content: '\25BE'; }
+
+.draft-id {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: #6c788a;
+}
+
+/* Scoped to one branch, the round's tables narrow to the branch's own draft and
+   say so; the chip is on the row itself because a note above the table is easy
+   to read past. */
+.mini-chip.branch-draft {
+  color: var(--accent);
+  border-color: #2a4f6b;
+  background: #10222e;
+}
+
+.note.draft-scope { color: #8fb8d8; }
+
+/* ---- the aside's factor readings -------------------------------------------
+   Nine columns do not fit in a 300px panel; a table there squeezes each column
+   to forty pixels and breaks identifiers mid-word.  One block per factor, read
+   top to bottom: the name, the expression, the sentence, the numbers. */
+.factor-stack {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.factor-block {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid #1c2430;
+}
+
+.factor-block:first-child { padding-top: 0; border-top: 0; }
+
+.factor-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #dbe4ee;
+  overflow-wrap: anywhere;
+}
+
+/* The expression is a piece of code, not a sentence: mono, its own line, and it
+   breaks anywhere so `A2B(cashflow__cash_paid_for_goods_and_services, ...)` can
+   never widen the panel. */
+.factor-expression {
+  display: block;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #9fb3c8;
+  background: var(--panel-2);
+  border-radius: 3px;
+  padding: 3px 6px;
+  overflow-wrap: anywhere;
+}
+
+.factor-hypothesis {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #c7d2de;
+  overflow-wrap: anywhere;
+}
+
+.factor-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.factor-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 5px;
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.factor-metric-k { color: var(--muted); }
+.factor-metric-v { color: #dbe4ee; }
+
+.factor-failures {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #ffb4ad;
+  overflow-wrap: anywhere;
+}
+
+.factor-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.factor-gate {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: #d0a24a;
+}
+
+.rewrite-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rewrite-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.rewrite-box {
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.rewrite-box.is-rewritten { border-color: #1f6f4a; background: #0f1f1a; }
+
+.rewrite-box-title {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+
+/* The rewrite card draws the same field set on both sides; a field whose two
+   values differ is marked on both, so a reader sees what changed without
+   comparing two blocks line by line. */
+.kv-row.is-changed .kv-k { color: #e8c07a; }
+
+.delta-chip {
+  margin-left: 5px;
+  color: #e8c07a;
+  border-color: #6b5620;
+  background: #2b2411;
+}
+
+/* A clamped sentence, opened by a click.  A tooltip hides the fact that there is
+   more to read, and reading it then needs a mouse. */
+.hypo-clamp { display: block; overflow-wrap: anywhere; }
+
+/* The hypothesis column carries prose, and prose has no natural width: the table
+   sized itself to the whole sentence on one line, so the card had to be scrolled
+   sideways to read it.  The column gets a measure; the clamp stays one line and
+   ellipsizes, the opened text wraps inside the same width. */
+.hypo-cell { max-width: 430px; }
+.hypo-cell .hypo-clamp {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.propose-expression { display: block; overflow-wrap: anywhere; }
+
+/* On a laptop the propose table is wider than the card, and the two prose
+   columns are what push it: a long expression and a sentence.  Both take a
+   narrower measure there, so the table stays inside the card instead of asking
+   the operator to scroll sideways to read a hypothesis. */
+@media (max-width: 1200px) {
+  .propose-expression { max-width: 300px; }
+  .hypo-cell { max-width: 320px; }
+  /* The screened table's first column is its formula, and a formula has no
+     natural width: the eight columns sized themselves to the longest one and
+     the numbers ran off the card.  The formula wraps under the name instead. */
+  .factor-cell { max-width: 300px; }
+}
+
+.inline-more { margin-top: 2px; }
+
+.inline-more > summary {
+  list-style: none;
+  cursor: pointer;
+  font-size: 10px;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.inline-more > summary::-webkit-details-marker { display: none; }
+.inline-more > summary::before { content: '\25B8'; margin-right: 4px; font-size: 9px; }
+.inline-more[open] > summary::before { content: '\25BE'; }
+
+.inline-more-body {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  color: #b9c5d4;
+  overflow-wrap: anywhere;
+}
+
+/* The refusal that caused a repair, and a gate verdict that disagrees with the
+   screen's own -- both are facts, neither is a failure of the drop kind. */
+.tag-chip.is-refused { border-color: #6b2b26; color: #ffb4ad; }
+.mini-chip.gate-chip { color: #d0a24a; border-color: #6b5620; }
+.mini-chip.is-muted { color: #6c788a; }
+
+/* The expression under a factor's name inside a table cell: the same code line
+   as the aside's factor block, without the panel tint it carries there. */
+.talk-table .factor-expression {
+  background: none;
+  padding: 0;
+  font-size: 10.5px;
+  color: #8296ac;
+}
+
+.steer {
+  display: flex;
+  gap: 8px;
+  padding: 3px 8px;
+  border-left: 2px solid #3f6ea8;
+  background: #16202e;
+  font-size: 11.5px;
+  color: #cfe3ff;
+}
+
+.steer-k {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--muted);
+}
+
+.refusal {
+  margin: 0;
+  padding: 3px 8px;
+  border-left: 2px solid #6b2b26;
+  background: #211312;
+  font-size: 11.5px;
+  color: #ffc9c9;
+  overflow-wrap: anywhere;
+}
+
+/* Three lines of diagnosis is the reading; the rest is one click away.  The
+   clamp is a max-height rather than `-webkit-line-clamp`, because the measured
+   height is what decides whether the toggle is worth showing, and a clamp that
+   cannot be un-clamped by a class is a control that does nothing.  4.5em at
+   line-height 1.5 is exactly three lines. */
+.clamp-text {
+  max-height: 4.5em;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #d7e2ee;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.clamp-text.is-open {
+  max-height: none;
+  overflow: visible;
+}
+
+.link-btn {
+  margin-top: 2px;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--accent);
+  font-family: var(--sans);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.evidence,
+.issues {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 11.5px;
+  color: #b9c5d4;
+}
+
+.evidence li,
+.issues li {
+  margin-bottom: 2px;
+  overflow-wrap: anywhere;
+}
+
+.criterion {
+  margin: 0;
+  font-size: 11.5px;
+  color: #a9d0f0;
+}
+
+.confidence {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.confidence-track {
+  display: inline-block;
+  width: 120px;
+  height: 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: #1e2632;
+  overflow: hidden;
+}
+
+.confidence-fill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #6a4f8a, #6ea8fe);
+}
+
+.confidence-v {
+  font-family: var(--mono);
+  color: var(--text);
+}
+
+/* ---- Decisions ---------------------------------------------------------- */
+
+.chart-card,
+.ledger {
+  min-width: 0;
+  padding: 8px 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.chart-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.chart-title {
+  margin: 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.chart-legend {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.chart-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* The legend's swatches and the plot's marks are the same three shapes: a
+   filled dot, a hollow ring, and a dashed hollow ring.  Shape first, hue
+   second -- a chart whose categories differ only by colour is unreadable for
+   one reader in twelve. */
+.chart-legend-item .chart-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.chart-legend-item .pt-pass { background: #47d18b; }
+.chart-legend-item .pt-fail { border: 1.5px solid #ff7b72; }
+.chart-legend-item .pt-unused { border: 1.5px dashed #8c99ab; }
+
+.chart-legend-item .chart-line {
+  display: inline-block;
+  width: 14px;
+  border-top: 2px solid #e0b25a;
+}
+
+.score-chart {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.chart-frame { fill: #111823; stroke: #24303f; }
+.chart-zero { stroke: #3a4a60; stroke-dasharray: 3 3; }
+
+.chart-tick {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  fill: #7f8ea3;
+}
+
+.chart-best {
+  fill: none;
+  stroke: #e0b25a;
+  stroke-width: 1.8;
+}
+
+.score-chart .pt-pass { fill: #47d18b; stroke: #0d1117; stroke-width: 1; }
+.score-chart .pt-fail { fill: #5b1c1c; stroke: #ff7b72; stroke-width: 1.4; }
+.score-chart .pt-unused { fill: #2a3340; stroke: #8c99ab; stroke-width: 1.2; stroke-dasharray: 2 1.5; }
+.chart-hit { fill: transparent; }
+
+.ledger {
+  display: grid;
+  gap: 8px;
+}
+
+.ledger-title {
+  margin: 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.descent {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 6px 8px 8px;
+  background: #131a23;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.descent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.descent-rank {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #7f8ea3;
+}
+
+.descent-path {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.path-root { color: var(--muted); }
+
+.path-link {
+  padding: 0 2px;
+  background: none;
+  border: 0;
+  color: #9dc0e6;
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: underline dotted;
+}
+
+.path-link:hover { color: #cfe3ff; }
+
+.descent-meta {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.descent-final {
+  font-family: var(--mono);
+  color: #c9d6e4;
+}
+
+/* An attempt that found nothing is a fact about the walk, not an error, so it
+   is coloured as a dead end rather than as a failure. */
+.descent-final.is-refused { color: #e8cd8f; }
+
+.descent-start {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: #7f8ea3;
+}
+
+.path-dead { color: #8c6f4a; font-style: italic; }
+
+.descent-branch { flex: 1 1 200px; overflow-wrap: anywhere; }
+
+.hop {
+  display: grid;
+  gap: 3px;
+  padding-top: 5px;
+  border-top: 1px dashed #24303f;
+  min-width: 0;
+}
+
+.hop-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.hop-rank {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+}
+
+.hop-parent { font-family: var(--mono); }
+
+.hop-margin {
+  margin-left: auto;
+  font-family: var(--mono);
+  color: #e8cd8f;
+}
+
+/* Two bars per candidate, both measured from the centre of their own track:
+   the normalised Q on top, the exploration bonus below.  The bonus is hatched
+   rather than merely differently coloured, so the two rows are separable
+   without hue. */
+.mini-bars {
+  display: grid;
+  gap: 2px;
+  min-width: 92px;
+}
+
+.mini-bar {
+  display: grid;
+  grid-template-columns: 68px 34px;
+  align-items: center;
+  gap: 5px;
+}
+
+.mini-track {
+  position: relative;
+  display: block;
+  height: 5px;
+  background: #1b222c;
+  border: 1px solid #22303f;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.mini-track::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #3a4a60;
+}
+
+.mini-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+
+.mini-track.q .mini-fill { background: #4d8bd4; }
+.mini-track.b .mini-fill {
+  background: repeating-linear-gradient(45deg, #b98ae0 0 2px, #2a2140 2px 4px);
+}
+
+.mini-v {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: #7f8ea3;
+  text-align: right;
+}
+
+/* ---- Branches ----------------------------------------------------------- */
+
+.branch-body {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.branch-cell {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.branch-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* A numbered disc rather than a bare colour: the number is what ties a row to
+   the same hue elsewhere, and it survives a reader who cannot tell the hues apart. */
+.branch-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  color: #0d1117;
+}
+
+.b0 { background: #6ea8fe; }
+.b1 { background: #e0b25a; }
+.b2 { background: #6fcf97; }
+.b3 { background: #b78af0; }
+.b4 { background: #5fd0d8; }
+.b5 { background: #f2a3a3; }
+.b6 { background: #c9c26a; }
+.b7 { background: #9fb4cc; }
+
+.branch-title { overflow-wrap: anywhere; }
+
+tr.is-clickable { cursor: pointer; }
+tr.is-clickable:hover td { background: #18202b; }
+tr.is-selected td { background: #1b2634; }
+
+/* ---- Coverage ----------------------------------------------------------- */
+
+.cov-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.cov-grid .card { min-height: 280px; }
+
+/* ---- edge legend -------------------------------------------------------- */
+
+.legend-line {
+  display: inline-block;
+  width: 16px;
+  border-top: 2.5px solid #37445a;
+  vertical-align: middle;
+}
+
+.legend-line.kind-intuition_root { border-top-color: #4d8bd4; }
+.legend-line.kind-factor_edit { border-top-color: #d0a24a; }
+.legend-line.kind-strategy_edit { border-top-color: #5fbf8f; }
+.legend-line.kind-joint_edit { border-top-color: #b98ae0; }
+
+.legend-edges { gap: 10px; }
 
 .card {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   padding: 8px 10px 10px;
+}
+
+/* A grid child's minimum is its own content, so one nine-column factor table
+   would push this 300px panel open and then be cut at its edge.  Everything
+   inside the card is allowed to shrink; the tables that are still too wide
+   scroll inside .table-scroll. */
+.card > *,
+.card-body,
+.section {
+  min-width: 0;
 }
 
 .card .panel-title {

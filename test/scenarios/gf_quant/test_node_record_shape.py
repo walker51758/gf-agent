@@ -487,6 +487,69 @@ def test_the_intuitions_universe_reaches_the_prompt_the_critique_and_the_card() 
     assert "run-level universe" in card["intuition"]["universe_note"]
 
 
+def test_the_factor_prompt_quotes_the_intuition_it_was_handed_as_a_mapping() -> None:
+    """A root round passes ``_intuition_payload``'s dict, not the dataclass.
+
+    Every field but ``universe`` used to be read with ``getattr``, which answers
+    the default for a mapping: the prompt went out with title, thesis, mechanism,
+    signal source, horizon, direction and failure mode all blank, and the model
+    replied ``{"factors": []}`` to an intuition it never received.  The universe
+    survived only because that line already went through ``_read``.  Asserting
+    the labels alone is what let the first version of this bug through, so the
+    body is compared against the values.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.factor_agent import factor_prompt
+
+    prompt = factor_prompt(intuition={**_INTUITION}, catalog=_catalog())
+
+    def body(label: str) -> str:
+        return next(line[len(label):] for line in prompt.splitlines() if line.startswith(label))
+
+    assert body("标题：") == _INTUITION["title"]
+    assert body("论点：") == _INTUITION["thesis"]
+    assert body("机制：") == _INTUITION["mechanism"]
+    assert body("机制标签：") == "inventory_cycle"
+    assert body("信号来源：") == _INTUITION["signal_source"]
+    assert body("预期修正期：") == "60 个交易日"
+    assert body("预期方向：") == _INTUITION["direction"]
+    assert body("反证条件：") == _INTUITION["failure_mode"]
+
+
+def test_a_payload_and_a_draft_produce_the_same_factor_prompt() -> None:
+    """The two shapes one caller actually uses have to be interchangeable.
+
+    ``_root_program`` hands over the mapping and an expansion hands over the same
+    mapping, so "which shape did the caller pass" must not be a thing the prompt
+    can tell.  Both prompt builders are checked, because both had the defect.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.factor_agent import (
+        factor_prompt,
+        factor_sets_prompt,
+    )
+    from rdagent.scenarios.gf_quant.strategy.search.intuition import parse_intuitions
+
+    (draft,) = parse_intuitions(
+        json.dumps(
+            [{**_INTUITION, "mechanism_tags": ["inventory_cycle", "earnings_quality"]}],
+            ensure_ascii=False,
+        )
+    )
+    payload = draft.as_payload()
+
+    assert factor_prompt(intuition=payload, catalog=_catalog()) == factor_prompt(
+        intuition=draft, catalog=_catalog()
+    )
+    assert factor_sets_prompt(intuition=payload, catalog=_catalog(), count=2) == factor_sets_prompt(
+        intuition=draft, catalog=_catalog(), count=2
+    )
+
+    sets_prompt = factor_sets_prompt(intuition=payload, catalog=_catalog(), count=2)
+    for label in ("标题：", "论点：", "机制：", "预期方向："):
+        assert next(line for line in sets_prompt.splitlines() if line.startswith(label)) != label
+
+
 # ---- ⑦ kind -----------------------------------------------------------------
 
 

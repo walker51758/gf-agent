@@ -298,23 +298,27 @@ def factor_prompt(
     express; quoting only the title would let the agent optimize the wording.
     """
 
-    tags = "/".join(getattr(intuition, "mechanism_tags", ()) or ())
+    # ``_read``, not ``getattr``: a root round hands this function a mapping
+    # (``_intuition_payload``) and getattr on a mapping answers the default for
+    # every field, which is how this prompt was once sent with the whole
+    # intuition blank and the model -- correctly -- answered ``{"factors": []}``.
+    tags = _read(intuition, "mechanism_tags")
     parts = [
         "把下面这一条 A 股经济直觉实现成因子表达式集合。\n",
-        f"标题：{getattr(intuition, 'title', '')}\n"
-        f"论点：{getattr(intuition, 'thesis', '')}\n"
-        f"机制：{getattr(intuition, 'mechanism', '')}\n"
+        f"标题：{_read(intuition, 'title')}\n"
+        f"论点：{_read(intuition, 'thesis')}\n"
+        f"机制：{_read(intuition, 'mechanism')}\n"
         f"机制标签：{tags}\n"
-        f"信号来源：{getattr(intuition, 'signal_source', '')}\n"
-        f"预期修正期：{getattr(intuition, 'signal_horizon_days', '')} 个交易日\n"
-        f"预期方向：{getattr(intuition, 'direction', '')}\n"
+        f"信号来源：{_read(intuition, 'signal_source')}\n"
+        f"预期修正期：{_read(intuition, 'signal_horizon_days')} 个交易日\n"
+        f"预期方向：{_read(intuition, 'direction')}\n"
         # The intended universe travels with the intuition and is labelled: a
         # factor prompt that hid it would lose the sentence that says which names
         # the effect is supposed to describe, and one that printed it unlabelled
         # would let the agent believe it can choose a universe (plan 4.5 keeps it
         # at run level).
         f"{_universe_line(intuition)}"
-        f"反证条件：{getattr(intuition, 'failure_mode', '')}\n",
+        f"反证条件：{_read(intuition, 'failure_mode')}\n",
         *_expression_rules(catalog),
         (
             f"要求：\n"
@@ -459,7 +463,9 @@ class FactorAgent:
             feedback=feedback,
             existing=existing,
         )
-        intuition_id = str(getattr(intuition, "intuition_id", "") or "")
+        # Same reader as the prompt block: the caller passes a mapping, and the
+        # tag on every draft is how the report pairs a factor with its intuition.
+        intuition_id = _read(intuition, "intuition_id")
         try:
             # The tag still selects the factor-proposal *model*; the temperature
             # is passed by ``_create`` so the number is the plan's 1.2 rather than
@@ -542,7 +548,7 @@ class FactorAgent:
             existing=existing,
             avoid=avoid,
         )
-        intuition_id = str(getattr(intuition, "intuition_id", "") or "")
+        intuition_id = _read(intuition, "intuition_id")
         try:
             with logger.tag(FACTOR_PROPOSAL_LOGGER_TAG):
                 response = self._create(user_prompt=prompt, system_prompt=_SYSTEM)
@@ -569,17 +575,20 @@ def factor_sets_prompt(
     intuition, so the search can backtest them against the same window.
     """
 
-    tags = "/".join(getattr(intuition, "mechanism_tags", ()) or ())
+    # Same reader as :func:`factor_prompt`, for the same reason: an expansion
+    # hands over a mapping too, and this prompt's block is what the model has to
+    # read the mechanism off.
+    tags = _read(intuition, "mechanism_tags")
     parts = [
         "把下面这一条 A 股经济直觉实现成若干套**互相独立的完整因子集**。\n",
-        f"标题：{getattr(intuition, 'title', '')}\n"
-        f"论点：{getattr(intuition, 'thesis', '')}\n"
-        f"机制：{getattr(intuition, 'mechanism', '')}\n"
+        f"标题：{_read(intuition, 'title')}\n"
+        f"论点：{_read(intuition, 'thesis')}\n"
+        f"机制：{_read(intuition, 'mechanism')}\n"
         f"机制标签：{tags}\n"
-        f"信号来源：{getattr(intuition, 'signal_source', '')}\n"
-        f"预期修正期：{getattr(intuition, 'signal_horizon_days', '')} 个交易日\n"
-        f"预期方向：{getattr(intuition, 'direction', '')}\n"
-        f"反证条件：{getattr(intuition, 'failure_mode', '')}\n",
+        f"信号来源：{_read(intuition, 'signal_source')}\n"
+        f"预期修正期：{_read(intuition, 'signal_horizon_days')} 个交易日\n"
+        f"预期方向：{_read(intuition, 'direction')}\n"
+        f"反证条件：{_read(intuition, 'failure_mode')}\n",
         *_expression_rules(catalog),
         (
             f"要求：\n"

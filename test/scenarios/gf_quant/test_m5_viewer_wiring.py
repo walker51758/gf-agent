@@ -292,11 +292,48 @@ function collectSteps(node, out) {
   return out;
 }
 
+// The aside draws one block per factor rather than a nine-column table, so the
+// readings are read back by class: the name, the expression, the hypothesis
+// sentence, and the chip row as label -> value.
+function collectFactorBlocks(node, out) {
+  if (node === null || typeof node !== 'object') return out;
+  if (node.className === 'factor-block') {
+    const pick = (cls) => {
+      let found = null;
+      const walk = (n) => {
+        if (found !== null || n === null || typeof n !== 'object') return;
+        if (n.className === cls) { found = flatten(n); return; }
+        for (const child of n.children || []) walk(child);
+      };
+      walk(node);
+      return found;
+    };
+    const chips = {};
+    const walkChips = (n) => {
+      if (n === null || typeof n !== 'object') return;
+      if (n.className === 'factor-metric') {
+        const cells = n.children || [];
+        chips[cells[0] ? flatten(cells[0]) : ''] = cells[1] ? flatten(cells[1]) : '';
+        return;
+      }
+      for (const child of n.children || []) walkChips(child);
+    };
+    walkChips(node);
+    out.push({ text: flatten(node), name: pick('factor-name'),
+      expression: pick('factor-expression'), hypothesis: pick('factor-hypothesis'),
+      chips: chips });
+    return out;
+  }
+  for (const child of node.children || []) collectFactorBlocks(child, out);
+  return out;
+}
+
 const markup = renderCard(CARD);
 process.stdout.write(JSON.stringify({
   text: flatten(markup),
   kv: collectKv(markup, []),
   grids: collectGrids(markup, []),
+  factorBlocks: collectFactorBlocks(markup, []),
   steps: collectSteps(markup, []),
 }));
 """
@@ -462,17 +499,22 @@ def test_the_drawn_card_shows_the_edge_title_the_change_the_critique_and_the_pro
     # name for the edge and the page shows what EDGE_TITLES calls it instead.
     assert "intuition_root" not in drawn["text"]
 
-    grid = drawn["grids"][0]
-    hypothesis_at = grid["head"][0].index("hypothesis")
-    ready_at = grid["head"][0].index("data ready")
-    factors = {row[0]: row for row in grid["rows"]}
-    assert factors["wc_gap_20"][hypothesis_at] == "存货积压先于盈利下修"
-    assert factors["turnover_pressure_20"][hypothesis_at] == "换手抬升先于回撤"
-    # Availability is a word, not a boolean and not a tick: the column says yes or
+    blocks = drawn["factorBlocks"]
+    assert len(blocks) == 3, "one block per factor, not one wide table"
+    by_name = {block["name"]: block for block in blocks}
+    assert by_name["wc_gap_20"]["expression"] == "ts_delta(inventory_to_sales, 20)"
+    assert by_name["wc_gap_20"]["hypothesis"] == "存货积压先于盈利下修"
+    assert by_name["turnover_pressure_20"]["hypothesis"] == "换手抬升先于回撤"
+    # Availability is a word, not a boolean and not a tick: the chip says yes or
     # no, and ``false`` says no rather than vanishing.
-    assert factors["wc_gap_20"][ready_at] == "yes"
-    assert factors["turnover_pressure_20"][ready_at] == "no"
-    assert factors["no_reading"][ready_at] == DASH
+    assert by_name["wc_gap_20"]["chips"]["data ready"] == "yes"
+    assert by_name["turnover_pressure_20"]["chips"]["data ready"] == "no"
+    assert by_name["no_reading"]["chips"]["data ready"] == DASH
+    # Every reading the table carried is still on the block.
+    assert by_name["wc_gap_20"]["chips"]["factor gate"] == "rejected"
+    assert by_name["wc_gap_20"]["chips"]["rank ic"] == "0.0311"
+    assert "gate failures: min_abs_rank_ic" in by_name["wc_gap_20"]["text"]
+    assert "gate failures" not in by_name["turnover_pressure_20"]["text"]
 
     for value in ("root of an intuition branch", "factor_agent", "替换 1 个，新增 1 个",
                   "c_0007", "存货积压先于盈利下修"):
@@ -508,10 +550,15 @@ def test_an_absent_field_is_drawn_as_a_dash_and_never_as_a_blank(tmp_path: Path)
     assert rows["change summary"] == DASH
     assert rows["critique id"] == DASH
 
-    grid = drawn["grids"][0]
-    ready_at = grid["head"][0].index("data ready")
-    assert grid["rows"][0][ready_at] == DASH, "an unrecorded reading is not a no"
-    assert all(cell != "" for row in grid["rows"] for cell in row), grid["rows"]
+    blocks = drawn["factorBlocks"]
+    assert len(blocks) == 1
+    block = blocks[0]
+    assert block["name"] == "f0"
+    assert block["expression"] == DASH, "an absent expression is a dash, not an empty code line"
+    assert block["hypothesis"] == DASH
+    assert block["chips"]["data ready"] == DASH, "an unrecorded reading is not a no"
+    assert all(value != "" for value in block["chips"].values()), block["chips"]
+    assert all(block[key] not in ("", None) for key in ("name", "expression", "hypothesis")), block
     assert all(value != "" for _key, value in drawn["kv"]), drawn["kv"]
 
     # The same rule on every step of the path, where an empty string would be the

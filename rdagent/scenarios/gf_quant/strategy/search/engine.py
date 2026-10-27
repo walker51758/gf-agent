@@ -521,11 +521,15 @@ class SearchEngine:
             return []
         if root.children:
             return []
-        offered = [
-            proposal
-            for proposal in self.proposals.seed_roots(self.root_count)
-            if self._usable(proposal, root)
-        ]
+        proposed = list(self.proposals.seed_roots(self.root_count))
+        # The round's own lines are written before the roots it produced are
+        # materialised.  A source that streams has already written them -- the
+        # journal is attached before this call -- and answers here with nothing;
+        # a source that queues (or a round produced before the engine existed,
+        # which is what ``run_search`` does) has them waiting, and this is the
+        # first moment the journal is known to be the right one.
+        self._drain_source_events()
+        offered = [proposal for proposal in proposed if self._usable(proposal, root)]
         if not offered:
             self.journal.emit(EVENT_SKIP, node_id=root.node_id, reason="no_seed_proposals")
             return []
@@ -1575,6 +1579,14 @@ class SearchEngine:
         :meth:`_checkpoint`.  It changes nothing about which credits are spent.
         """
 
+        # Hand the stream to the source before anything is asked of it, so an
+        # agent's turn reaches the file as it is spoken.  The runner sets
+        # ``journal`` after building the source, which is why this happens here
+        # rather than at construction; a source without the hook (the synthetic
+        # one, a test double) keeps queueing and stays silent on its own.
+        attach = getattr(self.proposals, "attach_journal", None)
+        if attach is not None:
+            attach(self.journal)
         seeds = self.seed_root(root, seed_branches=True)
         trace: list[Mapping[str, Any]] = []
         metrics_by_node: dict[str, Mapping[str, Any]] = {}

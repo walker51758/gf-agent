@@ -631,6 +631,16 @@ def rewrite_prompt(
                 "2. 机制必须与原草稿不同，也要与占用列表不同；换持有期、换因子不算新机制。\n"
                 "3. 字段与前一版相同：title / thesis / mechanism / mechanism_tags / signal_source / "
                 "signal_horizon_days / universe / direction / failure_mode。\n"
+                # The enum is restated because the field list above only names
+                # ``direction``.  Without this sentence four rewrites came back
+                # with a whole trading instruction in the field ("做空（或低配）…"),
+                # the parser refused every one, and four slots vanished silently.
+                # Wording copied verbatim from :func:`intuition_prompt` so the two
+                # prompts cannot drift apart on the one field the parser checks
+                # against a closed set.
+                "4. direction 取 long_short / long_only / short_only / long_high / long_low 之一。"
+                "long_short 是双边；long_only 单边做多、由因子自身方向决定多哪一头；short_only 单边做空；"
+                "long_high 是单边做多因子值最高的一组（等价于 long_only 且因子方向为 +1），long_low 是其镜像。\n"
             ),
             '返回 JSON 数组，每个元素与上面一个槽位对应。',
         ]
@@ -704,6 +714,12 @@ class IntuitionAgent:
         self.data_families = tuple(data_families)
         self.count = count
         self.retries = retries
+        #: Why the last rewrite of a slot produced no draft, keyed by the
+        #: duplicated draft's id.  Diagnostic only -- the caller's decision is
+        #: unchanged and the slot is still dropped -- but a dropped slot that can
+        #: say which rule it broke is the difference between a round that
+        #: explains itself and four blanks in the log.
+        self.rewrite_errors: dict[str, str] = {}
 
     def generate(self, history: Sequence[Any] = ()) -> Generation:
         """Ask for ``count`` drafts; retry once on a structural failure."""
@@ -767,8 +783,20 @@ class IntuitionAgent:
                 temperature=INTUITION_TEMPERATURE,
             )
             drafts = parse_intuitions(response, salt="rewrite")
-        except (IntuitionFormatError, Exception):  # noqa: BLE001 - a failed rewrite drops the slot
+        except (IntuitionFormatError, Exception) as exc:  # noqa: BLE001 - a failed rewrite drops the slot
+            # The return value is unchanged -- () has always meant "this slot
+            # produced nothing" -- but the sentence is kept, because the caller
+            # must be able to write the reason into the journal.  Silence here is
+            # what let four rewrites disappear without a trace: they came back
+            # with a whole trading instruction in ``direction``, every one was
+            # refused, and nothing in the run said so.
+            for _, draft in rejected:
+                key = str(getattr(draft, "intuition_id", "") or "")
+                if key:
+                    self.rewrite_errors[key] = f"{type(exc).__name__}: {exc}"
             return ()
+        for _, draft in rejected:
+            self.rewrite_errors.pop(str(getattr(draft, "intuition_id", "") or ""), None)
         return tuple(drafts)
 
 

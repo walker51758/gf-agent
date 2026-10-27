@@ -271,12 +271,34 @@ class NoveltyJudgement:
 
 @dataclass(frozen=True)
 class NoveltyOutcome:
-    """One round's intake: what survived, what was rewritten, what was dropped."""
+    """One round's intake: what survived, what was rewritten, what was dropped.
+
+    ``first_pass`` and ``rewrites`` are the intake's account of itself, carried
+    so the caller can report each turn as it happened rather than infer it from
+    the survivors.  Neither takes part in a decision: ``accepted`` and
+    ``rejected`` are what the tree reads, and the two tuples are filled from the
+    same objects that produced them.
+
+    * ``first_pass`` is every draft with the first judgement on it, in the order
+      the batch arrived -- including the duplicates that were later rewritten,
+      because "this idea was called a duplicate and here is the neighbour" is
+      the fact that explains the rewrite.
+    * ``rewrites`` pairs each original with the draft its rewrite produced,
+      regardless of whether the rewrite survived.  The pair is what lets a
+      reader see the second verdict next to the first, which a list of accepted
+      titles cannot show.
+
+    Both default to empty so a caller that builds an outcome by hand -- a test
+    double, a future intake -- keeps working, and so an intake that predates
+    them reads as "not recorded" rather than as "nothing happened".
+    """
 
     accepted: tuple[Intuition, ...]
     rejected: tuple[Intuition, ...]
     rewritten_titles: tuple[str, ...]
     dropped_slots: int
+    first_pass: tuple[Intuition, ...] = ()
+    rewrites: tuple[tuple[Intuition, Intuition], ...] = ()
 
     @property
     def count(self) -> int:
@@ -904,6 +926,11 @@ class NoveltyAgent:
            draft is not reworded into a "variant".
         4. Survivors are written ``proposed``; the caller marks the ones it puts
            under the root ``selected``.  Doubles are written ``rejected``.
+
+        The two passes are also kept on the returned outcome (``first_pass``,
+        ``rewrites``) so the caller can report each turn as it happened.  That is
+        a record and not an input: nothing below reads either tuple, and a caller
+        that ignores them gets exactly the intake it got before they existed.
         """
 
         first = self.judge(drafts)
@@ -911,6 +938,13 @@ class NoveltyAgent:
         rejected: list[Intuition] = []
         rejected_reasons: dict[str, str] = {}
         rewritten_titles: list[str] = []
+        # The intake's own record of the two passes.  Collected here, next to
+        # the branches that already make the decisions, rather than
+        # reconstructed by the caller from the survivors: a rewritten draft that
+        # was then dropped appears in neither ``accepted`` nor ``rewritten_titles``
+        # in a way a reader can pair up, and its first-pass verdict is gone.
+        first_pass: list[Intuition] = []
+        rewrites: list[tuple[Intuition, Intuition]] = []
 
         for draft in drafts:
             verdict = first[draft.intuition_id]
@@ -921,6 +955,7 @@ class NoveltyAgent:
                 reason=verdict.reason,
                 rewritten=False,
             )
+            first_pass.append(judged)
             if verdict.verdict == VERDICT_NOVEL:
                 survivors.append(judged)
                 continue
@@ -958,6 +993,7 @@ class NoveltyAgent:
                 reason=second.reason,
                 rewritten=True,
             )
+            rewrites.append((judged, again))
             if second.verdict == VERDICT_NOVEL:
                 survivors.append(again)
             else:
@@ -978,6 +1014,8 @@ class NoveltyAgent:
             rejected=tuple(rejected),
             rewritten_titles=tuple(rewritten_titles),
             dropped_slots=len(rejected),
+            first_pass=tuple(first_pass),
+            rewrites=tuple(rewrites),
         )
 
     # -- internals ---------------------------------------------------------

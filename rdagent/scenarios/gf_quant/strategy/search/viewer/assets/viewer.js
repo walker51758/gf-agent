@@ -45,12 +45,6 @@ const COVERAGE_ROWS = 22;
 // the CSS pulse, which is a shade under 1.2s.
 const FLASH_MS = 1400;
 
-// An action offered this many times and never taken is a defect signature: the
-// search keeps paying for a menu it never picks from.  Two is too few to mean
-// anything -- a node with two factor slots left has simply not found its third
-// factor yet -- so the bar sits above the noise.
-const NEVER_TAKEN_THRESHOLD = 3;
-
 const DASH = '\u2014';
 const TICK = '\u2713';
 const CROSS = '\u2715';
@@ -179,6 +173,17 @@ const state = {
   fitSignature: null,     // content box the frame in force was computed for
   userAdjusted: false,    // the operator has panned or zoomed; the frame is theirs
   firstSeen: new Map(),    // node_id -> first ms on screen, so growth stays visible
+  // ---- the observatory -------------------------------------------------
+  // The active tab is page state rather than DOM state, because every poll
+  // rebuilds the pane below it and a class on a button would be the only thing
+  // left holding the operator's choice.
+  tab: 'talk',
+  talkHidden: new Set(),   // roles the operator has switched off
+  talkBranchOnly: false,   // restrict the transcript to the selected node's branch
+  talkOpen: new Map(),     // turn key -> whether its body is expanded
+  talkSeenSeq: -1,         // highest turn seq already flashed as new
+  talkFocus: null,         // node the tree asked Talk to show
+  talkFocusApplied: null,  // the node whose focus scroll has already happened
 };
 
 const refs = {};
@@ -189,8 +194,10 @@ function bindRefs() {
     'stat-nodes', 'stat-evals', 'stat-cache', 'stat-window', 'stat-universe', 'stat-seed',
     'stat-last-event', 'error-strip', 'mode-live', 'mode-replay', 'play-btn', 'speed-select',
     'scrubber', 'scrub-readout', 'replay-reason', 'fit-btn', 'tree-svg', 'canvas-wrap',
-    'node-tip', 'detail-panel', 'factor-coverage', 'action-coverage', 'credit-flow',
+    'node-tip', 'detail-panel', 'factor-coverage', 'credit-flow',
     'ctl-pause', 'ctl-resume', 'ctl-stop',
+    'stat-agent-turns', 'observatory', 'obs-meta', 'pane-talk', 'pane-decisions',
+    'pane-branches', 'pane-coverage', 'talk-bar', 'talk-scroll',
   ];
   for (const id of ids) {
     refs[camel(id)] = document.getElementById(id);
@@ -291,11 +298,21 @@ async function selectRun(runId) {
   state.userAdjusted = false;
   state.firstSeen = new Map();
   state.transform = { x: 0, y: 0, k: 1 };
+  // A different run is a different conversation: the old run's thread keys name
+  // nodes that do not exist here, and its "already flashed" mark would suppress
+  // the first flash of the new run's first turn.
+  state.talkSeenSeq = -1;
+  state.talkOpen = new Map();
+  state.talkFocus = null;
+  state.talkFocusApplied = null;
+  state.talkBranchOnly = false;
+  state.talkHidden = new Set();
   // A new run is a new reading position, and the panel's record of what it shows
   // names a node of the old run.  Clearing it is what lets the first panel of the
   // new run be built rather than suppressed as a match.
   delete refs.detailPanel.dataset.panelSignature;
   delete refs.detailPanel.dataset.panelNode;
+  renderObservatoryEmpty('Loading this run\u2019s record\u2026');
   stopPlayback();
   // A run with a journal is a run that can still be growing, so the event list
   // is fetched from seq -1 and the watcher starts immediately.  A legacy run has
@@ -452,6 +469,17 @@ function blankNode(id, depth) {
     // The engine's own reading, carried by the sidecar and by the evaluate
     // event.  The tree shows this, not an average recomputed from q_sum/q_valid.
     own_q: null,
+    // Which of the four proposal programs built this node.  Written by the
+    // engine on the expand record and again on the evaluate record, and by the
+    // sidecar per node; the tree colours an edge by it and never guesses.
+    edge_kind: '',
+    // What the engine charged for this node's evaluation, as reported.  Null
+    // when no record carried it -- a branch total built from a missing charge
+    // would read as a branch that cost nothing.
+    credits_charged: null,
+    // Whether the engine considers this node impossible to expand further.
+    // Null means the record does not say, which is not the same as no.
+    terminal: null,
   };
 }
 
@@ -487,6 +515,329 @@ function verdictOf(node) {
   return 'pending';
 }
 
+// ---- the transcript and the descent, as pure functions -------------------
+// The five-agent chain writes one `agent` event per utterance.  Turning that
+// list into what the page draws -- threads, blocks of consecutive same-agent
+// turns, and descents -- is arithmetic over the event list and nothing else:
+// no DOM, no module state.  It lives here, above the reducer, because the
+// reducer is what decides how much of the stream is in view and the answer has
+// to be a function of exactly that prefix.
+//
+// A thread is the journal's own grouping key.  The reducer does not invent a
+// second one: `round` is the whole round's opening, `int:<id>` is one
+// intuition's chain from draft to root node, `node:<id>` is one expansion of a
+// node that already exists.
+
+function turnSeq(turn) {
+  return num(turn && turn.seq, -1);
+}
+
+function threadOf(turn) {
+  const key = str(turn && turn.thread);
+  if (key) return key;
+  if (str(turn && turn.node_id)) return `node:${turn.node_id}`;
+  if (str(turn && turn.intuition_id)) return `int:${turn.intuition_id}`;
+  return 'round';
+}
+
+// The critique event predates the chain and is flat: its fields sit on the
+// event itself rather than under `payload`.  Folding it here rather than in the
+// renderer is what lets the page have one transcript with one ordering, and it
+// keeps every field the event carried -- the payload is the event minus the
+// envelope, so nothing is dropped and nothing is renamed.
+function critiqueTurn(event) {
+  if (!isObj(event)) return null;
+  const payload = {};
+  for (const key of Object.keys(event)) {
+    if (key === 'event' || key === 'seq' || key === 't' || key === 'run_id') continue;
+    payload[key] = event[key];
+  }
+  const nodeId = str(event.node_id);
+  return {
+    seq: event.seq,
+    t: event.t,
+    run_id: event.run_id,
+    agent: 'critique',
+    phase: 'critique',
+    thread: nodeId ? `node:${nodeId}` : 'round',
+    intuition_id: null,
+    node_id: nodeId || null,
+    status: 'ok',
+    title: critiqueTitle(payload),
+    payload,
+  };
+}
+
+function critiqueTitle(critique) {
+  const evidence = arr(critique && critique.evidence).length;
+  const confidence = num(critique && critique.confidence, null);
+  const parts = [];
+  if (evidence) parts.push(`${evidence} evidence point${evidence === 1 ? '' : 's'}`);
+  if (confidence !== null) parts.push(`confidence ${confidence.toFixed(2)}`);
+  // No verb here: the turn line already prints the phase as its verb, and
+  // "diagnosed   diagnosed: ..." is the page stuttering at itself.
+  return parts.length ? parts.join(', ') : 'no evidence recorded';
+}
+
+// Threads keyed by `thread`, each carrying its turns in seq order.  The map is
+// returned as a list in first-seen order so the result does not depend on the
+// insertion order of a Map a caller happens to build.
+function groupAgentTurns(turns) {
+  const order = [];
+  const byThread = new Map();
+  const sorted = arr(turns).filter(isObj).slice().sort((a, b) => turnSeq(a) - turnSeq(b));
+  for (const turn of sorted) {
+    const key = threadOf(turn);
+    let thread = byThread.get(key);
+    if (!thread) {
+      thread = {
+        key,
+        turns: [],
+        firstSeq: turnSeq(turn),
+        lastSeq: turnSeq(turn),
+        agents: [],
+        node_id: null,
+        intuition_id: null,
+        status: '',
+      };
+      byThread.set(key, thread);
+      order.push(thread);
+    }
+    thread.turns.push(turn);
+    thread.firstSeq = Math.min(thread.firstSeq, turnSeq(turn));
+    thread.lastSeq = Math.max(thread.lastSeq, turnSeq(turn));
+    const agent = str(turn.agent, 'agent');
+    if (thread.agents.indexOf(agent) === -1) thread.agents.push(agent);
+    if (str(turn.node_id)) thread.node_id = str(turn.node_id);
+    if (str(turn.intuition_id)) thread.intuition_id = str(turn.intuition_id);
+    if (str(turn.status)) thread.status = str(turn.status);
+  }
+  return order;
+}
+
+// Newest first by the seq of a thread's latest turn -- the order a live feed
+// wants, because the thread being written is the one to read.  `newestFirst`
+// false reverses it, which is how a scoped transcript becomes one branch's
+// story told from its founding intuition forward.
+function orderThreads(threads, newestFirst) {
+  const direction = newestFirst === false ? -1 : 1;
+  return arr(threads).slice().sort((a, b) => {
+    const byLast = (num(b && b.lastSeq, -1) - num(a && a.lastSeq, -1)) * direction;
+    if (byLast) return byLast;
+    return (num(b && b.firstSeq, -1) - num(a && a.firstSeq, -1)) * direction;
+  });
+}
+
+// Consecutive turns by the same speaker inside one thread are one block with
+// sub-steps, not five headers on five cards.  `agent` is the speaker; a change
+// of speaker starts a new block.
+function mergeTurnBlocks(turns) {
+  const blocks = [];
+  for (const turn of arr(turns).filter(isObj)) {
+    const agent = str(turn.agent, 'agent');
+    const last = blocks.length ? blocks[blocks.length - 1] : null;
+    if (last && last.agent === agent) last.turns.push(turn);
+    else blocks.push({ agent, turns: [turn] });
+  }
+  return blocks;
+}
+
+// Scoped to one branch, a turn that reports on the whole round ("here are the
+// four drafts, three were novel") is mostly other branches' business.  The one
+// draft this branch grew out of is the one to read, and it is already in the
+// turn: narrowing the rows is enough, and copying it into the branch's own
+// thread would put one utterance in two places with two seqs.
+//
+// The picker is separate from the drawing so the rule can be checked without a
+// DOM.  Three outcomes matter, and the renderer says which one it got: nothing
+// asked for, an id this turn does not mention (the whole list comes back, since
+// dropping every row would read as "the round drafted nothing"), and a real
+// narrowing.
+function narrowToDraft(items, wanted) {
+  const list = arr(items).filter(isObj);
+  const id = str(wanted);
+  if (!id) return { items: list, narrowed: false, found: false, total: list.length };
+  const picked = list.filter((item) => str(item.intuition_id) === id);
+  if (!picked.length) return { items: list, narrowed: false, found: false, total: list.length };
+  return { items: picked, narrowed: picked.length < list.length, found: true, total: list.length };
+}
+
+// What a screened factor's record says, in words a reader can use.  The five
+// codes below come from `FactorVerdict.status`, and none of them is a sentence:
+// `field_not_in_cache` is an internal name.
+//
+// The pass/fail answer is not among them either.  It travels separately as the
+// boolean `data_available`, which is why keying the chip (and the grey-out) on
+// the status string left every real run unstyled: the emitter never writes
+// `accepted` or `rejected`, those two exist only in journals from before the
+// enum.  Both are kept so an older fixture still renders.
+const FACTOR_STATUS_LABELS = {
+  data_available: 'computes',
+  expression_unparseable: 'unparseable',
+  field_not_in_cache: 'field missing',
+  not_registered: 'not registered',
+  evaluation_failed: 'evaluation failed',
+  accepted: 'accepted',
+  rejected: 'rejected',
+};
+
+// The codes that mean the factor did not survive.  Used only when the record
+// carries no `data_available` boolean to answer the question itself.
+const FACTOR_STATUS_FAILURES = [
+  'expression_unparseable', 'field_not_in_cache', 'not_registered', 'evaluation_failed', 'rejected',
+];
+
+function factorVerdict(record) {
+  const raw = str(record.status);
+  // An unknown code is shown as itself.  Tidying it into "unknown" would hide
+  // the one word that says what the emitter actually wrote.
+  const label = Object.prototype.hasOwnProperty.call(FACTOR_STATUS_LABELS, raw)
+    ? FACTOR_STATUS_LABELS[raw]
+    : raw;
+  let dropped;
+  if (record.data_available === false) dropped = true;
+  else if (record.data_available === true) dropped = false;
+  else dropped = FACTOR_STATUS_FAILURES.indexOf(raw) !== -1;
+  return { raw, label, dropped };
+}
+
+// How many factor drafts came back, against how many were asked for.  In root
+// mode the emitter's `returned` counts *sets* while `requested` counts factors,
+// so a root that produced two of six factors used to read "1 returned of 6
+// requested".  A payload that carries `set_count` has already switched its
+// `returned` to a draft count; one that does not is summed from the sets, which
+// is authoritative and true under either shape.
+function proposeCount(payload) {
+  const sets = arr(payload.sets).filter(isObj);
+  const drafts = sets.reduce((total, set) => total + arr(set.drafts).filter(isObj).length, 0);
+  const setCount = num(payload.set_count, null);
+  return {
+    returned: setCount === null ? drafts : num(payload.returned, drafts),
+    requested: num(payload.requested, null),
+    sets: setCount === null ? sets.length : setCount,
+  };
+}
+
+function proposeSummary(payload) {
+  const count = proposeCount(payload);
+  const across = count.sets > 1 ? ` across ${count.sets} sets` : '';
+  return `${str(payload.mode, 'root')} mode \u00b7 ${count.returned} returned of `
+    + `${count.requested === null ? DASH : count.requested} requested${across}`;
+}
+
+// The engine's chosen candidate for one select event, whether it wrote the
+// whole record under `chosen` or only the label.  Null means the walk looked at
+// a fork and took nothing -- a refusal, which is a fact the ledger has to show
+// rather than a hole to skip over.
+function chosenOf(hop) {
+  if (!isObj(hop)) return null;
+  if (isObj(hop.chosen)) return hop.chosen;
+  const label = str(hop.chosen_label);
+  if (!label) return null;
+  const candidates = arr(hop.candidates).filter(isObj);
+  for (const candidate of candidates) {
+    if (str(candidate.label) === label) return candidate;
+  }
+  return null;
+}
+
+function chosenChildId(hop) {
+  const chosen = chosenOf(hop);
+  return chosen ? str(chosen.child_id) : '';
+}
+
+// A descent is one attempt of the depth-first walk: from wherever it stood,
+// down through the forks it chose, until it either reached a node it could
+// expand or found nothing left to try.  Two boundaries cut it.
+//
+// The first is any event that acts on what the walk found: an expand, an
+// evaluate or a backtrack ends the attempt, and a select after one of those
+// starts the next.
+//
+// The second is a break in the chain.  Contiguity alone is not enough, because
+// the walk backtracks: when a subtree yields no expandable leaf it emits a
+// select for the fork, recurses into the next-best child, and the parent of
+// that next select is an ancestor rather than the child just chosen.  So a
+// select starts a new attempt when the previous hop's chosen child is not the
+// parent this hop selects under -- or when the previous hop chose nothing at
+// all, because a refusal leaves the walk where it stood and whatever it tries
+// next belongs to a new attempt, not to the ballot that already failed.
+function groupDescents(events, upto) {
+  const list = arr(events);
+  const descents = [];
+  const limit = Math.min(num(upto, list.length - 1), list.length - 1);
+  let current = null;
+  const start = (event, index) => {
+    current = { hops: [], firstSeq: num(event.seq, index), lastSeq: num(event.seq, index) };
+    descents.push(current);
+  };
+  for (let index = 0; index <= limit; index += 1) {
+    const event = list[index];
+    if (!isObj(event)) continue;
+    const name = str(event.event);
+    if (name === 'select') {
+      if (current) {
+        const previous = current.hops[current.hops.length - 1];
+        const arrivedAt = chosenChildId(previous);
+        if (!arrivedAt || arrivedAt !== str(event.parent_id)) current = null;
+      }
+      if (!current) start(event, index);
+      current.hops.push(event);
+      current.lastSeq = num(event.seq, index);
+      continue;
+    }
+    if (name === 'expand' || name === 'evaluate' || name === 'backprop') current = null;
+  }
+  for (const descent of descents) {
+    descent.finalChildId = descentLeaves(descent.hops);
+    descent.parentId = descent.hops.length ? str(descent.hops[0].parent_id) : '';
+    // The attempt's last hop with no chosen child is where it died; the card
+    // says so instead of pretending the attempt ended on an arrival.
+    const last = descent.hops.length ? descent.hops[descent.hops.length - 1] : null;
+    descent.refusedAt = last && !chosenOf(last) ? str(last.parent_id) : '';
+  }
+  return descents;
+}
+
+// The node a descent arrived at: the chosen candidate of its deepest hop.  A
+// proper descent lists the root's choice first and the leaf's last, so this is
+// normally the last hop; taking the maximum depth instead of the last item is
+// what keeps a journal written in another order readable.
+function descentLeaves(hops) {
+  let best = '';
+  let bestDepth = -1;
+  for (const hop of arr(hops)) {
+    const chosen = chosenOf(hop);
+    if (!chosen) continue;
+    const childId = str(chosen.child_id);
+    if (!childId) continue;
+    const depth = num(chosen.depth, 0);
+    if (depth >= bestDepth) {
+      bestDepth = depth;
+      best = childId;
+    }
+  }
+  return best;
+}
+
+// Why a select that chose nothing came back empty, read off the candidates it did
+// record.  A live candidate under a fork the walk refused means the walk had
+// already been into every child it could still reach, so the engine excluded
+// them; a fork whose candidates are all terminal is a different fact, and a
+// select with no candidates at all is a third.  Saying "nothing could be
+// expanded" while printing two scored, non-terminal candidates is the one
+// reading that contradicts the table underneath it.
+function refusalText(hop) {
+  const parent = str(hop.parent_id, DASH);
+  const candidates = arr(hop.candidates).filter(isObj);
+  if (!candidates.length) return `nothing left to expand under ${parent}: the select recorded no candidates`;
+  const live = candidates.filter((candidate) => candidate.terminal !== true);
+  if (live.length) {
+    return `no untried child left under ${parent} \u2014 every candidate below is terminal or already walked`;
+  }
+  return `every candidate under ${parent} is terminal`;
+}
+
 // ---- the journal reducer -----------------------------------------------
 // One pass over events[0..upto] produces the whole view model: the node map, the
 // per-node expand record, the last select each child appeared in, and the credit
@@ -498,7 +849,14 @@ function replayEvents(events, upto, rootHint) {
   const nodes = new Map();
   const expandByNode = new Map();
   const selectByChild = new Map();
+  // What each expansion offered and how many of those candidates survived
+  // validation.  It is keyed by the node being expanded, because that is the only
+  // id both writers share: the agents speak before the proposal line is written,
+  // so a turn can never carry its own outcome and the page joins them instead.
+  const proposalByNode = new Map();
   const creditSeries = [];
+  const evaluationSeries = [];
+  const agentTurns = [];
 
   let rootId = str(rootHint, 'root');
   let creditsSpent = 0;
@@ -562,6 +920,24 @@ function replayEvents(events, upto, rootHint) {
           parent.children[label] = node.node_id;
           parent.child_labels[label] = node.detail;
         }
+        // The engine writes the child's own record on the expand event under
+        // `taken.node`: which program built it, what it cost, and whether it can
+        // be expanded again.  Those three are read here and never derived -- the
+        // page has no second opinion about a charge or a terminal flag.
+        const built = isObj(taken.node) ? taken.node : null;
+        if (built) {
+          if (str(built.edge_kind)) node.edge_kind = str(built.edge_kind);
+          if (typeof built.credits_charged === 'number' && Number.isFinite(built.credits_charged)) {
+            node.credits_charged = built.credits_charged;
+          }
+          if (built.terminal === true || built.terminal === false) node.terminal = built.terminal;
+          // The engine writes the child's factor set on the record it builds
+          // for the child, so a journal-only run -- no sidecar to merge -- still
+          // knows what a node carries and the coverage card is not blank.
+          if (Array.isArray(built.factor_names) && built.factor_names.length) {
+            node.factor_names = built.factor_names.map((value) => str(value));
+          }
+        }
         expandByNode.set(node.node_id, event);
         lastExpandedId = node.node_id;
         break;
@@ -576,6 +952,12 @@ function replayEvents(events, upto, rootHint) {
         const q = typeof event.q === 'number' && Number.isFinite(event.q) ? event.q : null;
         node.q_value = valid ? q : null;
         if (typeof event.own_q === 'number' && Number.isFinite(event.own_q)) node.own_q = event.own_q;
+        // The measurement's usability is a separate fact from the gate: an
+        // evaluation can produce a number that the gate rejects, and it can
+        // produce no number at all.  The chart draws those two differently, so
+        // the event's own reading is kept rather than folded into the verdict.
+        const usable = event.valid_q === false ? false
+          : event.measurement_valid === false ? false : true;
         node.cached = event.cached === true;
         node.credits_spent = num(event.credits_spent, 0);
         if (typeof event.phi === 'number' && Number.isFinite(event.phi)) {
@@ -591,6 +973,32 @@ function replayEvents(events, upto, rootHint) {
         evaluations += 1;
         if (node.cached) cacheHits += 1;
         creditSeries.push({ seq, node_id: node.node_id, credits: creditsSpent, phi: node.phi });
+        // One point per evaluation, in the order the search made them.  This is
+        // the chart's x axis, so it is order of occurrence and not node id.
+        const evaluated = isObj(event.node) ? event.node : null;
+        if (!node.edge_kind && evaluated && str(evaluated.edge_kind)) {
+          node.edge_kind = str(evaluated.edge_kind);
+        }
+        if (node.credits_charged === null && evaluated
+            && typeof evaluated.credits_charged === 'number' && Number.isFinite(evaluated.credits_charged)) {
+          node.credits_charged = evaluated.credits_charged;
+        }
+        if (node.terminal === null && evaluated && (evaluated.terminal === true || evaluated.terminal === false)) {
+          node.terminal = evaluated.terminal;
+        }
+        if ((!Array.isArray(node.factor_names) || !node.factor_names.length) && evaluated
+            && Array.isArray(evaluated.factor_names) && evaluated.factor_names.length) {
+          node.factor_names = evaluated.factor_names.map((value) => str(value));
+        }
+        evaluationSeries.push({
+          seq,
+          node_id: node.node_id,
+          own_q: typeof event.own_q === 'number' && Number.isFinite(event.own_q) ? event.own_q : null,
+          gate_passed: node.gate_passed === true,
+          usable,
+          credits: creditsSpent,
+          depth: num(node.depth, 0),
+        });
         break;
       }
       case 'backprop': {
@@ -609,6 +1017,28 @@ function replayEvents(events, upto, rootHint) {
       case 'skip': {
         const node = nodes.get(str(event.node_id));
         if (node) node.skip_reason = str(event.reason);
+        break;
+      }
+      // The proposal chain's utterances.  Copied whole, because the transcript
+      // is a record of what was said and a renderer that needed a field the
+      // reducer dropped would be a renderer reading an edited minute.
+      case 'agent': {
+        agentTurns.push(Object.assign({}, event));
+        break;
+      }
+      // What the expansion offered and what survived.  Kept under the node so the
+      // turns on that node can be read against it; the last line for a node wins,
+      // because a re-expansion is the record's final word on that node.
+      case 'proposal': {
+        const proposedFor = str(event.node_id);
+        if (proposedFor) proposalByNode.set(proposedFor, Object.assign({}, event));
+        break;
+      }
+      // The critique is the fifth speaker and predates the `agent` event, so it
+      // is folded into the same list rather than given a second stream.
+      case 'critique': {
+        const turn = critiqueTurn(event);
+        if (turn) agentTurns.push(turn);
         break;
       }
       case 'state': {
@@ -630,6 +1060,7 @@ function replayEvents(events, upto, rootHint) {
     rootId,
     expandByNode,
     selectByChild,
+    proposalByNode,
     creditSeries,
     creditsSpent,
     evaluations,
@@ -641,6 +1072,13 @@ function replayEvents(events, upto, rootHint) {
     runEnd,
     stopReason,
     hasJournal: true,
+    // Everything below is the prefix's own record: the utterances made so far,
+    // the evaluations made so far, and the descents completed so far.  A
+    // scrubber that stops mid-descent shows the hops it has seen, which is the
+    // honest answer to "what had the walk chosen at this point".
+    agentTurns,
+    evaluationSeries,
+    descents: groupDescents(events, limit),
   };
 }
 
@@ -668,6 +1106,10 @@ function sidecarNodeMap(payload) {
     node.gating = isObj(raw.gating) ? raw.gating : null;
     node.composition = isObj(raw.composition) ? raw.composition : null;
     node.metrics = isObj(raw.metrics) ? raw.metrics : null;
+    node.edge_kind = str(raw.edge_kind, str(raw.kind, ''));
+    node.credits_charged = typeof raw.credits_charged === 'number' && Number.isFinite(raw.credits_charged)
+      ? raw.credits_charged : null;
+    node.terminal = raw.terminal === true ? true : raw.terminal === false ? false : null;
     node.child_labels = isObj(raw.child_labels) ? Object.assign({}, raw.child_labels) : {};
     node.children = {};
     const children = isObj(raw.children) ? raw.children : {};
@@ -710,6 +1152,11 @@ function sidecarView(payload, nodes) {
     runEnd: null,
     stopReason: null,
     hasJournal: false,
+    // A sidecar records configurations, not conversations.  The empty lists
+    // are the answer to "why is Talk empty", not a hole in the payload.
+    agentTurns: [],
+    evaluationSeries: [],
+    descents: [],
   };
 }
 
@@ -747,6 +1194,17 @@ function enrichFromSidecar(view, sidecarNodes) {
     if (!node.detail) node.detail = ref.detail;
     if (!node.cached && ref.cached) node.cached = ref.cached;
     if (!node.gate_failures.length && ref.gate_failures.length) node.gate_failures = ref.gate_failures.slice();
+    // The sidecar names every node's program, so a run read without its journal
+    // still colours its edges.  The four program names and the engine's own
+    // bookkeeping kinds both travel in `edge_kind`; the tree colours the four
+    // and leaves the rest neutral.
+    if (!node.edge_kind && str(ref.edge_kind)) node.edge_kind = str(ref.edge_kind);
+    if (node.credits_charged === null && typeof ref.credits_charged === 'number') {
+      node.credits_charged = ref.credits_charged;
+    }
+    if (node.terminal === null && (ref.terminal === true || ref.terminal === false)) {
+      node.terminal = ref.terminal;
+    }
   }
 }
 
@@ -931,6 +1389,22 @@ function descentPath(view) {
   return { ids, edges };
 }
 
+// ---- edge kinds ---------------------------------------------------------
+// The four programs the chain can propose through.  A node's program is the
+// engine's `edge_kind`; when the journal prefix has not reached the record that
+// carries it, the server's card is asked before the edge falls back to neutral.
+// Nothing here maps one kind onto another -- `intuition_root` is drawn as what
+// it is, and a kind outside the four is drawn as an ordinary edge.
+const EDGE_KINDS = ['intuition_root', 'factor_edit', 'strategy_edit', 'joint_edit'];
+
+function edgeKindOf(id, node) {
+  const own = str(node && node.edge_kind);
+  if (EDGE_KINDS.indexOf(own) !== -1) return own;
+  const card = ViewerPolicy.cardFor(id, state.cards);
+  const fromCard = card && isObj(card.edge) ? str(card.edge.kind) : '';
+  return EDGE_KINDS.indexOf(fromCard) !== -1 ? fromCard : '';
+}
+
 // ---- view selection -----------------------------------------------------
 // The live tree and the replayed tree are two renderings of one run, and they
 // are the same reducer at two lengths of the event list.  Switching between
@@ -973,10 +1447,9 @@ function renderDisconnected() {
   refs.detailPanel.replaceChildren(el('p', 'empty', offline
     ? 'Not connected to the search server. The strip above says what could not be reached.'
     : 'No run selected. Choose one from the run list above.'));
-  const why = offline ? 'not connected' : 'no run selected';
-  refs.factorCoverage.replaceChildren(el('p', 'empty', why));
-  refs.actionCoverage.replaceChildren(el('p', 'empty', why));
-  refs.creditFlow.replaceChildren(el('p', 'empty', why));
+  renderObservatoryEmpty(offline
+    ? 'Not connected to the search server. The strip above says what could not be reached.'
+    : 'No run selected. Choose one from the run list above.');
   if (offline) {
     // An empty dropdown reads as a broken control; a line of text reads as an
     // answer.  The picker is repopulated as soon as the server answers.
@@ -985,7 +1458,8 @@ function renderDisconnected() {
     refs.statusBadge.textContent = 'offline';
     refs.runId.textContent = DASH;
     for (const ref of [refs.statCredits, refs.statPhi, refs.statNodes, refs.statEvals,
-      refs.statCache, refs.statWindow, refs.statUniverse, refs.statSeed, refs.statLastEvent]) {
+      refs.statCache, refs.statWindow, refs.statUniverse, refs.statSeed, refs.statLastEvent,
+      refs.statAgentTurns]) {
       ref.textContent = DASH;
     }
     refs.statPhiFill.style.width = '0%';
@@ -1003,9 +1477,7 @@ function render() {
   renderHeader(view);
   renderTree(view);
   renderDetail(view);
-  renderFactorCoverage(view);
-  renderActionCoverage(view);
-  renderCreditFlow(view);
+  renderObservatory(view);
   renderReplayControls();
 }
 
@@ -1078,6 +1550,7 @@ function renderHeader(view) {
   refs.statPhiFill.style.width = `${clamp(ledger.phi, 0, 1) * 100}%`;
   refs.statNodes.textContent = String(view.nodes.size);
   refs.statEvals.textContent = Number.isFinite(ledger.evaluations) ? String(ledger.evaluations) : DASH;
+  refs.statAgentTurns.textContent = String(arr(view.agentTurns).length);
   refs.statCache.textContent = Number.isFinite(ledger.cacheHits) ? String(ledger.cacheHits) : DASH;
 
   const start = isObj(view.runStart) ? view.runStart : {};
@@ -1171,14 +1644,16 @@ function renderTree(view) {
       const mid = (x0 + x1) / 2;
       const onPath = descent.edges.has(id);
       const isSelected = state.selected === id;
+      const kind = edgeKindOf(id, node);
       const path = svgEl('path', {
-        class: `edge${onPath ? ' is-descent' : ''}${isSelected ? ' is-selected' : ''}`,
+        class: `edge${kind ? ` kind-${kind}` : ''}${onPath ? ' is-descent' : ''}${isSelected ? ' is-selected' : ''}`,
         d: `M${x0},${parent.y} C${mid},${parent.y} ${mid},${child.y} ${x1},${child.y}`,
       });
       const title = svgEl('title');
-      title.textContent = node.detail
-        ? `${node.edge_label || DASH}\n${node.detail}`
-        : str(node.edge_label, DASH);
+      title.textContent = [
+        node.detail ? `${node.edge_label || DASH}\n${node.detail}` : str(node.edge_label, DASH),
+        kind ? `built by: ${kind}` : '',
+      ].filter(Boolean).join('\n');
       path.appendChild(title);
       fragment.appendChild(path);
 
@@ -1426,7 +1901,60 @@ function hideTip() {
 
 function selectNode(nodeId) {
   state.selected = state.selected === nodeId ? null : str(nodeId);
+  if (state.selected) focusTalkOn(state.selected);
   render();
+}
+
+// The tree is the navigation surface and the transcript is where a node's story
+// lives, so a click on a node aims Talk at that node's thread.  It only takes
+// the operator to Talk when there is a thread to show: a run with no agent
+// events, or a node nobody has spoken about, leaves the tab where it was --
+// switching tabs to an empty pane would be a dead click with a cost.
+function focusTalkOn(nodeId) {
+  if (!state.current) return;
+  const key = threadKeyForNode(state.current, nodeId);
+  if (!key) return;
+  state.tab = 'talk';
+  state.talkFocus = str(nodeId);
+}
+
+// The thread a node belongs to: its own expansion if the chain recorded one,
+// otherwise the intuition thread of the branch it sits in.
+function threadKeyForNode(view, nodeId) {
+  const id = str(nodeId);
+  if (!id) return '';
+  const keys = new Set(arr(view.agentTurns).map((turn) => threadOf(turn)));
+  if (keys.has(`node:${id}`)) return `node:${id}`;
+  const branchId = branchRootOf(view, id);
+  const intuition = intuitionIdOfNode(view, branchId || id);
+  if (intuition && keys.has(`int:${intuition}`)) return `int:${intuition}`;
+  return '';
+}
+
+// The depth-one ancestor of a node -- the tree the intuition planted.
+function branchRootOf(view, nodeId) {
+  let node = view.nodes.get(str(nodeId));
+  let guard = 0;
+  while (node && node.parent && guard < 64) {
+    const parent = view.nodes.get(str(node.parent));
+    if (!parent) break;
+    // The branch root is the last node before the root, so the walk stops on
+    // the node whose parent is the root -- not on the root itself, which is
+    // nobody's branch.
+    if (!parent.parent) return node.node_id;
+    node = parent;
+    guard += 1;
+  }
+  return node ? node.node_id : '';
+}
+
+// A branch root's edge label is `root:<intuition id>`; that label is the only
+// link between a node and the intuition that produced it.
+function intuitionIdOfNode(view, nodeId) {
+  const node = view.nodes.get(str(nodeId));
+  if (!node) return '';
+  const label = str(node.edge_label);
+  return label.indexOf('root:') === 0 ? label.slice(5) : '';
 }
 
 // ---- detail panel -------------------------------------------------------
@@ -1529,6 +2057,17 @@ function section(title, body, extraClass) {
   node.appendChild(el('h3', null, title));
   node.appendChild(body);
   return node;
+}
+
+// A table that may be wider than its card.  The wrapper scrolls, so a table
+// with eleven columns never widens the page -- the cost of getting that wrong
+// is a horizontal scrollbar on the document, which reads as a broken layout.
+// It sits beside ``dataTable`` because the detail panel's nine-column factor
+// table is the narrowest place it is needed: 300px of reading panel.
+function tableScroll(table) {
+  const wrap = el('div', 'table-scroll');
+  wrap.appendChild(table);
+  return wrap;
 }
 
 function dataTable(columns, rows) {
@@ -1778,10 +2317,6 @@ const CARD_CRITIQUE_ORDER = [
   'must_keep', 'success_criterion', 'confidence', 'issues', 'reading_rule',
 ];
 
-// How much of a factor's hypothesis the table cell carries.  The whole sentence
-// goes on the cell's title attribute; see ``cardFactors``.
-const HYPOTHESIS_MAX = 48;
-
 // A text field off the card, with absence drawn as a dash.  An empty string is
 // absence here: the server writes an empty change summary for a node that is not
 // an edit of anything, and a blank cell would read as a value the panel failed to
@@ -1835,49 +2370,54 @@ function critiqueTable(critique) {
   return rows.length ? kvTable(rows) : null;
 }
 
+// The aside is 300px wide, and a nine-column table cannot live there: `width:100%`
+// squeezes each column to forty pixels, the browser breaks identifiers mid-word,
+// and `procurement_cash_cost_intensity` arrives as five fragments.  One block per
+// factor instead -- the name as a line of its own, the expression as code, the
+// hypothesis as the paragraph it is, and the readings as chips.  Nothing the
+// table carried is dropped.
 function cardFactors(card) {
   const factors = arr(card.factors);
   if (!factors.length) return section('factors', el('p', 'note', 'no factors carried'));
-  const columns = [
-    { label: 'factor' },
-    { label: 'expression' },
-    { label: 'hypothesis' },
-    { label: 'data ready' },
-    { label: 'rank ic', numeric: true },
-    { label: 'rank icir', numeric: true },
-    { label: 'coverage', numeric: true },
-    { label: 'turnover', numeric: true },
-    { label: 'factor gate' },
-  ];
-  const rows = factors.map((factor) => {
-    const failures = arr(factor.gate_failures);
-    const gate = factor.gate_status
-      ? `${str(factor.gate_status)}${failures.length ? ` (${failures.join(', ')})` : ''}`
-      : DASH;
-    // The hypothesis is a sentence, not a label, and it shares the table with
-    // seven other columns.  The cell carries as much as fits and the whole
-    // sentence rides on its title, so the reading is shortened and never dropped.
-    const hypothesis = str(factor.hypothesis).trim();
-    return {
-      cells: [
-        { text: str(factor.name) },
-        { text: factor.expression ? str(factor.expression) : DASH },
-        { text: hypothesis ? truncate(hypothesis, HYPOTHESIS_MAX) : DASH,
-          title: hypothesis || null },
-        { text: readyText(factor.data_ready) },
-        { text: fmtQ(factor.rank_ic) },
-        { text: fmtQ(factor.rank_icir) },
-        { text: fmtQ(factor.coverage) },
-        { text: fmtQ(factor.turnover) },
-        { text: gate },
-      ],
-    };
-  });
-  const body = el('div');
-  body.appendChild(dataTable(columns, rows));
+  const body = el('div', 'factor-stack');
+  for (const factor of factors) body.appendChild(factorBlock(factor));
   body.appendChild(el('p', 'note',
-    'Data ready is whether the factor\u2019s inputs could be assembled (yes / no), and it is a separate column from Rank IC on purpose: a factor can be ready and worthless. The gate column is the factor gate\u2019s verdict. The search admits a factor on data availability and never screens on it; the gate on the node itself is the strategy gate.'));
+    'Data ready is whether the factor\u2019s inputs could be assembled (yes / no), and it is separate from Rank IC on purpose: a factor can be ready and worthless. The gate is the factor gate\u2019s verdict. The search admits a factor on data availability and never screens on it; the gate on the node itself is the strategy gate.'));
   return section(`factors (${factors.length})`, body);
+}
+
+function factorBlock(factor) {
+  const block = el('div', 'factor-block');
+  block.appendChild(el('span', 'factor-name', str(factor.name, DASH)));
+  // The expression is code: its own line, its own font, and it breaks anywhere
+  // rather than widening the panel.
+  block.appendChild(el('code', 'factor-expression',
+    factor.expression ? str(factor.expression) : DASH));
+  const hypothesis = str(factor.hypothesis).trim();
+  block.appendChild(el('p', 'factor-hypothesis', hypothesis || DASH));
+
+  const metrics = el('div', 'factor-metrics');
+  const metric = (label, value) => {
+    const chip = el('span', 'factor-metric');
+    chip.appendChild(el('span', 'factor-metric-k', label));
+    chip.appendChild(el('span', 'factor-metric-v', value));
+    metrics.appendChild(chip);
+  };
+  metric('data ready', readyText(factor.data_ready));
+  metric('rank ic', fmtQ(factor.rank_ic));
+  metric('rank icir', fmtQ(factor.rank_icir));
+  metric('coverage', fmtQ(factor.coverage));
+  metric('turnover', fmtQ(factor.turnover));
+  metric('factor gate', str(factor.gate_status) ? str(factor.gate_status) : DASH);
+  block.appendChild(metrics);
+
+  // The failures are the reading a rejected gate is worth opening, so they get
+  // their own line rather than a parenthetical inside a chip.
+  const failures = arr(factor.gate_failures);
+  if (failures.length) {
+    block.appendChild(el('p', 'factor-failures', `gate failures: ${failures.join(', ')}`));
+  }
+  return block;
 }
 
 function cardHistory(card) {
@@ -2036,10 +2576,10 @@ function renderOfferedActions(view, node) {
       ],
     });
   }
-  body.appendChild(dataTable(
+  body.appendChild(tableScroll(dataTable(
     [{ label: 'action' }, { label: 'kind' }, { label: '' }, { label: 'prior', numeric: true }],
     rows,
-  ));
+  )));
   if (event.offered_truncated === true) {
     body.appendChild(el('p', 'note', 'The journal recorded only the first of the actions offered here.'));
   }
@@ -2077,7 +2617,9 @@ function renderSelectionBreakdown(view, node) {
     return {
       cls: isWinner ? 'is-winner' : 'is-not-taken',
       cells: [
-        { text: isWinner ? `${truncate(label, 26)} \u2605` : truncate(label, 26), title: label },
+        // Same rule as the ledger's hop table: the label is the identity, and
+        // the aside's tables scroll rather than hide it behind a tooltip.
+        { text: isWinner ? `${label} \u2605` : label, title: label },
         { text: fmtQ(candidate.own_q), numeric: true },
         { text: fmtQ(candidate.q_norm), numeric: true },
         { text: fmtQ(candidate.prior), numeric: true },
@@ -2086,7 +2628,7 @@ function renderSelectionBreakdown(view, node) {
       ],
     };
   });
-  body.appendChild(dataTable(
+  body.appendChild(tableScroll(dataTable(
     [
       { label: 'action' },
       { label: 'own q', numeric: true },
@@ -2096,8 +2638,1895 @@ function renderSelectionBreakdown(view, node) {
       { label: 'score', numeric: true },
     ],
     rows,
-  ));
+  )));
   return section('selection score breakdown', body);
+}
+
+// ---- the observatory ----------------------------------------------------
+// One full-width panel under the tree, four readings of the same run.  The tab
+// is page state, not DOM state: every poll may rebuild a pane, and a class on a
+// button would be the only thing left remembering where the operator was.
+//
+// Each pane keeps a signature of what it drew and rebuilds only when that
+// signature moves.  Polling runs every 1.5s and a rebuild is a full replaceChildren,
+// which costs the reader their scroll offset inside the pane and restarts any
+// running CSS animation -- so an unchanged reading must not touch the DOM.
+
+const TAB_KEYS = ['talk', 'decisions', 'branches', 'coverage'];
+
+const ROLE_GLYPHS = {
+  intuition: 'I', novelty: 'N', factor: 'F', strategy: 'S', critique: 'C', other: '?',
+};
+
+const PHASE_VERBS = {
+  draft: 'drafted',
+  judge: 'judged',
+  rewrite: 'rewrote',
+  refuse: 'refused',
+  propose: 'proposed',
+  screen: 'screened',
+  repair: 'repaired',
+  design: 'designed',
+  critique: 'diagnosed',
+};
+
+function roleChip(agent) {
+  const key = Object.prototype.hasOwnProperty.call(ROLE_GLYPHS, str(agent)) ? str(agent) : 'other';
+  const chip = el('span', `role-chip role-${key}`);
+  chip.appendChild(el('span', 'role-glyph', ROLE_GLYPHS[key]));
+  chip.appendChild(el('span', 'role-name', key));
+  return chip;
+}
+
+function miniChip(text, cls) {
+  return el('span', cls ? `mini-chip ${cls}` : 'mini-chip', text);
+}
+
+function statusChip(status) {
+  const value = str(status);
+  return el('span', `mini-chip status-${value || 'unknown'}`, value || DASH);
+}
+
+function cellValue(cell) {
+  if (typeof cell === 'string' || typeof cell === 'number') return String(cell);
+  if (cell && cell.text !== undefined && cell.text !== null) return String(cell.text);
+  return DASH;
+}
+
+// ``dataTable`` writes text only; the transcript needs chips and disclosures
+// inside cells, so this variant takes a node or a plain cell object.
+function domTable(columns, rows, extraClass) {
+  const table = el('table', extraClass ? `grid ${extraClass}` : 'grid');
+  const thead = el('thead');
+  const headRow = el('tr');
+  for (const column of columns) {
+    const th = el('th', column.numeric ? 'num' : null, column.label);
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const body = el('tbody');
+  for (const row of rows) {
+    const tr = el('tr', row && row.cls ? row.cls : null);
+    for (const cell of arr(row && row.cells)) {
+      const td = el('td', cell && cell.numeric ? 'num' : null);
+      if (cell && cell.title) td.title = cell.title;
+      if (cell && cell.node) td.appendChild(cell.node);
+      else td.textContent = cellValue(cell);
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+  table.appendChild(body);
+  return table;
+}
+
+function disclosure(key, summaryText, body, openByDefault) {
+  const details = el('details', 'disclosure');
+  const stored = state.talkOpen.get(key);
+  const open = stored === undefined ? !!openByDefault : stored === true;
+  if (open) details.open = true;
+  details.appendChild(el('summary', 'disclosure-head', summaryText));
+  details.appendChild(body);
+  details.addEventListener('toggle', () => {
+    state.talkOpen.set(key, details.open);
+  });
+  return details;
+}
+
+// A click-to-open line for text that is clamped in place.  A `title` tooltip is
+// the usual answer and it is a trap: nothing on the page says the text is longer
+// than it looks, and reading it needs a mouse.  No state is kept -- it is a
+// sentence, not a reading position.
+function inlineMore(summaryText, fullText) {
+  const details = el('details', 'inline-more');
+  details.appendChild(el('summary', 'inline-more-head', summaryText));
+  details.appendChild(el('p', 'inline-more-body', fullText));
+  return details;
+}
+
+// A paragraph of diagnosis is worth three lines and no more until it is asked
+// for.  The toggle is hidden after insertion when the text did not actually
+// clip, because a "more" that reveals nothing is a control that lies.
+function clampedParagraph(text, key) {
+  const wrap = el('div', 'clamp-wrap');
+  const paragraph = el('p', 'clamp-text', text);
+  if (state.talkOpen.get(key) === true) paragraph.classList.add('is-open');
+  wrap.appendChild(paragraph);
+  const button = el('button', 'link-btn', paragraph.classList.contains('is-open') ? 'less' : 'more');
+  button.type = 'button';
+  button.addEventListener('click', () => {
+    const next = !paragraph.classList.contains('is-open');
+    paragraph.classList.toggle('is-open', next);
+    state.talkOpen.set(key, next);
+    button.textContent = next ? 'less' : 'more';
+  });
+  wrap.appendChild(button);
+  return wrap;
+}
+
+// Called once per rebuild, on the subtree that was just built.
+function finalizeClamps(root) {
+  for (const paragraph of root.querySelectorAll('.clamp-text')) {
+    const button = paragraph.parentNode ? paragraph.parentNode.querySelector('.link-btn') : null;
+    if (!button) continue;
+    button.hidden = paragraph.scrollHeight <= paragraph.clientHeight + 2;
+  }
+}
+
+// The one place #obs-meta is written.  The panes compute their own counts and
+// hand them back; a pane that wrote the header itself left whichever tab
+// rendered last describing a tab that was no longer on screen -- Branches says
+// "3 branches", the operator clicks Talk, and the header keeps saying it.
+function writeObsMeta(text) {
+  if (refs.obsMeta) refs.obsMeta.textContent = str(text);
+}
+
+function renderObservatory(view) {
+  if (!refs.observatory) return;
+  for (const key of TAB_KEYS) {
+    const button = document.getElementById(`tab-${key}`);
+    if (button) {
+      const active = key === state.tab;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    const pane = { talk: refs.paneTalk, decisions: refs.paneDecisions, branches: refs.paneBranches,
+      coverage: refs.paneCoverage }[key];
+    if (pane) pane.hidden = key !== state.tab;
+  }
+  // Exactly one tab renders, and it is the tab the header has to describe, so
+  // the summary comes back from that pane and goes to the header here.
+  let summary = '';
+  if (state.tab === 'decisions') summary = renderDecisions(view);
+  else if (state.tab === 'branches') summary = renderBranches(view);
+  else if (state.tab === 'coverage') summary = renderCoverage(view);
+  else summary = renderTalk(view);
+  writeObsMeta(summary);
+}
+
+function setTab(key) {
+  if (TAB_KEYS.indexOf(str(key)) === -1 || str(key) === state.tab) return;
+  state.tab = str(key);
+  render();
+}
+
+// One message for every pane, so a disconnected page never looks like a run
+// that had nothing to say.
+function renderObservatoryEmpty(message) {
+  for (const pane of [refs.paneDecisions, refs.paneBranches]) {
+    if (!pane) continue;
+    delete pane.dataset.signature;
+    pane.replaceChildren(el('p', 'empty', message));
+  }
+  if (refs.talkBar) {
+    delete refs.talkBar.dataset.signature;
+    refs.talkBar.replaceChildren();
+    refs.talkBar.hidden = true;
+  }
+  if (refs.talkScroll) {
+    delete refs.talkScroll.dataset.signature;
+    refs.talkScroll.replaceChildren(el('p', 'empty', message));
+  }
+  for (const body of [refs.factorCoverage, refs.creditFlow]) {
+    if (!body) continue;
+    delete body.dataset.signature;
+    body.replaceChildren(el('p', 'empty', message));
+  }
+  // No run on screen is no counts to describe, and the header must not keep the
+  // previous run's line while the panes say "choose one from the list above".
+  writeObsMeta('');
+}
+
+// The intuitions the chain has spoken about, keyed by id.  Drafts and rewrites
+// both write one, and both are the only place a branch's title and tags exist:
+// the node records carry the id and not the prose.
+function intuitionDrafts(view) {
+  const index = new Map();
+  for (const turn of arr(view.agentTurns)) {
+    const payload = isObj(turn.payload) ? turn.payload : {};
+    for (const draft of arr(payload.drafts).filter(isObj)) {
+      if (str(draft.intuition_id)) index.set(str(draft.intuition_id), draft);
+    }
+    const rewritten = isObj(payload.rewritten) ? payload.rewritten : null;
+    if (rewritten && str(rewritten.intuition_id)) index.set(str(rewritten.intuition_id), rewritten);
+  }
+  return index;
+}
+
+// ---- Talk ---------------------------------------------------------------
+// One transcript, one ordering.  Threads are the journal's grouping key; a
+// thread's own turns are its seq order; the list is newest thread first so the
+// conversation the run is having right now is the first thing on screen.
+
+function talkSignature(view, threads) {
+  const shape = threads.map((thread) => `${thread.key}:${thread.firstSeq}-${thread.lastSeq}:${thread.turns.length}`);
+  return [
+    arr(view.agentTurns).length,
+    num(view.lastSeq, -1),
+    shape.join('|'),
+    [...state.talkHidden].sort().join('+'),
+    state.talkBranchOnly ? 1 : 0,
+    str(state.selected),
+    str(state.talkFocus),
+  ].join('~');
+}
+
+function talkBarSignature(view, threads) {
+  return [
+    arr(view.agentTurns).length,
+    threads.length,
+    [...state.talkHidden].sort().join('+'),
+    state.talkBranchOnly ? 1 : 0,
+    str(state.selected),
+  ].join('~');
+}
+
+function talkThreads(view) {
+  const scope = state.talkBranchOnly ? branchScope(view) : '';
+  // The branch's own intuition id is what the round's tables are filtered by.
+  // Without it (a branch root whose edge carries no `root:<id>` label) the
+  // scoped read degrades to "this branch's threads, oldest first" rather than
+  // showing a round filtered to nothing.
+  const scopedDraft = scope ? intuitionIdOfNode(view, scope) : '';
+  const filter = scopedDraft ? { intuitionId: scopedDraft } : null;
+  // Every turn is aged against the run's own opening, so `+21s` means twenty-one
+  // seconds into the run rather than a wall clock that means nothing the next
+  // morning.  A journal with no run_start falls back to the thread's own first
+  // turn, which is the only other honest anchor there is.
+  const startT = num(view.runStart && view.runStart.t, null);
+  // Scoped, the transcript is one branch's story and reads in the order it
+  // happened; unscoped it is a live feed and the newest thread is the one being
+  // written, so it stays first.
+  const newestFirst = !scope;
+  const out = [];
+  for (const thread of orderThreads(groupAgentTurns(view.agentTurns), newestFirst)) {
+    if (scope) {
+      // The round is the branch's prehistory: the intuition table that produced
+      // its root lives there, not in the `int:` thread, which begins after the
+      // draft was judged.  It is included as itself and filtered at render time
+      // -- never copied into the branch's own thread, which would put the same
+      // utterance in two places with two seqs.
+      const isRound = thread.key === 'round';
+      if (!isRound && !threadInScope(view, thread, scope)) continue;
+    }
+    const turns = thread.turns.filter((turn) => !state.talkHidden.has(str(turn.agent, 'agent')));
+    if (!turns.length) continue;
+    out.push(Object.assign({}, thread, {
+      turns,
+      startT: startT === null ? num(turns[0].t, null) : startT,
+      draftFilter: filter,
+    }));
+  }
+  return out;
+}
+
+function branchScope(view) {
+  if (!state.selected) return '';
+  return branchRootOf(view, state.selected);
+}
+
+function threadInScope(view, thread, branchId) {
+  const nodeId = str(thread.node_id)
+    || (str(thread.key).indexOf('node:') === 0 ? str(thread.key).slice(5) : '');
+  if (nodeId && inSubtree(view, nodeId, branchId)) return true;
+  const intuition = str(thread.intuition_id)
+    || (str(thread.key).indexOf('int:') === 0 ? str(thread.key).slice(4) : '');
+  if (!intuition) return false;
+  return intuitionIdOfNode(view, branchId) === intuition;
+}
+
+function inSubtree(view, nodeId, ancestorId) {
+  let node = view.nodes.get(str(nodeId));
+  let guard = 0;
+  while (node && guard < 64) {
+    if (node.node_id === ancestorId) return true;
+    node = node.parent ? view.nodes.get(str(node.parent)) : null;
+    guard += 1;
+  }
+  return false;
+}
+
+function talkThreadTitle(view, thread, intuitions) {
+  const nodeId = str(thread.node_id)
+    || (str(thread.key).indexOf('node:') === 0 ? str(thread.key).slice(5) : '');
+  const card = nodeId ? ViewerPolicy.cardFor(nodeId, state.cards) : null;
+  const fromCard = card && isObj(card.intuition) ? str(card.intuition.title) : '';
+  if (fromCard) return fromCard;
+  const intuition = str(thread.intuition_id)
+    || (str(thread.key).indexOf('int:') === 0 ? str(thread.key).slice(4) : '')
+    || (nodeId ? intuitionIdOfNode(view, branchRootOf(view, nodeId)) : '');
+  const draft = intuition ? intuitions.get(intuition) : null;
+  if (draft && str(draft.title)) return str(draft.title);
+  if (nodeId) return `node ${nodeId}`;
+  return thread.key === 'round' ? 'round opening' : thread.key;
+}
+
+function talkThreadDepth(view, thread) {
+  const nodeId = str(thread.node_id)
+    || (str(thread.key).indexOf('node:') === 0 ? str(thread.key).slice(5) : '');
+  if (!nodeId) return null;
+  const node = view.nodes.get(nodeId);
+  return node ? num(node.depth, 0) : null;
+}
+
+function talkThreadNode(view, thread) {
+  const nodeId = str(thread.node_id)
+    || (str(thread.key).indexOf('node:') === 0 ? str(thread.key).slice(5) : '');
+  if (nodeId && view.nodes.has(nodeId)) return nodeId;
+  const intuition = str(thread.intuition_id)
+    || (str(thread.key).indexOf('int:') === 0 ? str(thread.key).slice(4) : '');
+  if (!intuition) return '';
+  for (const node of view.nodes.values()) {
+    if (intuitionIdOfNode(view, node.node_id) === intuition) return node.node_id;
+  }
+  return '';
+}
+
+function renderTalk(view) {
+  const scroll = refs.talkScroll;
+  const threads = talkThreads(view);
+  const turns = threads.reduce((total, thread) => total + thread.turns.length, 0);
+  // The summary is computed before the signature guard: a pane that skipped its
+  // rebuild because nothing changed still has to hand the header its line.
+  const summary = !arr(view.agentTurns).length ? 'no transcript'
+    : !threads.length ? 'no thread matches the filters'
+      : `${turns} turns in ${threads.length} thread${threads.length === 1 ? '' : 's'}`;
+  if (!scroll) return summary;
+  // With no turns there is nothing to filter, and a lone disabled checkbox over
+  // an empty transcript reads as a control that failed to load.
+  if (refs.talkBar) refs.talkBar.hidden = !arr(view.agentTurns).length;
+  renderTalkBar(view, threads);
+  const signature = talkSignature(view, threads);
+  if (scroll.dataset.signature === signature) return summary;
+
+  // The newest thread is first, so the edge that grows is the top.  An operator
+  // reading at the top is watching the run and gets moved to the newest turn; an
+  // operator who has scrolled down into history keeps their place, because a
+  // transcript that jumps under the eye is worse than one that is a poll behind.
+  const pinned = scroll.scrollTop <= 48;
+  const held = scroll.scrollTop;
+  scroll.replaceChildren();
+  scroll.dataset.signature = signature;
+
+  if (!arr(view.agentTurns).length) {
+    scroll.appendChild(el('p', 'empty', view.hasJournal
+      ? 'This run recorded no agent turns. The proposal chain writes one `agent` event per utterance; a journal without them is a run from before the chain, and the tree and the scores are still here.'
+      : 'This run has no event journal, so there is no conversation to show. The tree on the page is the sidecar alone.'));
+    return summary;
+  }
+  if (!threads.length) {
+    scroll.appendChild(el('p', 'empty', 'No thread matches the filters above.'));
+    return summary;
+  }
+
+  const intuitions = intuitionDrafts(view);
+  threads.forEach((thread, index) => {
+    scroll.appendChild(talkThread(view, thread, index === 0, intuitions));
+  });
+  finalizeClamps(scroll);
+  if (pinned) scroll.scrollTop = 0;
+  else scroll.scrollTop = held;
+  applyTalkFocus(view, scroll);
+  flashNewestTurn(scroll, view);
+  return summary;
+}
+
+function renderTalkBar(view, threads) {
+  const bar = refs.talkBar;
+  if (!bar) return;
+  const signature = talkBarSignature(view, threads);
+  if (bar.dataset.signature === signature) return;
+  bar.dataset.signature = signature;
+  bar.replaceChildren();
+
+  const roles = el('div', 'role-filters');
+  const counts = new Map();
+  for (const turn of arr(view.agentTurns)) {
+    const agent = str(turn.agent, 'agent');
+    counts.set(agent, (counts.get(agent) || 0) + 1);
+  }
+  for (const agent of Object.keys(ROLE_GLYPHS)) {
+    if (agent === 'other' || !counts.has(agent)) continue;
+    const hidden = state.talkHidden.has(agent);
+    const button = el('button', hidden ? 'role-toggle is-off' : 'role-toggle', '');
+    button.type = 'button';
+    button.appendChild(roleChip(agent));
+    button.appendChild(el('span', 'role-count', String(counts.get(agent))));
+    button.title = hidden ? `show ${agent}` : `hide ${agent}`;
+    button.addEventListener('click', () => {
+      if (state.talkHidden.has(agent)) state.talkHidden.delete(agent);
+      else state.talkHidden.add(agent);
+      render();
+    });
+    roles.appendChild(button);
+  }
+  bar.appendChild(roles);
+
+  const scope = el('label', 'scope-toggle');
+  const box = el('input');
+  box.type = 'checkbox';
+  box.checked = state.talkBranchOnly;
+  box.disabled = !state.selected;
+  box.addEventListener('change', () => {
+    state.talkBranchOnly = box.checked;
+    render();
+  });
+  scope.appendChild(box);
+  scope.appendChild(el('span', null, 'only the selected node\u2019s branch'));
+  if (!state.selected) scope.title = 'select a node in the tree first';
+  bar.appendChild(scope);
+}
+
+// ---- who proposed it, and what the tree did with it ---------------------
+// The agents speak before the expansion writes its `proposal` line, so no turn
+// carries its own outcome: it is joined here, by node id, over events the page
+// already holds.  Nothing about the run's order was changed to make the page
+// easier to draw, and a turn whose node never got a proposal line simply shows
+// no proposal part rather than an invented one.
+
+function nodeFateText(view, nodeId) {
+  if (!view || !view.nodes || !nodeId) return '';
+  const node = view.nodes.get(nodeId);
+  if (!node) return '';
+  const skipped = str(node.skip_reason);
+  if (skipped) return `skipped: ${skipped}`;
+  const facts = [];
+  if (node.evaluated) facts.push(node.gate_passed ? 'gate passed' : 'gate failed');
+  if (view.expandByNode && view.expandByNode.has(nodeId)) facts.push('expanded');
+  return facts.length ? facts.join(' \u00b7 ') : 'not evaluated yet';
+}
+
+function turnOutcome(view, turn) {
+  const nodeId = str(turn && turn.node_id);
+  if (!nodeId) return null;
+  const parts = [];
+  const proposal = view && view.proposalByNode ? view.proposalByNode.get(nodeId) : null;
+  if (proposal) {
+    const offered = num(proposal.offered, 0);
+    const accepted = num(proposal.accepted, offered);
+    const refused = arr(proposal.refusals).length;
+    let text = `${offered} offered`;
+    // `accepted` equal to `offered` is the quiet case; saying it twice would be a
+    // label that carries no reading.
+    if (accepted !== offered) text += ` \u00b7 ${accepted} accepted`;
+    if (refused) text += ` \u00b7 ${refused} refused`;
+    parts.push(['proposal', text]);
+  }
+  const fate = nodeFateText(view, nodeId);
+  if (fate) parts.push(['tree', fate]);
+  if (!parts.length) return null;
+  const row = el('p', 'note turn-outcome');
+  for (const [label, text] of parts) {
+    const piece = el('span', 'turn-outcome-piece');
+    piece.appendChild(el('span', 'steer-k', label));
+    piece.appendChild(el('span', null, text));
+    row.appendChild(piece);
+  }
+  return row;
+}
+
+// The node a turn belongs to, on the turn's own line.  A node the log does not
+// hold yet is drawn as plain text: a chip that cannot be clicked must not look
+// like one that can.
+function nodeRef(view, nodeId) {
+  const node = view && view.nodes ? view.nodes.get(nodeId) : null;
+  if (!node) {
+    const chip = miniChip(nodeId, 'node-chip is-muted');
+    chip.title = `node ${nodeId} is not in this log`;
+    return chip;
+  }
+  const button = el('button', 'path-link node-chip', nodeId);
+  button.type = 'button';
+  button.title = `select ${nodeId} in the tree`;
+  button.addEventListener('click', () => selectNode(nodeId));
+  return button;
+}
+
+function talkThread(view, thread, openByDefault, intuitions) {
+  const card = el('article', 'talk-thread');
+  card.dataset.thread = thread.key;
+  const focusKey = state.talkFocus ? threadKeyForNode(view, state.talkFocus) : '';
+  if (focusKey && focusKey === thread.key) card.classList.add('is-focused');
+
+  const head = el('header', 'talk-thread-head');
+  const identity = el('div', 'talk-thread-id');
+  identity.appendChild(el('span', 'talk-thread-title', talkThreadTitle(view, thread, intuitions)));
+  identity.appendChild(el('span', 'talk-thread-key', thread.key));
+  head.appendChild(identity);
+
+  const meta = el('div', 'talk-thread-meta');
+  const depth = talkThreadDepth(view, thread);
+  meta.appendChild(el('span', 'talk-thread-depth', depth === null ? `depth ${DASH}` : `depth ${depth}`));
+  meta.appendChild(statusChip(thread.status));
+  const target = talkThreadNode(view, thread);
+  const focusButton = el('button', 'btn btn-small', 'focus in tree');
+  focusButton.type = 'button';
+  focusButton.disabled = !target;
+  focusButton.title = target ? `select ${target} in the tree` : 'this thread has no node on the tree yet';
+  focusButton.addEventListener('click', () => {
+    if (target) selectNode(target);
+  });
+  meta.appendChild(focusButton);
+  head.appendChild(meta);
+  card.appendChild(head);
+
+  const body = el('div', 'talk-thread-body');
+  for (const block of mergeTurnBlocks(thread.turns)) {
+    body.appendChild(talkBlock(view, thread, block, openByDefault, thread.draftFilter));
+  }
+  card.appendChild(body);
+  return card;
+}
+
+function talkBlock(view, thread, block, openByDefault, draftFilter) {
+  const wrap = el('section', `talk-block role-${block.agent}`);
+  const head = el('div', 'talk-block-head');
+  head.appendChild(roleChip(block.agent));
+  head.appendChild(el('span', 'talk-block-count',
+    `${block.turns.length} step${block.turns.length === 1 ? '' : 's'}`));
+  wrap.appendChild(head);
+  const list = el('ol', 'talk-steps');
+  for (const turn of block.turns) list.appendChild(talkTurn(thread, turn, openByDefault, draftFilter, view));
+  wrap.appendChild(list);
+  return wrap;
+}
+
+function talkTurn(thread, turn, openByDefault, draftFilter, view) {
+  const item = el('li', 'talk-turn');
+  item.dataset.seq = String(turnSeq(turn));
+  const line = el('div', 'talk-turn-line');
+  line.appendChild(el('span', 'talk-verb', PHASE_VERBS[str(turn.phase)] || str(turn.phase, 'spoke')));
+  line.appendChild(el('span', 'talk-turn-title', str(turn.title, DASH)));
+  // A turn's own status, on the turn.  The thread chip reports the last status
+  // written in that thread, so a `partial` in the middle of a thread that later
+  // finished `ok` never reached the page -- and `partial` is the status the
+  // journal keeps for a turn that did something incomplete.  `ok` on every line
+  // would be noise; anything else is the reason the line is worth reading.
+  const turnStatus = str(turn.status);
+  if (turnStatus && turnStatus !== 'ok') line.appendChild(statusChip(turnStatus));
+  // Which node this turn was spoken on.  The thread key already names it, but the
+  // key belongs to the card, not to the line: a reader following one turn had no
+  // way to see the node without reading the header.
+  const nodeId = str(turn.node_id);
+  if (nodeId) line.appendChild(nodeRef(view, nodeId));
+  const clock = num(turn.t, null);
+  const time = el('span', 'talk-time', relativeTime(thread, turn));
+  if (clock !== null) time.title = clockText(clock);
+  line.appendChild(time);
+  item.appendChild(line);
+
+  // The outcome sits above the disclosure rather than inside it: "who accepted
+  // what" is the reason the line is read, and a fact one click away is a fact
+  // most readers never see.
+  const outcome = turnOutcome(view, turn);
+  if (outcome) item.appendChild(outcome);
+
+  const key = `${thread.key}|${turnSeq(turn)}`;
+  const body = agentBody(turn, key, draftFilter);
+  if (body) item.appendChild(disclosure(key, bodyLabel(turn), body, openByDefault));
+  return item;
+}
+
+function relativeTime(thread, turn) {
+  const start = num(thread.startT, null);
+  const t = num(turn.t, null);
+  if (t === null) return DASH;
+  if (start === null) return clockText(t);
+  const delta = Math.round(t - start);
+  return `${delta < 0 ? '-' : '+'}${Math.abs(delta)}s`;
+}
+
+function bodyLabel(turn) {
+  const phase = str(turn.phase);
+  const labels = {
+    draft: 'drafts',
+    judge: 'verdicts',
+    rewrite: 'original and rewrite',
+    refuse: 'refusal',
+    propose: 'sets and expressions',
+    screen: 'per-factor results',
+    repair: 'repair',
+    design: 'composition',
+    critique: 'diagnosis',
+  };
+  return labels[phase] || 'detail';
+}
+
+function agentBody(turn, key, draftFilter) {
+  const payload = isObj(turn.payload) ? turn.payload : {};
+  if (!Object.keys(payload).length) return el('p', 'note', 'this turn recorded no payload');
+  switch (str(turn.agent)) {
+    case 'intuition': return intuitionBody(payload, draftFilter);
+    case 'novelty': return noveltyBody(payload, turn, draftFilter);
+    case 'factor': return factorBody(payload, turn);
+    case 'strategy': return strategyBody(payload, turn);
+    case 'critique': return critiqueBody(payload, key);
+    default: return el('p', 'note', `${str(turn.agent, 'this speaker')} has no renderer yet; the turn is recorded but not drawn.`);
+  }
+}
+
+// What the narrowed table is: the branch's own draft, or an honest admission
+// that this turn never mentioned the branch's draft and the whole table stayed.
+function draftScopeNote(scope, id) {
+  if (!scope.found) return `this turn does not mention ${id}; all ${scope.total} are shown`;
+  if (!scope.narrowed) return `${id} is the only draft in this turn`;
+  const hidden = scope.total - scope.items.length;
+  return `${id} is the draft this branch was built from; the other ${hidden} in this turn belong to other branches`;
+}
+
+function intuitionBody(payload, draftFilter) {
+  const wrap = el('div', 'talk-body-block');
+  const allDrafts = arr(payload.drafts).filter(isObj);
+  const requested = num(payload.requested, null);
+  const returned = num(payload.returned, allDrafts.length);
+  // The count line is the turn's own record and does not move when the table is
+  // narrowed: an operator scoped to one branch still has to be able to see that
+  // the round returned three drafts.
+  wrap.appendChild(el('p', 'note',
+    `${returned} returned of ${requested === null ? DASH : requested} requested`));
+  if (str(payload.error)) wrap.appendChild(el('p', 'note is-error', str(payload.error)));
+  if (!allDrafts.length) {
+    wrap.appendChild(el('p', 'note', 'no draft came back'));
+    return wrap;
+  }
+  const wanted = draftFilter ? str(draftFilter.intuitionId) : '';
+  const scope = narrowToDraft(allDrafts, wanted);
+  if (wanted) wrap.appendChild(el('p', 'note draft-scope', draftScopeNote(scope, wanted)));
+  const drafts = scope.items;
+  const rows = drafts.map((draft) => {
+    const tags = el('div', 'tag-row');
+    for (const tag of arr(draft.mechanism_tags)) tags.appendChild(el('span', 'tag-chip', str(tag)));
+    // The model can add tags outside the 12-family list; they are part of what it
+    // said, so they ride beside the classified ones rather than being dropped.
+    for (const tag of arr(draft.extra_tags)) tags.appendChild(el('span', 'tag-chip is-extra', str(tag)));
+    if (!tags.children.length) tags.appendChild(el('span', 'note', DASH));
+
+    const cell = el('div', 'draft-cell');
+    const detail = el('details', 'draft-detail');
+    detail.appendChild(el('summary', 'draft-title', str(draft.title, DASH)));
+    detail.appendChild(kvTable([
+      ['thesis', cardText(draft.thesis)],
+      ['mechanism', cardText(draft.mechanism)],
+      ['signal source', cardText(draft.signal_source)],
+      ['universe', cardText(draft.universe)],
+      ['failure mode', cardText(draft.failure_mode)],
+    ]));
+    cell.appendChild(detail);
+    // A draft carries three words about its own state: whether the chain has
+    // judged it yet (`status`), what the judge said (`verdict`), and whether the
+    // rewrite pass touched it.  Only the verdict reached the page before, and
+    // only through the judge's table -- the draft's own card said nothing.
+    const marks = el('div', 'tag-row');
+    const draftStatus = str(draft.status);
+    if (draftStatus) marks.appendChild(miniChip(draftStatus, `status-${draftStatus}`));
+    const draftVerdict = str(draft.verdict);
+    if (draftVerdict) marks.appendChild(el('span', `verdict-chip verdict-${draftVerdict}`, draftVerdict));
+    if (draft.rewritten === true) marks.appendChild(miniChip('rewritten', 'status-partial'));
+    else if (draft.rewritten === false) marks.appendChild(miniChip('not rewritten', 'is-muted'));
+    if (marks.children.length) cell.appendChild(marks);
+    if (wanted && str(draft.intuition_id) === wanted) {
+      cell.appendChild(miniChip('this branch', 'branch-draft'));
+    }
+    cell.appendChild(el('span', 'draft-id', str(draft.intuition_id, DASH)));
+
+    const horizon = num(draft.signal_horizon_days, null);
+    return {
+      cells: [
+        { node: cell },
+        { node: tags },
+        { text: horizon === null ? DASH : `${horizon} d`, numeric: true },
+        { text: str(draft.direction, DASH) },
+      ],
+    };
+  });
+  wrap.appendChild(tableScroll(domTable(
+    [{ label: 'draft' }, { label: 'mechanism' }, { label: 'horizon', numeric: true }, { label: 'direction' }],
+    rows,
+    'talk-table',
+  )));
+  return wrap;
+}
+
+function noveltyBody(payload, turn, draftFilter) {
+  const phase = str(turn.phase);
+  if (phase === 'rewrite') return noveltyRewrite(payload);
+  if (phase === 'refuse') return noveltyRefuse(payload);
+
+  const wrap = el('div', 'talk-body-block');
+  const allJudged = arr(payload.judged).filter(isObj);
+  const counts = isObj(payload.counts) ? payload.counts : {};
+  const novel = allJudged.filter((item) => str(item.verdict) === 'novel').length;
+  const duplicate = allJudged.filter((item) => str(item.verdict) === 'duplicate').length;
+  // Same rule as the drafts above: the round's tally is the turn's record and
+  // stays whole; only the rows narrow to the branch's own verdict.
+  wrap.appendChild(el('p', 'note',
+    `${num(counts.novel, novel)} novel, ${num(counts.duplicate, duplicate)} duplicate`));
+  if (!allJudged.length) {
+    wrap.appendChild(el('p', 'note', 'no draft was judged'));
+    return wrap;
+  }
+  const wanted = draftFilter ? str(draftFilter.intuitionId) : '';
+  const scope = narrowToDraft(allJudged, wanted);
+  if (wanted) wrap.appendChild(el('p', 'note draft-scope', draftScopeNote(scope, wanted)));
+  const rows = scope.items.map((item) => {
+    const verdict = str(item.verdict, DASH);
+    const verdictCell = el('span', `verdict-chip verdict-${verdict}`, verdict);
+    const mark = wanted && str(item.intuition_id) === wanted;
+    const draftCell = el('div', 'draft-cell');
+    draftCell.appendChild(el('span', 'draft-title', str(item.title, DASH)));
+    if (mark) draftCell.appendChild(miniChip('this branch', 'branch-draft'));
+    return {
+      cls: verdict === 'duplicate' ? 'is-duplicate' : '',
+      cells: [
+        { node: draftCell, title: str(item.intuition_id) },
+        { node: verdictCell },
+        { text: str(item.nearest_id) ? str(item.nearest_id) : DASH },
+        { text: str(item.reason) ? str(item.reason) : DASH },
+        { text: str(item.steer) ? str(item.steer) : DASH },
+      ],
+    };
+  });
+  wrap.appendChild(tableScroll(domTable(
+    [{ label: 'draft' }, { label: 'verdict' }, { label: 'nearest' }, { label: 'reason' }, { label: 'steer' }],
+    rows,
+    'talk-table',
+  )));
+  return wrap;
+}
+
+// The rewrite card is the intuition card's own object, drawn twice: before and
+// after the novelty pass.  Both sides carry the same fields, and a field whose
+// two values differ is marked on both sides, so what the rewrite changed is
+// visible without diffing two blocks by eye.
+// Presence has to survive to the comparison, so these read the raw text and the
+// box draws the dash: `cardText` would turn an absent field into an em dash, and
+// an em dash is a value -- it cannot be told apart from one the original had.
+const REWRITE_FIELDS = [
+  ['title', (draft) => str(draft.title).trim()],
+  ['thesis', (draft) => str(draft.thesis).trim()],
+  ['mechanism', (draft) => str(draft.mechanism).trim()],
+  ['mechanism tags', (draft) => arr(draft.mechanism_tags).join(', ')],
+  ['extra tags', (draft) => arr(draft.extra_tags).join(', ')],
+  ['signal source', (draft) => str(draft.signal_source).trim()],
+  ['horizon (days)', (draft) => (num(draft.signal_horizon_days, null) === null
+    ? '' : String(num(draft.signal_horizon_days, 0)))],
+  ['direction', (draft) => str(draft.direction).trim()],
+  ['failure mode', (draft) => str(draft.failure_mode).trim()],
+  ['universe', (draft) => str(draft.universe).trim()],
+  ['verdict', (draft) => str(draft.verdict).trim()],
+  ['status', (draft) => str(draft.status).trim()],
+];
+
+function rewriteValues(draft) {
+  const values = {};
+  for (const [label, read] of REWRITE_FIELDS) values[label] = read(draft);
+  return values;
+}
+
+// What the pair of drafts says about one field, decided once so both halves of
+// the card agree.  `no-before` is the common case on a thin original record: the
+// rewritten draft has a value the original never carried, so there is nothing to
+// compare it against and marking it as a change would say the same thing once per
+// row.  `dropped` is the opposite and does deserve a mark: a value the original
+// had, which the rewrite lost.
+function rewriteDiff(before, after) {
+  const diff = {};
+  for (const [label] of REWRITE_FIELDS) {
+    if (!before[label]) diff[label] = after[label] ? 'no-before' : 'absent-both';
+    else if (!after[label]) diff[label] = 'dropped';
+    else diff[label] = before[label] === after[label] ? 'same' : 'changed';
+  }
+  return diff;
+}
+
+// One side of the pair.  Only a field present on both sides and different gets
+// the `changed` mark; a field the rewrite dropped says so in the right-hand cell,
+// because two dashes cannot tell the reader which way the value went.
+function rewriteBox(title, values, diff, side, cls) {
+  const box = el('div', cls ? `rewrite-box ${cls}` : 'rewrite-box');
+  box.appendChild(el('div', 'rewrite-box-title', title));
+  const table = el('div', 'kv');
+  for (const [label] of REWRITE_FIELDS) {
+    const value = values[label];
+    const state = diff[label];
+    const row = el('div', 'kv-row');
+    row.appendChild(el('div', 'kv-k', label));
+    const cell = el('div', 'kv-v', value || DASH);
+    if (state === 'changed') {
+      row.classList.add('is-changed');
+      cell.appendChild(miniChip('changed', 'delta-chip'));
+    } else if (state === 'dropped' && side === 'rewritten') {
+      cell.appendChild(miniChip('dropped in rewrite', 'delta-chip'));
+    }
+    row.appendChild(cell);
+    table.appendChild(row);
+  }
+  box.appendChild(table);
+  return box;
+}
+
+// The absent/unchanged distinction, said once instead of twelve times: whichever
+// fields the original record actually carries are named, and the rest are told
+// apart from "unchanged" in one line at the head of the card.
+function rewriteCoverageNote(before) {
+  const carried = REWRITE_FIELDS.filter(([label]) => before[label]).map(([label]) => label);
+  const missing = REWRITE_FIELDS.length - carried.length;
+  if (!missing) return null;
+  if (!carried.length) {
+    return el('p', 'note',
+      'the original record carries none of these fields, so every row here has no before-state');
+  }
+  const noun = missing === 1 ? 'field has' : 'fields have';
+  return el('p', 'note',
+    `the original record carries only ${carried.join(', ')} \u2014 the other ${missing} ${noun} no before-state`);
+}
+
+function noveltyRewrite(payload) {
+  const wrap = el('div', 'talk-body-block');
+  const original = isObj(payload.original) ? payload.original : {};
+  const rewritten = isObj(payload.rewritten) ? payload.rewritten : {};
+  const head = el('div', 'rewrite-head');
+  head.appendChild(el('span', `verdict-chip verdict-${str(payload.verdict, 'unknown')}`,
+    str(payload.verdict, DASH)));
+  if (payload.dropped === true) head.appendChild(miniChip('dropped', 'status-refused'));
+  wrap.appendChild(head);
+  if (str(payload.reason)) wrap.appendChild(el('p', 'note', `why it was a duplicate: ${str(payload.reason)}`));
+  if (str(payload.steer)) {
+    const steer = el('p', 'steer');
+    steer.appendChild(el('span', 'steer-k', 'steer'));
+    steer.appendChild(el('span', null, str(payload.steer)));
+    wrap.appendChild(steer);
+  }
+  const before = rewriteValues(original);
+  const after = rewriteValues(rewritten);
+  const diff = rewriteDiff(before, after);
+  const coverage = rewriteCoverageNote(before);
+  if (coverage) wrap.appendChild(coverage);
+  const grid = el('div', 'rewrite-grid');
+  const left = rewriteBox('original', before, diff, 'original');
+  if (str(original.intuition_id)) left.appendChild(el('span', 'draft-id', str(original.intuition_id)));
+  grid.appendChild(left);
+  const right = rewriteBox('rewritten', after, diff, 'rewritten', 'is-rewritten');
+  if (str(rewritten.intuition_id)) right.appendChild(el('span', 'draft-id', str(rewritten.intuition_id)));
+  grid.appendChild(right);
+  wrap.appendChild(grid);
+  return wrap;
+}
+
+function noveltyRefuse(payload) {
+  const wrap = el('div', 'talk-body-block');
+  const original = isObj(payload.original) ? payload.original : {};
+  const head = el('div', 'rewrite-head');
+  head.appendChild(el('p', 'note', `no usable rewrite of \u201c${str(original.title, DASH)}\u201d`));
+  // A refusal carries two facts beyond the sentence: the draft is dropped, and
+  // which draft it was.  Without the id the refusal cannot be matched to the
+  // draft card that produced it.
+  if (payload.dropped === true) head.appendChild(miniChip('dropped', 'status-refused'));
+  wrap.appendChild(head);
+  if (str(original.intuition_id)) {
+    wrap.appendChild(el('span', 'draft-id', `original ${str(original.intuition_id)}`));
+  }
+  wrap.appendChild(el('p', 'refusal', str(payload.reason, DASH)));
+  return wrap;
+}
+
+function factorBody(payload, turn) {
+  const phase = str(turn.phase);
+  if (phase === 'screen') return factorScreen(payload);
+  if (phase === 'repair') return factorRepair(payload);
+  return factorPropose(payload);
+}
+
+function factorPropose(payload) {
+  const wrap = el('div', 'talk-body-block');
+  const sets = arr(payload.sets).filter(isObj);
+  wrap.appendChild(el('p', 'note', proposeSummary(payload)));
+  if (str(payload.directive)) {
+    const box = el('div', 'card-box is-filled');
+    box.appendChild(el('div', 'card-box-title', 'critique directive'));
+    box.appendChild(el('div', 'card-box-body', str(payload.directive)));
+    wrap.appendChild(box);
+  }
+  if (!sets.length) {
+    wrap.appendChild(el('p', 'note', 'no factor set came back'));
+    return wrap;
+  }
+  for (const set of sets) {
+    const drafts = arr(set.drafts).filter(isObj);
+    wrap.appendChild(el('p', 'set-head', `set ${num(set.index, 0) + 1} \u00b7 ${drafts.length} factor${drafts.length === 1 ? '' : 's'}`));
+    if (!drafts.length) {
+      wrap.appendChild(el('p', 'note', 'an empty set was returned'));
+      continue;
+    }
+    const rows = drafts.map((draft) => {
+      const hypothesis = str(draft.hypothesis);
+      // The cell keeps the clamp so a six-factor set stays scannable, and the
+      // whole sentence sits one click behind it: a run with a longer prompt will
+      // exceed the clamp, and a `title` attribute would hide that from anyone
+      // without a mouse.
+      const hypothesisCell = el('div', 'draft-cell hypo-cell');
+      if (hypothesis) {
+        hypothesisCell.appendChild(el('span', 'hypo-clamp', truncate(hypothesis, 64)));
+        if (hypothesis.length > 64) hypothesisCell.appendChild(inlineMore('full hypothesis', hypothesis));
+      } else {
+        hypothesisCell.appendChild(el('span', null, DASH));
+      }
+      return {
+        cells: [
+          { text: str(draft.name, DASH) },
+          { node: el('code', 'propose-expression', str(draft.expression, DASH)) },
+          { node: hypothesisCell },
+          { text: str(draft.family, DASH) },
+        ],
+      };
+    });
+    wrap.appendChild(tableScroll(domTable(
+      [{ label: 'factor' }, { label: 'expression' }, { label: 'hypothesis' }, { label: 'family' }],
+      rows,
+      'talk-table',
+    )));
+  }
+  return wrap;
+}
+
+function factorScreen(payload) {
+  const wrap = el('div', 'talk-body-block');
+  const sets = arr(payload.sets).filter(isObj);
+  if (!sets.length) {
+    wrap.appendChild(el('p', 'note', 'no screen result came back'));
+    return wrap;
+  }
+  for (const set of sets) {
+    const verdicts = arr(set.verdicts).filter(isObj);
+    const keptNames = arr(set.kept).map((name) => str(name)).filter(Boolean);
+    const droppedNames = arr(set.dropped).map((name) => str(name)).filter(Boolean);
+    const head = el('p', 'set-head',
+      `set ${num(set.index, 0) + 1} \u00b7 ${keptNames.length} kept, ${droppedNames.length} dropped`);
+    if (set.rebound === true) head.appendChild(miniChip('rebound', 'status-partial'));
+    wrap.appendChild(head);
+    // The counts said how many survived; the names say which.  A set where the
+    // surviving factor is the one the strategy later rests on cannot be read from
+    // two numbers, so the two lists are drawn as chips under the head.
+    for (const [label, names, cls] of [['kept', keptNames, 'is-keep'], ['dropped', droppedNames, 'is-dropped']]) {
+      if (!names.length) continue;
+      wrap.appendChild(el('p', 'set-head', `${label} (${names.length})`));
+      const chips = el('div', 'tag-row');
+      for (const name of names) chips.appendChild(el('span', `tag-chip ${cls}`, name));
+      wrap.appendChild(chips);
+    }
+    if (str(set.refusal)) wrap.appendChild(el('p', 'refusal', str(set.refusal)));
+    if (!verdicts.length) {
+      wrap.appendChild(el('p', 'note', 'no factor was screened in this set'));
+      continue;
+    }
+    const rows = verdicts.map((verdict) => {
+      const read = factorVerdict(verdict);
+      const statusCell = el('span', 'factor-status');
+      const chip = miniChip(read.label, `status-${read.dropped ? 'rejected' : 'accepted'}`);
+      // The code itself rides on the chip: "field missing" is the sentence, and
+      // `field_not_in_cache` is what a search through the journal would find.
+      if (read.raw) chip.title = read.raw;
+      statusCell.appendChild(chip);
+      if (verdict.data_available === false) statusCell.appendChild(miniChip('no data', 'status-refused'));
+      // The factor gate's verdict is a separate field from the screen's own, and
+      // the two are written in different vocabularies: `data_available` and
+      // `accepted` are the same answer.  So they are compared as verdicts, not as
+      // strings -- a string compare would chip every row of a run that says the
+      // same thing twice, and show nothing where they actually disagree.
+      const gateStatus = str(verdict.gate_status);
+      if (gateStatus) {
+        const gate = factorVerdict({ status: gateStatus });
+        if (gate.dropped !== read.dropped) {
+          statusCell.appendChild(miniChip(`gate ${gate.label}`, 'gate-chip'));
+        }
+      }
+      if (arr(verdict.gate_failures).length) {
+        statusCell.appendChild(el('span', 'factor-gate', arr(verdict.gate_failures).map((v) => str(v)).join(', ')));
+      }
+      // A verdict about a formula that does not show the formula cannot be read
+      // on its own.  The expression goes under the name in the same cell: it is
+      // too wide for its own column, and an eighth column would push the numbers
+      // off the card.
+      const nameCell = el('div', 'draft-cell factor-cell');
+      nameCell.appendChild(el('span', 'factor-name', str(verdict.name, DASH)));
+      nameCell.appendChild(el('code', 'factor-expression',
+        str(verdict.expression) ? str(verdict.expression) : DASH));
+      return {
+        cls: read.dropped ? 'is-dropped' : '',
+        cells: [
+          { node: nameCell },
+          { node: statusCell },
+          { text: str(verdict.family, DASH) },
+          { text: str(verdict.reason) ? str(verdict.reason) : DASH },
+          { text: fmtQ(verdict.rank_ic), numeric: true },
+          { text: fmtQ(verdict.rank_icir), numeric: true },
+          { text: fmtQ(verdict.coverage), numeric: true },
+          { text: fmtQ(verdict.turnover), numeric: true },
+        ],
+      };
+    });
+    wrap.appendChild(tableScroll(domTable(
+      [
+        { label: 'factor' }, { label: 'status' }, { label: 'family' }, { label: 'reason' },
+        { label: 'rank ic', numeric: true }, { label: 'rank icir', numeric: true },
+        { label: 'coverage', numeric: true }, { label: 'turnover', numeric: true },
+      ],
+      rows,
+      'talk-table',
+    )));
+  }
+  return wrap;
+}
+
+function factorRepair(payload) {
+  const wrap = el('div', 'talk-body-block');
+  wrap.appendChild(el('p', 'note', `attempt ${num(payload.attempt, 1)}`));
+  // The trigger comes first: a repair is a response to a factor that was refused,
+  // and without naming it the rewritten factor below has no visible cause.
+  const refused = arr(payload.refused);
+  if (refused.length) {
+    wrap.appendChild(el('p', 'set-head', `${refused.length} refused`));
+    const triggers = el('div', 'tag-row');
+    for (const name of refused) triggers.appendChild(el('span', 'tag-chip is-refused', str(name)));
+    wrap.appendChild(triggers);
+  }
+  const rewritten = arr(payload.rewritten).filter(isObj);
+  if (rewritten.length) {
+    const rows = rewritten.map((item) => {
+      const read = factorVerdict(item);
+      const chip = miniChip(read.label, `status-${read.dropped ? 'rejected' : 'accepted'}`);
+      if (read.raw) chip.title = read.raw;
+      return {
+        cls: read.dropped ? 'is-dropped' : '',
+        cells: [
+          { text: str(item.name, DASH) },
+          { node: chip },
+          { text: str(item.reason) ? str(item.reason) : DASH },
+        ],
+      };
+    });
+    wrap.appendChild(tableScroll(domTable(
+      [{ label: 'rewritten factor' }, { label: 'status' }, { label: 'reason' }],
+      rows,
+      'talk-table',
+    )));
+  } else {
+    wrap.appendChild(el('p', 'note', 'the repair returned nothing usable'));
+  }
+  const dropped = arr(payload.dropped);
+  if (dropped.length) {
+    wrap.appendChild(el('p', 'set-head', `${dropped.length} dropped`));
+    const chips = el('div', 'tag-row');
+    for (const name of dropped) chips.appendChild(el('span', 'tag-chip is-dropped', str(name)));
+    wrap.appendChild(chips);
+  }
+  return wrap;
+}
+
+function strategyBody(payload, turn) {
+  // A joint expansion designs one strategy per set, so the index is what tells
+  // two design cards in the same thread apart.  It is 0-based in the payload and
+  // shown 1-based, the same way the factor tables name their sets.
+  const setIndex = num(payload.index, null);
+  const setText = setIndex === null ? DASH : String(setIndex + 1);
+  if (str(turn.phase) === 'refuse') {
+    const wrap = el('div', 'talk-body-block');
+    const head = el('div', 'rewrite-head');
+    head.appendChild(el('span', 'note', `set ${setText} refused`));
+    wrap.appendChild(head);
+    wrap.appendChild(el('p', 'refusal', str(payload.reason, DASH)));
+    if (str(payload.directive)) {
+      const box = el('div', 'card-box is-filled');
+      box.appendChild(el('div', 'card-box-title', 'critique directive'));
+      box.appendChild(el('div', 'card-box-body', str(payload.directive)));
+      wrap.appendChild(box);
+    }
+    return wrap;
+  }
+
+  const wrap = el('div', 'talk-body-block');
+  const composition = isObj(payload.composition) ? payload.composition : {};
+  const signal = isObj(payload.signal) ? payload.signal : {};
+  const cap = composition.weight_cap === null || composition.weight_cap === undefined
+    ? DASH : fmtNumber(num(composition.weight_cap, 0));
+  wrap.appendChild(kvTable([
+    ['set', setText],
+    ['name', str(payload.name, DASH)],
+    ['top n', composition.top_n === undefined || composition.top_n === null ? DASH : String(composition.top_n)],
+    ['weighting', str(composition.weighting, DASH)],
+    ['weight cap', cap],
+    ['cadence', str(payload.rebalance_frequency, DASH)],
+    ['cadence note', str(payload.frequency_note) ? str(payload.frequency_note) : DASH],
+    ['transform', str(signal.transform, DASH)],
+    ['winsorize', signal.winsorize_lower === undefined && signal.winsorize_upper === undefined
+      ? DASH
+      : `${fmtNumber(num(signal.winsorize_lower, 0))} / ${fmtNumber(num(signal.winsorize_upper, 0))}`],
+  ]));
+  if (str(payload.hypothesis)) wrap.appendChild(el('p', 'note', str(payload.hypothesis)));
+  if (str(payload.rule)) wrap.appendChild(el('p', 'note', `rule: ${str(payload.rule)}`));
+
+  const factors = arr(payload.factor_names);
+  wrap.appendChild(el('p', 'set-head', `factors (${factors.length})`));
+  const chips = el('div', 'tag-row');
+  for (const name of factors) chips.appendChild(el('span', 'tag-chip', str(name)));
+  if (!factors.length) chips.appendChild(el('span', 'note', 'none named'));
+  wrap.appendChild(chips);
+
+  // The table above is the readable head of the strategy; the rest of the spec
+  // is what makes it reproducible, and it is what a reader opens the turn for
+  // when a result surprises them.  Transform and winsorisation stay out of the
+  // collapsed copy because they are already two rows above.
+  const restSignal = {};
+  for (const key of Object.keys(signal)) {
+    if (key === 'transform' || key === 'winsorize_lower' || key === 'winsorize_upper') continue;
+    restSignal[key] = signal[key];
+  }
+  const gating = isObj(payload.gating) ? payload.gating : {};
+  if (Object.keys(restSignal).length || Object.keys(gating).length) {
+    const detail = el('details', 'draft-detail');
+    detail.appendChild(el('summary', 'draft-title', 'full signal and gating'));
+    const spec = el('div');
+    if (Object.keys(restSignal).length) {
+      spec.appendChild(el('p', 'set-head', 'signal'));
+      spec.appendChild(specRows(restSignal, 0));
+    }
+    if (Object.keys(gating).length) {
+      spec.appendChild(el('p', 'set-head', 'gating'));
+      spec.appendChild(specRows(gating, 0));
+    }
+    detail.appendChild(spec);
+    wrap.appendChild(detail);
+  }
+
+  if (str(payload.directive)) {
+    const box = el('div', 'card-box is-filled');
+    box.appendChild(el('div', 'card-box-title', 'critique directive'));
+    box.appendChild(el('div', 'card-box-body', str(payload.directive)));
+    wrap.appendChild(box);
+  }
+  return wrap;
+}
+
+function critiqueBody(critique, key) {
+  const wrap = el('div', 'talk-body-block');
+  const diagnosis = str(critique.diagnosis);
+  if (diagnosis) wrap.appendChild(clampedParagraph(diagnosis, `${key}|diagnosis`));
+  else wrap.appendChild(el('p', 'note', 'no diagnosis recorded'));
+
+  const evidence = arr(critique.evidence);
+  if (evidence.length) {
+    wrap.appendChild(el('p', 'set-head', `evidence (${evidence.length})`));
+    const list = el('ol', 'evidence');
+    for (const item of evidence) list.appendChild(el('li', null, str(item)));
+    wrap.appendChild(list);
+  }
+  wrap.appendChild(critiqueBoxes(critique));
+
+  const mustKeep = arr(critique.must_keep);
+  if (mustKeep.length) {
+    wrap.appendChild(el('p', 'set-head', 'must keep'));
+    const chips = el('div', 'tag-row');
+    for (const item of mustKeep) chips.appendChild(el('span', 'tag-chip is-keep', str(item)));
+    wrap.appendChild(chips);
+  }
+  if (str(critique.success_criterion)) {
+    wrap.appendChild(el('p', 'criterion',
+      `success criterion: ${str(critique.success_criterion)}`));
+  }
+  wrap.appendChild(confidenceBar(critique.confidence));
+  // Who spoke, under what name, and the rule a fallback reading was built from.
+  // The page draws a rule-built critique with the same boxes as a model-built
+  // one, so without this line the two are indistinguishable.
+  const meta = [];
+  if (str(critique.critique_id)) meta.push(`critique id ${str(critique.critique_id)}`);
+  if (str(critique.source)) meta.push(`source ${str(critique.source)}`);
+  if (str(critique.reading_rule)) meta.push(`reading rule ${str(critique.reading_rule)}`);
+  // How many candidates this critique's expansion then asked the agents for.  The
+  // number is the critique's own consequence -- it decided the boxes, and the
+  // boxes decided the bill -- so it belongs on the critique rather than only on
+  // the expand line that follows it.
+  const offered = num(critique.offered, null);
+  if (offered !== null && offered > 0) {
+    meta.push(`asked for ${offered} candidate${offered === 1 ? '' : 's'}`);
+  }
+  if (meta.length) wrap.appendChild(el('p', 'note critique-meta', meta.join(' \u00b7 ')));
+  const issues = arr(critique.issues);
+  if (issues.length) {
+    wrap.appendChild(el('p', 'set-head', `issues (${issues.length})`));
+    const list = el('ul', 'issues');
+    for (const item of issues) list.appendChild(el('li', null, str(item)));
+    wrap.appendChild(list);
+  }
+  return wrap;
+}
+
+// The two directive boxes as the critique wrote them.  The journal's critique is
+// flat (`factor_directive` is a string) while the server's card nests the same
+// text under `{value}`; both shapes are read, because a page that only knew one
+// of them would draw an empty box for a critique that did ask for an edit.
+function directiveText(critique, key) {
+  const value = critique[key];
+  if (isObj(value)) return str(value.value);
+  return str(value);
+}
+
+function critiqueBoxes(critique) {
+  const boxes = el('div', 'card-boxes');
+  for (const [key, title] of [['factor_directive', 'factor directive'],
+    ['strategy_directive', 'strategy directive']]) {
+    const text = directiveText(critique, key).trim();
+    const box = el('div', text ? 'card-box is-filled' : 'card-box is-empty');
+    box.appendChild(el('div', 'card-box-title', title));
+    box.appendChild(el('div', 'card-box-body', text || 'not filled'));
+    boxes.appendChild(box);
+  }
+  return boxes;
+}
+
+function confidenceBar(value) {
+  const row = el('div', 'confidence');
+  row.appendChild(el('span', 'confidence-k', 'confidence'));
+  const track = el('span', 'confidence-track');
+  const fill = el('span', 'confidence-fill');
+  const number = num(value, null);
+  fill.style.width = number === null ? '0%' : `${clamp(number, 0, 1) * 100}%`;
+  track.appendChild(fill);
+  row.appendChild(track);
+  row.appendChild(el('span', 'confidence-v', number === null ? DASH : number.toFixed(2)));
+  return row;
+}
+
+// The newest turn gets a single pulse so a live run is visibly alive.  Only a
+// seq that has not been flashed before is flashed: the poll that repeats the
+// same last event must not restart the animation, which would leave the newest
+// card flickering for as long as the run is idle.
+function flashNewestTurn(scroll, view) {
+  let newest = null;
+  for (const turn of arr(view.agentTurns)) {
+    if (newest === null || turnSeq(turn) > turnSeq(newest)) newest = turn;
+  }
+  if (newest === null) return;
+  const seq = turnSeq(newest);
+  if (seq <= state.talkSeenSeq) return;
+  state.talkSeenSeq = seq;
+  for (const item of scroll.querySelectorAll('.talk-turn')) {
+    if (item.dataset.seq === String(seq)) item.classList.add('is-new');
+  }
+}
+
+function applyTalkFocus(view, scroll) {
+  const focus = str(state.talkFocus);
+  if (!focus || state.talkFocusApplied === focus) return;
+  const key = threadKeyForNode(view, focus);
+  if (!key) return;
+  for (const card of scroll.querySelectorAll('.talk-thread')) {
+    if (card.dataset.thread === key) {
+      card.scrollIntoView({ block: 'nearest' });
+      state.talkFocusApplied = focus;
+      return;
+    }
+  }
+}
+
+// ---- Decisions ----------------------------------------------------------
+// Two readings of the same record: the score each evaluation produced, in the
+// order the search produced them, and the ledger of descents -- for every hop,
+// who was on the ballot, what each candidate's score was made of, and by how
+// much the winner won.  The page draws the numbers the engine wrote; it does
+// not normalise them again, because `score = q_norm + bonus` is the engine's
+// sentence and a second opinion about it would be a different score.
+
+function decisionsSignature(view) {
+  const pane = refs.paneDecisions;
+  // The width term exists so a resize redraws the chart, and it has to be coarse
+  // enough not to fire on its own output: drawing the ledger can add a scrollbar,
+  // which narrows the pane by twelve pixels and redraws it a second time.  A
+  // 24px bucket caught exactly that; 200px does not.
+  const width = pane ? Math.round(pane.clientWidth / 200) : 0;
+  return [
+    arr(view.evaluationSeries).length,
+    arr(view.descents).length,
+    view.nodes.size,
+    num(view.lastSeq, -1),
+    width,
+    str(state.selected),
+  ].join('~');
+}
+
+function renderDecisions(view) {
+  const pane = refs.paneDecisions;
+  const points = arr(view.evaluationSeries).length;
+  const descents = arr(view.descents).length;
+  const summary = view.hasJournal
+    ? `${points} evaluation${points === 1 ? '' : 's'} \u00b7 ${descents} descent${descents === 1 ? '' : 's'}`
+    : 'no journal';
+  if (!pane) return summary;
+  const signature = decisionsSignature(view);
+  if (pane.dataset.signature === signature) return summary;
+  pane.dataset.signature = signature;
+  pane.replaceChildren();
+
+  if (!view.hasJournal) {
+    pane.appendChild(el('p', 'empty',
+      'This run has no event journal, so neither the evaluations nor the descents were recorded. The tree is the sidecar alone.'));
+    return summary;
+  }
+
+  const intuitions = intuitionDrafts(view);
+  pane.appendChild(scoreChart(view, intuitions));
+  pane.appendChild(descentLedger(view, intuitions));
+  return summary;
+}
+
+function axisText(value) {
+  return Number.isFinite(value) ? value.toFixed(3) : DASH;
+}
+
+function scoreChart(view, intuitions) {
+  const wrap = el('div', 'chart-card');
+  const head = el('div', 'chart-head');
+  head.appendChild(el('h3', 'chart-title', 'own_q \u00b7 one point per evaluation, in the order made'));
+  const legend = el('div', 'chart-legend');
+  const item = (cls, text) => {
+    const box = el('span', 'chart-legend-item');
+    box.appendChild(el('span', `chart-dot ${cls}`));
+    box.appendChild(el('span', null, text));
+    legend.appendChild(box);
+  };
+  item('pt-pass', 'gate passed');
+  item('pt-fail', 'gate failed');
+  item('pt-unused', 'not usable');
+  const best = el('span', 'chart-legend-item');
+  best.appendChild(el('span', 'chart-line'));
+  best.appendChild(el('span', null, 'best so far'));
+  legend.appendChild(best);
+  head.appendChild(legend);
+  wrap.appendChild(head);
+
+  const series = arr(view.evaluationSeries).filter(isObj);
+  const points = series.filter((point) => typeof point.own_q === 'number' && Number.isFinite(point.own_q));
+  if (!points.length) {
+    wrap.appendChild(el('p', 'note', series.length
+      ? 'Every evaluation in view came back without a usable own_q.'
+      : 'No evaluation has been recorded yet.'));
+    return wrap;
+  }
+
+  const width = Math.max(380, Math.round((refs.paneDecisions.clientWidth || 900) - 26));
+  const height = 232;
+  const padLeft = 52;
+  const padRight = 16;
+  const padTop = 14;
+  const padBottom = 30;
+  const plotW = Math.max(width - padLeft - padRight, 10);
+  const plotH = Math.max(height - padTop - padBottom, 10);
+
+  let low = 0;
+  let high = 0;
+  for (const point of points) {
+    low = Math.min(low, point.own_q);
+    high = Math.max(high, point.own_q);
+  }
+  if (low === high) {
+    low -= 0.01;
+    high += 0.01;
+  }
+  const pad = (high - low) * 0.1;
+  const lo = low - pad;
+  const hi = high + pad;
+  const count = series.length;
+  const xAt = (index) => (count === 1
+    ? padLeft + plotW / 2
+    : padLeft + (index / (count - 1)) * plotW);
+  const yAt = (value) => padTop + (1 - (value - lo) / (hi - lo)) * plotH;
+
+  const svg = svgEl('svg', {
+    class: 'score-chart',
+    viewBox: `0 0 ${width} ${height}`,
+    width,
+    height,
+    role: 'img',
+    'aria-label': 'own q by evaluation order',
+  });
+
+  // Frame and the two axis readings.  The grid line at zero is drawn apart from
+  // the frame because zero is the one level a reader compares every point to.
+  svg.appendChild(svgEl('rect', {
+    class: 'chart-frame', x: padLeft, y: padTop, width: plotW, height: plotH,
+  }));
+  if (lo < 0 && hi > 0) {
+    svg.appendChild(svgEl('line', {
+      class: 'chart-zero', x1: padLeft, x2: padLeft + plotW, y1: yAt(0), y2: yAt(0),
+    }));
+  }
+  const label = (x, y, text, anchor) => {
+    const node = svgEl('text', { class: 'chart-tick', x, y, 'text-anchor': anchor || 'end' });
+    node.textContent = text;
+    svg.appendChild(node);
+  };
+  label(padLeft - 6, yAt(high) + 3, axisText(high));
+  label(padLeft - 6, yAt(low) + 3, axisText(low));
+  if (lo < 0 && hi > 0) label(padLeft - 6, yAt(0) + 3, '0');
+  label(padLeft, height - 10, 'first', 'start');
+  label(padLeft + plotW, height - 10, 'latest', 'end');
+
+  // Best so far, as a step: the level only changes when a new evaluation beats
+  // the running maximum, and the step is what makes "the record stood for six
+  // evaluations" visible where a smoothed line would hide it.
+  let running = null;
+  const steps = [];
+  series.forEach((point, index) => {
+    const value = typeof point.own_q === 'number' && Number.isFinite(point.own_q) ? point.own_q : null;
+    if (value === null) return;
+    if (running === null || value > running) running = value;
+    steps.push({ x: xAt(index), y: yAt(running) });
+  });
+  if (steps.length) {
+    let path = `M${steps[0].x.toFixed(2)},${steps[0].y.toFixed(2)}`;
+    for (let i = 1; i < steps.length; i += 1) {
+      path += ` H${steps[i].x.toFixed(2)} V${steps[i].y.toFixed(2)}`;
+    }
+    svg.appendChild(svgEl('path', { class: 'chart-best', d: path }));
+  }
+
+  series.forEach((point, index) => {
+    const value = typeof point.own_q === 'number' && Number.isFinite(point.own_q) ? point.own_q : null;
+    const cls = point.usable === false ? 'pt-unused' : point.gate_passed === true ? 'pt-pass' : 'pt-fail';
+    const x = xAt(index);
+    const y = value === null ? padTop + plotH : yAt(value);
+    const dot = svgEl('circle', { class: `chart-dot ${cls}`, cx: x, cy: y, r: 3.2 });
+    const hit = svgEl('circle', { class: 'chart-hit', cx: x, cy: y, r: 9 });
+    const title = svgEl('title');
+    const branch = branchTitleForNode(view, point.node_id, intuitions);
+    title.textContent = [
+      str(point.node_id, DASH),
+      branch,
+      `own_q ${value === null ? DASH : value.toFixed(4)}`,
+      `credits ${num(point.credits, 0)}`,
+      point.usable === false ? 'not usable' : point.gate_passed === true ? 'gate passed' : 'gate failed',
+    ].join(' \u00b7 ');
+    hit.appendChild(title);
+    svg.appendChild(dot);
+    svg.appendChild(hit);
+  });
+
+  wrap.appendChild(svg);
+  const unmeasured = series.length - points.length;
+  wrap.appendChild(el('p', 'note', unmeasured
+    ? `${points.length} of ${series.length} evaluations produced a reading; ${unmeasured} are drawn on the floor of the plot and marked not usable.`
+    : `${points.length} evaluation${points.length === 1 ? '' : 's'}. The step line is the best own_q seen so far.`));
+  return wrap;
+}
+
+function branchTitleForNode(view, nodeId, intuitions) {
+  const root = branchRootOf(view, nodeId);
+  const intuition = root ? intuitionIdOfNode(view, root) : '';
+  const draft = intuition ? intuitions.get(intuition) : null;
+  if (draft && str(draft.title)) return str(draft.title);
+  return root ? `branch ${root}` : DASH;
+}
+
+function descentLedger(view, intuitions) {
+  const wrap = el('div', 'ledger');
+  const descents = arr(view.descents).slice().sort((a, b) => num(b.lastSeq, -1) - num(a.lastSeq, -1));
+  wrap.appendChild(el('h3', 'ledger-title', `descent ledger \u00b7 ${descents.length}`));
+  if (!descents.length) {
+    wrap.appendChild(el('p', 'note', 'No descent has been recorded yet. A descent is the run of select events that takes the walk from where it stands down to a leaf.'));
+    return wrap;
+  }
+  descents.forEach((descent, index) => wrap.appendChild(descentCard(view, descent, index, intuitions)));
+  return wrap;
+}
+
+function pathToNode(view, node) {
+  const chain = [];
+  let current = node;
+  let guard = 0;
+  while (current && guard < 64) {
+    chain.unshift(current);
+    if (!current.parent) break;
+    current = view.nodes.get(str(current.parent)) || null;
+    guard += 1;
+  }
+  return chain;
+}
+
+function pathButton(view, nodeId, labelText) {
+  const button = el('button', 'path-link', labelText);
+  button.type = 'button';
+  button.title = `select ${nodeId}`;
+  button.addEventListener('click', () => selectNode(nodeId));
+  return button;
+}
+
+function descentCard(view, descent, index, intuitions) {
+  const card = el('article', 'descent');
+  const finalId = str(descent.finalChildId);
+  const finalNode = finalId ? view.nodes.get(finalId) : null;
+  const chain = finalNode ? pathToNode(view, finalNode) : [];
+  const refusedAt = str(descent.refusedAt);
+
+  const head = el('header', 'descent-head');
+  head.appendChild(el('span', 'descent-rank', `#${index + 1}`));
+  const path = el('div', 'descent-path');
+  if (chain.length) {
+    path.appendChild(el('span', 'path-root', view.rootId));
+    for (const node of chain) {
+      if (node.node_id === view.rootId) continue;
+      path.appendChild(el('span', 'path-sep', ARROW));
+      path.appendChild(pathButton(view, node.node_id, node.node_id));
+    }
+  } else if (finalId) {
+    path.appendChild(pathButton(view, finalId, finalId));
+  } else {
+    // Nothing was chosen anywhere in this attempt.  The card still has to say
+    // where the walk was standing when it gave up, so the fork is the path.
+    path.appendChild(el('span', 'path-root', view.rootId));
+    if (refusedAt) {
+      path.appendChild(el('span', 'path-sep', ARROW));
+      path.appendChild(pathButton(view, refusedAt, refusedAt));
+    }
+    path.appendChild(el('span', 'path-sep', ARROW));
+    // "no candidate" is false when the refusal hop printed scored candidates: the
+    // fork had candidates, none of them untried.  The path says the same thing the
+    // paragraph below it says.
+    const refusedHop = arr(descent.hops).length
+      ? arr(descent.hops)[arr(descent.hops).length - 1]
+      : null;
+    const untried = refusedHop
+      ? arr(refusedHop.candidates).filter(isObj).some((candidate) => candidate.terminal !== true)
+      : false;
+    path.appendChild(el('span', 'path-dead', untried ? 'no untried child' : 'no candidate'));
+  }
+  head.appendChild(path);
+  card.appendChild(head);
+
+  const meta = el('div', 'descent-meta');
+  meta.appendChild(el('span', null, `${arr(descent.hops).length} hop${arr(descent.hops).length === 1 ? '' : 's'}`));
+  const ownQ = finalNode ? nodeQ(finalNode) : null;
+  const arrival = refusedAt
+    ? `no reachable sibling under ${refusedAt}`
+    : finalId ? `arrived at ${finalId} \u00b7 own_q ${ownQ === null ? DASH : ownQ.toFixed(4)}` : 'no arrival recorded';
+  meta.appendChild(el('span', refusedAt ? 'descent-final is-refused' : 'descent-final', arrival));
+  // A descent that begins below the root is a backtrack: the walk had already
+  // been down one child of that fork, came back, and tried the next.  Saying
+  // where it restarted is the difference between a coherent attempt and a card
+  // that appears to begin in mid-air.
+  const startParent = str(descent.parentId);
+  if (startParent && startParent !== str(view.rootId)) {
+    meta.appendChild(el('span', 'descent-start', `attempted from ${startParent}`));
+  }
+  const branch = finalId ? branchTitleForNode(view, finalId, intuitions) : DASH;
+  meta.appendChild(el('span', 'descent-branch', branch));
+  card.appendChild(meta);
+
+  const hops = arr(descent.hops).slice().sort((a, b) => hopDepth(a) - hopDepth(b));
+  hops.forEach((hop, hopIndex) => card.appendChild(hopBlock(hop, hopIndex)));
+  return card;
+}
+
+function hopDepth(hop) {
+  const chosen = chosenOf(hop);
+  return chosen ? num(chosen.depth, 0) : 0;
+}
+
+function hopBlock(hop, index) {
+  const block = el('div', 'hop');
+  const head = el('div', 'hop-head');
+  head.appendChild(el('span', 'hop-rank', `hop ${index + 1}`));
+  head.appendChild(el('span', 'hop-parent', `from ${str(hop.parent_id, DASH)}`));
+  head.appendChild(el('span', 'hop-margin', marginText(hop)));
+  if (hop.candidates_truncated === true) head.appendChild(miniChip('candidates truncated', 'status-partial'));
+  block.appendChild(head);
+
+  const candidates = arr(hop.candidates).filter(isObj);
+  const chosen = chosenOf(hop);
+  if (!chosen) {
+    block.appendChild(el('p', 'refusal', refusalText(hop)));
+  }
+  if (!candidates.length) {
+    block.appendChild(el('p', 'note', 'the select event recorded no candidate scores'));
+    return block;
+  }
+  const winnerId = chosen ? str(chosen.child_id) : '';
+  const winnerLabel = chosen ? str(hop.chosen_label) : '';
+  let scale = 1e-9;
+  for (const candidate of candidates) {
+    scale = Math.max(scale, Math.abs(num(candidate.q_norm, 0)), Math.abs(num(candidate.bonus, 0)));
+  }
+
+  const rows = candidates.map((candidate) => {
+    const label = str(candidate.label, str(candidate.child_id));
+    const isWinner = (winnerLabel && label === winnerLabel)
+      || (winnerId && str(candidate.child_id) === winnerId);
+    return {
+      cls: isWinner ? 'is-winner' : 'is-not-taken',
+      cells: [
+        // The full label, not a 30-character cut: an action id is how a candidate
+        // is identified, and the table scrolls sideways anyway.  `title` stays for
+        // the pointer path, but nothing depends on hovering here.
+        { text: isWinner ? `${label} \u2605` : label, title: label },
+        { text: fmtQ(candidate.own_q), numeric: true },
+        { text: fmtQ(candidate.q_norm), numeric: true },
+        { text: fmtQ(candidate.prior), numeric: true },
+        { text: fmtQ(candidate.bonus), numeric: true },
+        { text: fmtQ(candidate.score), numeric: true },
+        { node: scoreBars(candidate, scale) },
+        { text: candidate.terminal === true ? 'yes' : candidate.terminal === false ? 'no' : DASH },
+      ],
+    };
+  });
+  block.appendChild(tableScroll(domTable(
+    [
+      { label: 'candidate' },
+      { label: 'own q', numeric: true },
+      { label: 'q norm', numeric: true },
+      { label: 'prior', numeric: true },
+      { label: 'bonus', numeric: true },
+      { label: 'score', numeric: true },
+      { label: 'q norm / bonus' },
+      { label: 'terminal' },
+    ],
+    rows,
+    'hop-table',
+  )));
+  return block;
+}
+
+function marginText(hop) {
+  // A hop that took nothing has no margin to report.  Saying "only candidate"
+  // there would be a different lie: the fork may have had several candidates
+  // and none of them expandable.
+  if (!chosenOf(hop)) return `no reachable sibling under ${str(hop.parent_id, DASH)}`;
+  const candidates = arr(hop.candidates).filter(isObj);
+  if (candidates.length <= 1) return 'only candidate';
+  const margin = num(hop.margin, null);
+  return margin === null ? `margin ${DASH}` : `won by ${margin.toFixed(3)}`;
+}
+
+// Two bars per candidate: the normalised Q diverging from the centre, and the
+// exploration bonus added beside it.  The pair is what separates "lost on a
+// worse backtest" from "lost on an exploration term it could not catch up on",
+// and the bar is not allowed to say which is bigger than the table's own
+// numbers -- it only shows the shape of a score the engine already wrote.
+function scoreBars(candidate, scale) {
+  const wrap = el('div', 'mini-bars');
+  wrap.appendChild(miniBar(num(candidate.q_norm, null), scale, 'q', 'q norm'));
+  wrap.appendChild(miniBar(num(candidate.bonus, null), scale, 'b', 'bonus'));
+  return wrap;
+}
+
+function miniBar(value, scale, cls, label) {
+  const row = el('div', 'mini-bar');
+  const track = el('span', `mini-track ${cls}`);
+  track.title = `${label} ${value === null ? DASH : value.toFixed(4)}`;
+  const fill = el('span', 'mini-fill');
+  if (value === null) {
+    row.appendChild(track);
+    row.appendChild(el('span', 'mini-v', DASH));
+    return row;
+  }
+  const extent = Math.max(scale, 1e-9);
+  const width = Math.min(Math.abs(value) / extent, 1) * 50;
+  fill.style.width = `${width}%`;
+  if (value >= 0) fill.style.left = '50%';
+  else fill.style.right = '50%';
+  track.appendChild(fill);
+  row.appendChild(track);
+  row.appendChild(el('span', 'mini-v', value.toFixed(3)));
+  return row;
+}
+
+// ---- Branches -----------------------------------------------------------
+// One row per intuition branch, computed from the reduced tree rather than read
+// from a report: the tree is what the page is showing, and a summary that came
+// from a second source could disagree with it.
+
+function branchesSignature(view) {
+  const parts = [view.nodes.size, num(view.lastSeq, -1), str(view.rootId), str(state.selected)];
+  for (const node of view.nodes.values()) {
+    parts.push(node.node_id, node.evaluated === true ? 1 : 0, node.gate_passed === true ? 1 : 0,
+      nodeQ(node) === null ? '' : nodeQ(node).toFixed(6), node.terminal === true ? 1 : 0);
+  }
+  return parts.join('~');
+}
+
+function renderBranches(view) {
+  const pane = refs.paneBranches;
+  const index = buildChildIndex(view.nodes);
+  const root = view.nodes.get(str(view.rootId));
+  let branchIds = [];
+  if (root) {
+    branchIds = (index.get(root.node_id) || []).slice();
+    const named = branchIds.filter((id) => {
+      const node = view.nodes.get(id);
+      return node && (intuitionIdOfNode(view, id) || edgeKindOf(id, node) === 'intuition_root');
+    });
+    if (named.length) branchIds = named;
+  }
+  // Counted before the signature guard so a pane that has nothing new to draw
+  // still answers with the line the header should show.
+  const summary = !root ? 'no tree'
+    : !branchIds.length ? 'no branches'
+      : `${branchIds.length} branch${branchIds.length === 1 ? '' : 'es'}`;
+  if (!pane) return summary;
+  const signature = branchesSignature(view);
+  if (pane.dataset.signature === signature) return summary;
+  pane.dataset.signature = signature;
+  pane.replaceChildren();
+
+  const intuitions = intuitionDrafts(view);
+  if (!root) {
+    pane.appendChild(el('p', 'empty', 'No tree is loaded yet.'));
+    return summary;
+  }
+  if (!branchIds.length) {
+    pane.appendChild(el('p', 'empty', root.node_id === view.rootId && view.nodes.size === 1
+      ? 'The run has not opened a branch yet. Every branch starts as a child of the root.'
+      : 'No branch root could be identified in this tree.'));
+    return summary;
+  }
+
+  const rows = branchIds.map((id) => branchSummary(view, id, index, intuitions));
+  // A branch with a live leaf is open, but "expanding" is a promise only a
+  // running search can keep.  Once the stream has its end event -- or the
+  // status has settled on finished/stopped -- the same leaves are "closed":
+  // still expandable in principle, and not being expanded in this run.
+  const closed = Boolean(view.runEnd)
+    || ['finished', 'stopped'].includes(str(state.status && state.status.state));
+  rows.sort((a, b) => {
+    const av = a.best ? a.best.q : null;
+    const bv = b.best ? b.best.q : null;
+    if (av === null && bv === null) return cmpNodeId(a.branchId, b.branchId);
+    if (av === null) return 1;
+    if (bv === null) return -1;
+    if (bv !== av) return bv - av;
+    return cmpNodeId(a.branchId, b.branchId);
+  });
+
+  const tableRows = rows.map((row, position) => {
+    const cell = el('div', 'branch-cell');
+    const title = el('div', 'branch-title-line');
+    const dot = el('span', `branch-dot b${position % 8}`);
+    dot.textContent = String(position + 1);
+    title.appendChild(dot);
+    title.appendChild(el('span', 'branch-title', row.title || `branch ${row.branchId}`));
+    cell.appendChild(title);
+    const tags = el('div', 'tag-row');
+    for (const tag of arr(row.draft && row.draft.mechanism_tags)) {
+      tags.appendChild(el('span', 'tag-chip', str(tag)));
+    }
+    if (tags.children.length) cell.appendChild(tags);
+
+    return {
+      cls: row.branchId === str(state.selected) ? 'is-selected' : '',
+      cells: [
+        { node: cell },
+        { text: row.branchId },
+        { text: String(row.nodes.length), numeric: true },
+        { text: String(row.leaves.length), numeric: true },
+        { text: row.best ? `${row.best.q.toFixed(4)} (${row.best.node.node_id})` : DASH, numeric: true },
+        { text: `${row.passed} / ${row.evaluated}`, numeric: true },
+        { text: row.credits === null ? DASH : fmtNumber(row.credits), numeric: true },
+        { node: miniChip(row.terminal ? 'terminal' : closed ? 'closed' : 'expanding',
+          row.terminal ? 'status-refused' : closed ? 'status-partial' : 'status-ok') },
+      ],
+    };
+  });
+
+  const body = el('div', 'branch-body');
+  body.appendChild(tableScroll(domTable(
+    [
+      { label: 'branch' }, { label: 'root' }, { label: 'nodes', numeric: true },
+      { label: 'leaves', numeric: true }, { label: 'best own_q', numeric: true },
+      { label: 'gates', numeric: true }, { label: 'credits', numeric: true }, { label: 'status' },
+    ],
+    tableRows,
+    'branch-table',
+  )));
+  body.appendChild(el('p', 'note',
+    'Sorted by best own_q, branches without a reading last. Gates is gate passes over evaluations. Credits is the sum of what the engine charged the branch\u2019s nodes, and a dash means no node in the branch reported a charge.'));
+  pane.appendChild(body);
+  // A row selects the branch root, which is also what the tree's own click does.
+  for (const tr of body.querySelectorAll('tbody tr')) {
+    const id = tr.children[1] ? tr.children[1].textContent : '';
+    if (!id) continue;
+    tr.classList.add('is-clickable');
+    tr.addEventListener('click', () => selectNode(id));
+  }
+  return summary;
+}
+
+function branchSummary(view, branchId, index, intuitions) {
+  const seen = new Set();
+  const stack = [branchId];
+  const nodes = [];
+  while (stack.length) {
+    const id = stack.pop();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const node = view.nodes.get(id);
+    if (!node) continue;
+    nodes.push(node);
+    for (const childId of index.get(id) || []) stack.push(childId);
+  }
+  const leaves = nodes.filter((node) => !(index.get(node.node_id) || []).length);
+  let best = null;
+  for (const node of nodes) {
+    const q = nodeQ(node);
+    if (q === null) continue;
+    if (!best || q > best.q) best = { q, node };
+  }
+  const evaluated = nodes.filter((node) => node.evaluated === true).length;
+  const passed = nodes.filter((node) => node.gate_passed === true).length;
+  const charges = nodes.map((node) => node.credits_charged).filter((value) => typeof value === 'number');
+  const credits = charges.length ? charges.reduce((total, value) => total + value, 0) : null;
+  const intuition = intuitionIdOfNode(view, branchId);
+  const draft = intuition ? intuitions.get(intuition) : null;
+  return {
+    branchId,
+    intuition,
+    draft: draft || null,
+    title: draft && str(draft.title) ? str(draft.title) : '',
+    nodes,
+    leaves,
+    best,
+    evaluated,
+    passed,
+    credits,
+    terminal: leaves.length > 0 && leaves.every((leaf) => leaf.terminal === true),
+  };
+}
+
+// ---- Coverage -----------------------------------------------------------
+// The two cards the page already had.  They answer a different question from
+// the transcript -- which factors the run has touched, and what it spent doing
+// it -- so they keep their renderers and only change address.
+
+function coverageSignature(view) {
+  return [
+    view.nodes.size,
+    arr(view.creditSeries).length,
+    state.events.length,
+    state.view,
+    num(view.lastSeq, -1),
+  ].join('~');
+}
+
+function renderCoverage(view) {
+  const factorBody = refs.factorCoverage;
+  const creditBody = refs.creditFlow;
+  const evaluations = arr(view.creditSeries).length;
+  const summary = `${view.nodes.size} nodes \u00b7 ${evaluations} evaluation${evaluations === 1 ? '' : 's'}`;
+  if (!factorBody || !creditBody) return summary;
+  const signature = coverageSignature(view);
+  if (factorBody.dataset.signature === signature && creditBody.dataset.signature === signature) return summary;
+  factorBody.dataset.signature = signature;
+  creditBody.dataset.signature = signature;
+  renderFactorCoverage(view);
+  renderCreditFlow(view);
+  return summary;
 }
 
 // ---- coverage -----------------------------------------------------------
@@ -2140,71 +4569,6 @@ function renderFactorCoverage(view) {
   }
   if (rows.length > COVERAGE_ROWS) {
     body.appendChild(el('p', 'note', `+ ${rows.length - COVERAGE_ROWS} further factors below.`));
-  }
-}
-
-function actionCoverageRows(view) {
-  const stats = new Map();
-  const touch = (label) => {
-    if (!label) return null;
-    let entry = stats.get(label);
-    if (!entry) {
-      entry = { label, offered: 0, taken: 0 };
-      stats.set(label, entry);
-    }
-    return entry;
-  };
-  for (const event of view.expandByNode.values()) {
-    for (const action of arr(event.offered).filter(isObj)) {
-      const entry = touch(str(action.label));
-      if (entry) entry.offered += 1;
-    }
-    const taken = isObj(event.taken) ? str(event.taken.label) : str(event.chosen_label);
-    const entry = touch(taken);
-    if (entry) entry.taken += 1;
-  }
-  return [...stats.values()].sort((a, b) => (b.offered - a.offered) || cmpNodeId(a.label, b.label));
-}
-
-function renderActionCoverage(view) {
-  const body = refs.actionCoverage;
-  body.replaceChildren();
-  if (!view.hasJournal) {
-    body.appendChild(el('p', 'note',
-      'This run has no event journal, so the actions offered and taken were never recorded.'));
-    return;
-  }
-  const rows = actionCoverageRows(view);
-  if (!rows.length) {
-    body.appendChild(el('p', 'note', 'No action has been offered yet.'));
-    return;
-  }
-  const defects = rows.filter((row) => row.taken === 0 && row.offered >= NEVER_TAKEN_THRESHOLD);
-  body.appendChild(el('p', 'note',
-    `${rows.length} distinct actions \u2014 ${defects.length} offered repeatedly and never taken.`));
-  const max = Math.max(...rows.map((row) => row.offered), 1);
-  for (const row of rows.slice(0, COVERAGE_ROWS)) {
-    const entry = barRow(
-      row.label,
-      row.offered / max,
-      `${row.offered} offered \u00b7 ${row.taken} taken`,
-      row.taken === 0 ? 'is-defect' : '',
-      row.taken === 0 && row.offered >= NEVER_TAKEN_THRESHOLD ? 'never taken' : '',
-    );
-    if (row.taken > 0) {
-      const track = entry.children[1];
-      const takenFill = el('span', 'bar-fill taken');
-      takenFill.style.position = 'absolute';
-      takenFill.style.left = '0';
-      takenFill.style.top = '0';
-      takenFill.style.height = '100%';
-      takenFill.style.width = `${clamp(row.taken / max, 0, 1) * 100}%`;
-      track.appendChild(takenFill);
-    }
-    body.appendChild(entry);
-  }
-  if (rows.length > COVERAGE_ROWS) {
-    body.appendChild(el('p', 'note', `+ ${rows.length - COVERAGE_ROWS} further actions below.`));
   }
 }
 
@@ -2453,6 +4817,12 @@ function wireControls() {
     if (value && value !== state.runId) selectRun(value);
   });
 
+  // The four readings share one panel; the tab is the only control, and the
+  // choice lives in `state.tab` so a poll cannot lose it.
+  for (const button of document.querySelectorAll('.tab')) {
+    button.addEventListener('click', () => setTab(button.dataset.tab));
+  }
+
   // Fit is also how the frame comes back once the operator has taken it: the
   // button says "frame the tree again", which is a statement that the frame
   // belongs to the page rather than to them until the next pan or zoom.
@@ -2497,10 +4867,14 @@ function wireControls() {
 
   wireCanvas();
 
-  // The same containment for the two nested scrollers below the stage.  The tree
+  // The same containment for the nested scrollers below the stage.  The tree
   // needs no entry: its handler already prevents the default on every wheel event,
   // because there the wheel means zoom rather than scroll.
   containWheel(refs.detailPanel);
+  containWheel(refs.talkScroll);
+  containWheel(refs.paneDecisions);
+  containWheel(refs.paneBranches);
+  containWheel(refs.paneCoverage);
   for (const card of document.querySelectorAll('.card-body')) containWheel(card);
 }
 

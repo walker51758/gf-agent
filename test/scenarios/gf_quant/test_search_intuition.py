@@ -330,7 +330,50 @@ def test_rewrite_prompt_names_the_slots_and_the_taken_mechanisms() -> None:
     assert "恰好 1 条" in prompt
 
 
+def test_rewrite_prompt_restates_the_direction_enum() -> None:
+    """The field list alone was not enough: four rewrites named their trade there.
+
+    ``direction`` is checked against a closed set, and the rewrite prompt used to
+    name the field without saying what it may hold.  Every answer came back with a
+    whole instruction in it ("做空（或低配）…"), the parser refused all four, and
+    the slots disappeared.  The generation prompt always spelled the set out;
+    this asserts the rewrite prompt does too, value by value.
+    """
+
+    (draft,) = parse_intuitions(json.dumps([_draft(0)], ensure_ascii=False))
+    prompt = rewrite_prompt(
+        rejected=[(0, draft)],
+        families=MECHANISM_FAMILIES,
+        history=(),
+        data_families=(),
+        taken=(),
+    )
+    for direction in ("long_short", "long_only", "short_only", "long_high", "long_low"):
+        assert direction in prompt, f"the rewrite prompt does not name {direction}"
+    assert "direction 取" in prompt
+
+
 def test_agent_rewrite_returns_nothing_on_a_bad_response() -> None:
     (draft,) = parse_intuitions(json.dumps([_draft(0)], ensure_ascii=False))
     backend = _Scripted(["not json"])
-    assert IntuitionAgent(backend=backend).rewrite([(1, draft)]) == ()
+    agent = IntuitionAgent(backend=backend)
+    assert agent.rewrite([(1, draft)]) == ()
+    # The empty tuple is the decision and it does not change.  The sentence is
+    # kept beside it, because a slot that vanishes without one is a round nobody
+    # can diagnose from its own log.
+    assert draft.intuition_id in agent.rewrite_errors
+    assert "IntuitionFormatError" in agent.rewrite_errors[draft.intuition_id]
+    assert "JSON" in agent.rewrite_errors[draft.intuition_id]
+
+
+def test_a_recovered_rewrite_leaves_no_error_behind() -> None:
+    """The record is per call: a slot that worked on the second try is not blamed."""
+
+    (draft,) = parse_intuitions(json.dumps([_draft(0)], ensure_ascii=False))
+    agent = IntuitionAgent(backend=_Scripted(["not json"]))
+    assert agent.rewrite([(0, draft)]) == ()
+    assert draft.intuition_id in agent.rewrite_errors
+
+    agent.client = type("_Ok", (), {"create": staticmethod(lambda **_kwargs: json.dumps([_draft(1)], ensure_ascii=False))})()
+    assert agent.rewrite([(0, draft)])
+    assert draft.intuition_id not in agent.rewrite_errors

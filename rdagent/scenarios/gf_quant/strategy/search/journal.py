@@ -30,6 +30,14 @@ per new node and one ``evaluate`` per credit spent.  A full-size run emits a few
 hundred events.  The long lists inside an event -- the offered actions, the
 scored candidates -- are capped, and a cap that bites is marked rather than
 silently applied.
+
+The one stream that is bounded by the agents rather than by the credits is
+``agent``: one line per turn spoken, from five drafts at the top of a round to
+one refusal at the bottom of an expansion.  It exists because the other events
+carry outcomes and not reasons -- a child arrives with a configuration, and the
+sentence that asked for it is nowhere else in the file.  Those lines are written
+as they are produced rather than at the end of the step, so a round that takes
+ten minutes shows its progress instead of a silence.
 """
 
 from __future__ import annotations
@@ -59,6 +67,12 @@ EVENT_RUN_END = "run_end"
 # it produced rather than folded into the first ``expand`` line.
 EVENT_CRITIQUE = "critique"
 EVENT_PROPOSAL = "proposal"
+# One agent's turn.  Every other event says what the loop *did*; this one says
+# what was said before it did it.  A reader explaining a child needs both, and
+# the ordering carries the argument: the critique that asked for an edit is
+# written before the agent that answered it, and both before the ``expand`` line
+# that materialised the answer.
+EVENT_AGENT = "agent"
 
 EVENT_NAMES = (
     EVENT_RUN_START,
@@ -71,7 +85,42 @@ EVENT_NAMES = (
     EVENT_RUN_END,
     EVENT_CRITIQUE,
     EVENT_PROPOSAL,
+    EVENT_AGENT,
 )
+
+# Who is speaking.  Closed set: the viewer colours a card by it and a typo would
+# render as an unknown voice rather than fail, so the names live here and the
+# source imports them instead of spelling them at each call site.
+AGENT_INTUITION = "intuition"
+AGENT_NOVELTY = "novelty"
+AGENT_FACTOR = "factor"
+AGENT_STRATEGY = "strategy"
+
+# What the turn is doing.  ``draft``/``judge``/``rewrite`` belong to the round,
+# ``propose``/``screen``/``repair`` to the factor channel, ``design`` to the
+# strategy channel, and ``refuse`` marks a candidate that did not survive -- the
+# one phase that is about a proposal being turned down rather than made.
+PHASE_DRAFT = "draft"
+PHASE_JUDGE = "judge"
+PHASE_REWRITE = "rewrite"
+PHASE_PROPOSE = "propose"
+PHASE_SCREEN = "screen"
+PHASE_REPAIR = "repair"
+PHASE_DESIGN = "design"
+PHASE_REFUSE = "refuse"
+
+# How the turn went.  ``partial`` is the one that earns its place: a batch that
+# came back short, or a set that lost a member, is neither a success nor a
+# failure, and folding it into either would hide the shortfall.
+AGENT_OK = "ok"
+AGENT_PARTIAL = "partial"
+AGENT_REFUSED = "refused"
+AGENT_ERROR = "error"
+
+# The thread a whole round speaks on.  Per-intuition and per-node threads are
+# built by the two helpers below rather than formatted at each call site, so
+# "which thread does this line belong to" has one answer per origin.
+THREAD_ROUND = "round"
 
 # How many offered actions / scored candidates one event may carry.  A node
 # offering a hundred actions is not a shape this search produces today (the
@@ -91,6 +140,10 @@ SKIP_TERMINAL = "terminal"
 # nothing to give.  The node itself stays in the tree and its children stay
 # reachable; what is withdrawn is the batch request.
 SKIP_WIDEN_REFUSED = "widen_refused"
+# A duplicated intuition whose rewrite came back unusable.  The slot is dropped
+# either way; the line exists so the drop names its cause instead of leaving four
+# blanks in the transcript.  ``error`` carries the validation sentence verbatim.
+SKIP_REWRITE_NO_DRAFT = "rewrite_no_draft"
 
 # What one row of a ``select`` event's ``candidates`` list is.  A *child* is a
 # configuration competing to be descended into; a *widen* row is the same node
@@ -139,6 +192,61 @@ def critique_payload(
         "issues": list(critique.get("issues") or ()),
         "reading_rule": critique.get("reading_rule"),
         "offered": int(offered),
+    }
+
+
+def intuition_thread(intuition_id: str) -> str:
+    """The thread key of one intuition's chain: draft, rewrite, root programme.
+
+    The chain outlives the round -- it starts at the generated draft and ends at
+    the node the draft became -- so the thread is named after the idea rather
+    than after the step that is speaking.
+    """
+
+    return f"int:{intuition_id}"
+
+
+def node_thread(node_id: str) -> str:
+    """The thread key of one expansion: the critique and the agents it asked."""
+
+    return f"node:{node_id}"
+
+
+def agent_payload(
+    *,
+    agent: str,
+    phase: str,
+    thread: str,
+    title: str,
+    payload: Mapping[str, Any] | None = None,
+    status: str = AGENT_OK,
+    intuition_id: str | None = None,
+    node_id: str | None = None,
+) -> dict[str, Any]:
+    """The fields one ``agent`` event carries.
+
+    Defined once and used by both writers -- :meth:`EventJournal.emit_agent` and
+    the proposal source that streams its own turns -- so the two can never
+    disagree about the shape a reader sees.  ``payload`` is copied rather than
+    referenced: a queue that outlives the call must not see the producer mutate
+    what it handed over.
+
+    ``intuition_id`` and ``node_id`` travel on the event, not only inside
+    ``payload``, because they are the two ways back into the tree and a viewer
+    follows them without opening the body.  At least one is always set; the
+    round's own turns are the exception, and they are grouped by ``thread``
+    instead.
+    """
+
+    return {
+        "agent": agent,
+        "phase": phase,
+        "thread": thread,
+        "intuition_id": intuition_id,
+        "node_id": node_id,
+        "title": title,
+        "status": status,
+        "payload": dict(payload or {}),
     }
 
 
@@ -304,6 +412,41 @@ class EventJournal:
             refusals_truncated=len(refusals) > len(clipped),
         )
 
+    def emit_agent(
+        self,
+        *,
+        agent: str,
+        phase: str,
+        thread: str,
+        title: str,
+        payload: Mapping[str, Any] | None = None,
+        status: str = AGENT_OK,
+        intuition_id: str | None = None,
+        node_id: str | None = None,
+    ) -> int:
+        """One agent's turn, as it was spoken.
+
+        ``title`` is the one-line summary the timeline shows; the untruncated
+        content is in ``payload``.  Nothing here is capped -- unlike the offered
+        action list, an agent's answer is short by construction (one batch of
+        drafts, one screen, one design), and a cap that silently clipped a
+        factor's expression would be worse than a long line.
+        """
+
+        return self.emit(
+            EVENT_AGENT,
+            **agent_payload(
+                agent=agent,
+                phase=phase,
+                thread=thread,
+                title=title,
+                payload=payload,
+                status=status,
+                intuition_id=intuition_id,
+                node_id=node_id,
+            ),
+        )
+
     def close(self) -> None:
         if not self.closed:
             self._handle.close()
@@ -339,6 +482,9 @@ class NullJournal:
         return -1
 
     def emit_proposal(self, **_kwargs: Any) -> int:
+        return -1
+
+    def emit_agent(self, **_kwargs: Any) -> int:
         return -1
 
     def close(self) -> None:
