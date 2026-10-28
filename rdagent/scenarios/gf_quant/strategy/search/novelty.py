@@ -980,6 +980,15 @@ class _SlotDialogue:
     original_title: str
     rounds: list[dict[str, str]] = field(default_factory=list)
     truncated_rounds: int = 0
+    #: 某一轮重写没产出可用草稿时，槽位到此为止：记下是第几次、原始原因。
+    #: 没有这两项，「已经改过两次、第三次断掉」的槽位在 journal 里只剩一个
+    #: ``dropped=True``，读的人分不清是五次都判重还是中途断了。
+    break_error: str = ""
+    break_attempt: int = 0
+
+    def record_break(self, turn: RewriteTurn, *, attempt: int) -> None:
+        self.break_error = str(getattr(turn, "error", "") or "")
+        self.break_attempt = int(attempt)
 
     def record_intuition(self, turn: RewriteTurn, draft: Intuition) -> None:
         self.rounds.append(
@@ -1015,6 +1024,10 @@ class _SlotDialogue:
             "title": self.original_title,
             "rounds": len(self.rounds),
             "truncated_rounds": self.truncated_rounds,
+            # 空串表示这个槽位是「五次都判重」而不是「中途断了」；两者在报告里
+            # 都显示 dropped，只有这两项能把它们分开。
+            "break_error": self.break_error,
+            "break_attempt": self.break_attempt,
             "turns": [dict(record) for record in self.rounds],
         }
 
@@ -1457,18 +1470,25 @@ class NoveltyAgent:
         previous = judged
         also: list[Intuition] = [judged]
         failed: list[Intuition] = []
-        for _attempt in range(1, self.rewrite_attempts + 1):
+        seen_ids = {judged.intuition_id}
+        for attempt in range(1, self.rewrite_attempts + 1):
             turn = self._rewrite_once(
                 previous,
                 former_messages=dialogue.messages("intuition", limit=self.context_message_limit),
+                seen_ids=seen_ids,
             )
-            if turn is None:
+            if not turn.drafts:
                 # No usable draft came back: the slot ends here.  Asking again
                 # would spend a call on a request the previous one could not
-                # answer, and there is nothing to judge.
+                # answer, and there is nothing to judge.  The reason stays on the
+                # dialogue so the journal can say why this slot stopped: without
+                # it, a slot that had rewritten twice and then broke looks the
+                # same as one that spent all five attempts and lost.
+                dialogue.record_break(turn, attempt=attempt)
                 break
             rewritten = turn.drafts[0]
             rewritten_titles.append(rewritten.title)
+            seen_ids.add(rewritten.intuition_id)
             dialogue.record_intuition(turn, rewritten)
             transcript: dict[str, Any] = {}
             second = self.judge(
@@ -1520,15 +1540,24 @@ class NoveltyAgent:
         previous: Intuition,
         *,
         former_messages: Sequence[Mapping[str, str]] | None = None,
-    ) -> RewriteTurn | None:
+        seen_ids: Iterable[str] = (),
+    ) -> RewriteTurn:
         """One rewrite call, normalised to a :class:`RewriteTurn`.
 
         ``regenerate`` may be :meth:`intuition.IntuitionAgent.rewrite` (which
         returns a :class:`~.intuition.RewriteTurn`), a plain callable returning
         one draft, or a scripted stand-in returning a tuple.  All three are
-        accepted so a test can hand back a bare :class:`Intuition`; what is not
-        accepted is a draft with the same id as the one it replaces -- that is
-        the same idea, and judging it would spend a call to learn nothing.
+        accepted so a test can hand back a bare :class:`Intuition`.
+
+        A turn with no drafts **is** the failure case, and it carries the reason:
+        the parser's own sentence when the model answered something unusable, and
+        a fixed sentence when there was nothing to parse.  Returning a bare
+        ``None`` used to lose it, and a slot that broke after two good rewrites
+        left nothing in the journal but ``dropped=True``.
+
+        ``seen_ids`` is every id this slot has already produced, the original
+        included.  A draft repeating any of them is the same idea coming back,
+        and judging it would spend a call to learn nothing.
         """
 
         try:
@@ -1536,10 +1565,10 @@ class NoveltyAgent:
                 candidate = self.regenerate(previous, former_messages=list(former_messages))
             else:
                 candidate = self.regenerate(previous)
-        except Exception:  # noqa: BLE001 - a failed rewrite costs the slot, not the round
-            return None
+        except Exception as exc:  # noqa: BLE001 - a failed rewrite costs the slot, not the round
+            return RewriteTurn(error=f"the rewrite call raised {type(exc).__name__}: {exc}")
         if candidate is None:
-            return None
+            return RewriteTurn(error="the rewrite returned nothing")
         if isinstance(candidate, RewriteTurn):
             turn = candidate
         elif isinstance(candidate, (list, tuple)):
@@ -1547,20 +1576,39 @@ class NoveltyAgent:
         elif isinstance(candidate, Intuition):
             turn = RewriteTurn(drafts=(candidate,))
         else:
-            return None
+            return RewriteTurn(error=f"the rewrite returned a {type(candidate).__name__}, not a draft")
         drafts = tuple(item for item in turn.drafts if isinstance(item, Intuition))
         if not drafts:
-            return None
+            return RewriteTurn(
+                prompt=turn.prompt,
+                response=turn.response,
+                error=turn.error or "the rewrite returned no usable draft",
+            )
         draft = drafts[0]
         try:
             # The rewrite must still pass the structural gate; a regeneration
             # that returns a malformed Intuition object is treated as none.
             if not isinstance(draft.title, str) or not draft.mechanism_tags:
-                return None
+                return RewriteTurn(
+                    prompt=turn.prompt,
+                    response=turn.response,
+                    error="the rewrite dropped a required field (title or mechanism_tags)",
+                )
         except Exception:  # noqa: BLE001 - defensive: a broken candidate is a dropped slot
-            return None
-        if draft.intuition_id == previous.intuition_id:
-            return None
+            return RewriteTurn(
+                prompt=turn.prompt,
+                response=turn.response,
+                error="the rewrite returned a draft that cannot be read",
+            )
+        if draft.intuition_id in seen_ids or draft.intuition_id == previous.intuition_id:
+            return RewriteTurn(
+                prompt=turn.prompt,
+                response=turn.response,
+                error=(
+                    "the rewrite repeated an earlier draft of this slot "
+                    f"(intuition_id={draft.intuition_id}); judging it again would learn nothing"
+                ),
+            )
         return RewriteTurn(drafts=(draft,), prompt=turn.prompt, response=turn.response, error=turn.error)
 
     def _persist(self, survivors: Sequence[Intuition]) -> dict[str, str]:

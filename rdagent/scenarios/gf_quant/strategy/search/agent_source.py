@@ -580,36 +580,49 @@ class AgentProposalSource:
                 dialogue=contexts.get(original_id),
                 include_turns=last_pair.get(original_id) == index,
             )
-        # A duplicate whose rewrite produced no draft has no second turn to
-        # record, so its drop is the turn: the tab still has to show that the
-        # slot ended here rather than that the agent said nothing.
+        # A slot whose rewrite produced no draft has no second turn to record for
+        # that attempt, so its break is a line of its own.  The last rewrite event
+        # still says ``dropped``; this line says why, and it is written for every
+        # broken slot -- including the ones that had already rewritten
+        # successfully.  A slot that stops after two good attempts is otherwise
+        # indistinguishable from one that spent all five and lost.
         rewritten_from = {str(getattr(original, "intuition_id", "")) for original, _ in rewrites}
         rewritten_ids = {str(getattr(rewritten, "intuition_id", "")) for _, rewritten in rewrites}
         for slot, row in enumerate(judged):
             if row["verdict"] != VERDICT_DUPLICATE:
                 continue
-            if row["intuition_id"] in rewritten_from or row["intuition_id"] in rewritten_ids:
+            context = contexts.get(row["intuition_id"]) or {}
+            broke = str(context.get("break_error") or "")
+            never_rewritten = row["intuition_id"] not in rewritten_from and row["intuition_id"] not in rewritten_ids
+            if never_rewritten:
+                # The tab still has to show that the slot ended here rather than
+                # that the agent said nothing.
+                self._say(
+                    _Origin(
+                        thread=intuition_thread(row["intuition_id"]),
+                        intuition_id=row["intuition_id"] or None,
+                    ),
+                    agent=AGENT_NOVELTY,
+                    phase=PHASE_REFUSE,
+                    title=f'dropped "{_clip(row["title"])}": the rewrite produced no draft',
+                    payload={
+                        "original": {"intuition_id": row["intuition_id"], "title": row["title"]},
+                        "reason": row["reason"],
+                        "dropped": True,
+                    },
+                    status=AGENT_REFUSED,
+                )
+            elif not broke:
+                # Five attempts, every one judged duplicate: nothing broke, and
+                # the slot's last rewrite turn already carries ``dropped``.
                 continue
-            self._say(
-                _Origin(
-                    thread=intuition_thread(row["intuition_id"]),
-                    intuition_id=row["intuition_id"] or None,
-                ),
-                agent=AGENT_NOVELTY,
-                phase=PHASE_REFUSE,
-                title=f'dropped "{_clip(row["title"])}": the rewrite produced no draft',
-                payload={
-                    "original": {"intuition_id": row["intuition_id"], "title": row["title"]},
-                    "reason": row["reason"],
-                    "dropped": True,
-                },
-                status=AGENT_REFUSED,
-            )
-            # The refuse turn says *that* the slot died; this line says *why*.
-            # The intake's own sentence about the failed call is the only place
-            # the validation error survives, and a round that drops four slots
-            # without it cannot be diagnosed from its own journal -- which is
-            # exactly what happened on the first five-credit run.
+            # The refuse turn says *that* a slot with no rewrite at all died;
+            # this line says *why* it died, for that slot and for the one that
+            # broke after a few good rounds.  The intake's own sentence about the
+            # failed call is the only place the parser's or the check's wording
+            # survives, and a round that drops four slots without it cannot be
+            # diagnosed from its own journal -- which is exactly what happened on
+            # the first five-credit run.
             self._post(
                 EVENT_SKIP,
                 {
@@ -622,7 +635,12 @@ class AgentProposalSource:
                     "slot": slot,
                     "intuition_id": row["intuition_id"],
                     "title": row["title"],
-                    "error": self._rewrite_error(row["intuition_id"]),
+                    "error": broke or self._rewrite_error(row["intuition_id"]),
+                    # How many rounds did get through, and which attempt broke:
+                    # "two rounds, stopped on the third" is the sentence the
+                    # report and the reader were missing.
+                    "rounds": int(context.get("rounds") or 0),
+                    "failed_on_attempt": int(context.get("break_attempt") or 0),
                 },
             )
 

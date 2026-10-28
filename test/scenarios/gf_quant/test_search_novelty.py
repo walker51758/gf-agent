@@ -775,6 +775,42 @@ def test_five_refusals_drop_the_slot_and_count_one(tmp_path) -> None:
     memory.close()
 
 
+def test_a_repeated_draft_ends_the_slot_and_says_where(tmp_path) -> None:
+    """The first real shape: attempt 3 came back as attempt 1 again.
+
+    Two attempts were judged duplicate; the third repeated the first one's text,
+    so its id was already this slot's and there was nothing new to judge.  The
+    dialogue has to carry which attempt broke and why -- the journal line and the
+    report are both built from it, and a bare ``dropped`` cannot tell this apart
+    from a slot that spent all five attempts and lost.
+    """
+
+    memory = _memory(tmp_path)
+    drafts = _drafts(1)
+    redirects = _rewrites(3)
+    judge = _Judge(
+        [
+            _judge_json([(drafts[0].intuition_id, "duplicate")]),
+            _judge_json([(redirects[0].intuition_id, "duplicate")]),
+            _judge_json([(redirects[1].intuition_id, "duplicate")]),
+        ]
+    )
+    queue = [redirects[0], redirects[1], redirects[0]]
+
+    def regenerate(draft: Intuition, **_: object) -> Intuition:
+        return queue.pop(0)
+
+    outcome = _agent(memory, judge, regenerate).ensure_novel(drafts)
+    assert outcome.dropped_slots == 1
+    assert len(outcome.rewrites) == 2, "the third attempt was refused before it was judged"
+    (context,) = outcome.dialogue_contexts
+    assert context["rounds"] == 2
+    assert context["break_attempt"] == 3
+    assert "repeated an earlier draft" in context["break_error"]
+    assert redirects[0].intuition_id in context["break_error"]
+    memory.close()
+
+
 def test_a_third_attempt_that_passes_is_kept_and_the_earlier_ones_recorded(tmp_path) -> None:
     memory = _memory(tmp_path)
     drafts = _drafts(1)

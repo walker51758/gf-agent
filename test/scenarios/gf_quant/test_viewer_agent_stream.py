@@ -887,15 +887,18 @@ def test_a_duplicate_whose_rewrite_produced_nothing_is_a_refusal(tmp_path: Path)
     assert not [event for event in events if event["phase"] == PHASE_REWRITE]
 
     # The drop also lands in the skip stream, so it is visible to a reader that
-    # is not following the novelty thread.  ``error`` is empty here because the
-    # rewrite was a stand-in with no sentence to give; the line itself must still
-    # exist, or a dropped slot is one more blank.
+    # is not following the novelty thread.  ``error`` names the failure even when
+    # the stand-in had no sentence to give: "the rewrite returned nothing" is the
+    # intake's own account of a call that produced nothing, and a blank here is
+    # what made a broken slot unreadable.
     skips = [payload for name, payload in drained if name == EVENT_SKIP]
     assert len(skips) == 1
     assert skips[0]["reason"] == SKIP_REWRITE_NO_DRAFT
     assert skips[0]["node_id"] == ""
     assert skips[0]["intuition_id"] == duplicate.intuition_id
-    assert skips[0]["error"] == ""
+    assert skips[0]["error"] == "the rewrite returned nothing"
+    assert skips[0]["rounds"] == 0
+    assert skips[0]["failed_on_attempt"] == 1
 
 
 class _BadRewriteBackend(ScriptedBackend):
@@ -940,6 +943,128 @@ def test_a_dropped_slot_names_the_rule_its_rewrite_broke(tmp_path: Path) -> None
     assert line["slot"] == 1
     assert "direction" in line["error"]
     assert "做空" in line["error"]
+
+
+class _StubbornJudgeBackend(ScriptedBackend):
+    """The batch's last draft is a duplicate, and every later judgement is too."""
+
+    @staticmethod
+    def _judgement(prompt: str) -> str:
+        ids = [
+            line.split("id=")[1].split("）")[0]
+            for line in prompt.splitlines()
+            if "草稿 " in line and "id=" in line
+        ]
+        return json.dumps(
+            [
+                {
+                    "intuition_id": intuition_id,
+                    "verdict": "duplicate" if len(ids) == 1 or position == len(ids) - 1 else "novel",
+                    "nearest_id": "",
+                    "reason": "与库内某条同机制",
+                    "steer": "换一个机制",
+                }
+                for position, intuition_id in enumerate(ids)
+            ],
+            ensure_ascii=False,
+        )
+
+
+class _ScriptedRewrites(_StubbornJudgeBackend):
+    """Rewrite answers served in order; repeating a payload repeats its id."""
+
+    def __init__(self, payloads: Sequence[dict[str, Any]]) -> None:
+        super().__init__()
+        self.payloads = list(payloads)
+        self.rewrites = 0
+
+    def build_messages_and_create_chat_completion(self, *, user_prompt: str, **kwargs: Any) -> str:
+        if "各重写一条直觉" in user_prompt:
+            self.calls.append("rewrite")
+            self.prompts["rewrite"] = user_prompt
+            payload = self.payloads[min(self.rewrites, len(self.payloads) - 1)]
+            self.rewrites += 1
+            return json.dumps([payload], ensure_ascii=False)
+        return super().build_messages_and_create_chat_completion(user_prompt=user_prompt, **kwargs)
+
+
+def _wire_real_rewrite(source: Any) -> None:
+    """Point the novelty agent at the real intake, history and all."""
+
+    source.novelty_agent.regenerate = lambda draft, *, former_messages=None: source.intuition_agent.rewrite(
+        [(0, draft)], former_messages=former_messages
+    )
+
+
+def _only_skip(source: Any) -> dict[str, Any]:
+    skips = [payload for name, payload in source.drain_events() if name == EVENT_SKIP]
+    assert len(skips) == 1, "one broken slot, one line"
+    return skips[0]
+
+
+def test_a_slot_that_breaks_after_good_rewrites_says_which_attempt(tmp_path: Path) -> None:
+    """The first real shape: the last attempt came back as the first draft again.
+
+    Two rewrites were judged duplicate and written down; the third repeated the
+    first one verbatim, so its id was already this slot's and there was nothing
+    new to judge.  The slot ended there.  Without its own line this reads exactly
+    like a slot that spent five attempts and lost.
+    """
+
+    first = _draft(11, ["capex_cycle", "info_diffusion"])
+    second = _draft(12, ["inventory_cycle", "earnings_quality"])
+    backend = _ScriptedRewrites([first, second, first])
+    source = _source(tmp_path, backend=backend)
+    _wire_real_rewrite(source)
+
+    source.produce_round()
+    drained = list(source.drain_events())
+    rewrites = [
+        payload
+        for name, payload in drained
+        if name == EVENT_AGENT and payload["phase"] == PHASE_REWRITE
+    ]
+    assert len(rewrites) == 2, "two rounds got through before the break"
+    original_id = rewrites[0]["payload"]["original"]["intuition_id"]
+
+    skips = [payload for name, payload in drained if name == EVENT_SKIP]
+    assert len(skips) == 1, "one broken slot, one line"
+    line = skips[0]
+    assert line["reason"] == SKIP_REWRITE_NO_DRAFT
+    assert line["intuition_id"] == original_id
+    assert line["rounds"] == 2
+    assert line["failed_on_attempt"] == 3
+    assert "repeated an earlier draft" in line["error"]
+    assert original_id not in line["error"], "the repeated id is the rewritten one, not the slot's"
+
+
+def test_a_slot_that_breaks_on_a_parser_refusal_names_the_rule(tmp_path: Path) -> None:
+    """The second real shape: the third rewrite carried five mechanism tags.
+
+    The rule is two to four.  The parser's own sentence is the only thing that
+    says so, and it has to reach the line even though the two earlier attempts
+    had already been rewritten successfully.
+    """
+
+    first = _draft(11, ["capex_cycle", "info_diffusion"])
+    second = _draft(12, ["inventory_cycle", "earnings_quality"])
+    too_many = _draft(
+        13,
+        ["liquidity", "capex_cycle", "inventory_cycle", "earnings_quality", "info_diffusion"],
+    )
+    backend = _ScriptedRewrites([first, second, too_many])
+    source = _source(tmp_path, backend=backend)
+    _wire_real_rewrite(source)
+
+    source.produce_round()
+
+    line = _only_skip(source)
+    assert line["reason"] == SKIP_REWRITE_NO_DRAFT
+    assert line["rounds"] == 2
+    assert line["failed_on_attempt"] == 3
+    assert "IntuitionFormatError" in line["error"]
+    assert "mechanism tags" in line["error"]
+    assert "expected 2-4" in line["error"]
 
 
 def test_a_refused_candidate_is_recorded_with_its_reason(tmp_path: Path) -> None:
