@@ -25,13 +25,22 @@ completion -- Python cannot kill it -- so a timed-out call still reaches the
 model and still costs whatever the vendor charges.  What the timeout buys is
 that the round stops waiting and can record the failure instead of hanging.
 
-**Prompt cache.** Within one round, the same prompt (system, user and every
-sampling parameter) resolves to the same reply without a second call.  The key
-is a hash of those inputs, so the cache never stores prompt text -- only the
-digest, the sampling parameters and the reply.  The cache lives in a JSONL file
-under the round's own work directory and its name carries the round's token, so
-a continuation does not read the previous round's entries: the plan asks for
+**Prompt cache.** Within one round, the same prompt (system, user, every
+sampling parameter and the conversation history) resolves to the same reply
+without a second call.  The key is a hash of those inputs, so the cache never
+stores prompt text -- only the digest, the sampling parameters and the reply.
+The history is part of the key because the redirect dialogue sends the same
+prompt text with a longer history each round: without it, round three would be
+answered with round one's text.  The cache lives in a JSONL file under the
+round's own work directory and its name carries the round's token, so a
+continuation does not read the previous round's entries: the plan asks for
 reuse 「同一提示词」, and two rounds are two experiments.
+
+**The bypass.** Plan 7a takes the novelty gate (and the rewrites it triggers)
+out of the call ceiling: dedup is a per-round prerequisite, not part of the
+search.  ``create_uncounted`` / ``build_messages_and_create_chat_completion_uncounted``
+are that channel.  They still apply the timeout and the cache, and they are
+counted separately in ``uncounted_calls`` -- the bypass is named, not silent.
 
 Nothing here is a runtime switch.  The three numbers are constructor arguments
 with the plan's defaults, and the search wires the guard once, around the one
@@ -110,13 +119,46 @@ def _sampling_params(**values: Any) -> dict[str, Any]:
     return {key: value for key, value in values.items() if value is not None}
 
 
-def prompt_digest(system_prompt: str, user_prompt: str, params: Mapping[str, Any]) -> str:
+def _normalised_history(former_messages: object) -> list[dict[str, str]]:
+    """The history as a cache-key-safe value: role and content, nothing else.
+
+    Anything malformed is dropped rather than raising: this runs while building
+    a cache key, and a key must never be the reason a call fails.  Dropping a
+    malformed entry can only make two different histories hash the same, and a
+    backend would have refused those entries anyway.
+    """
+
+    if not former_messages:
+        return []
+    normalised: list[dict[str, str]] = []
+    for message in former_messages:
+        if isinstance(message, Mapping):
+            role = message.get("role")
+            content = message.get("content")
+        else:
+            role = getattr(message, "role", None)
+            content = getattr(message, "content", None)
+        if role is None and content is None:
+            continue
+        normalised.append({"role": str(role or ""), "content": str(content or "")})
+    return normalised
+
+
+def prompt_digest(
+    system_prompt: str,
+    user_prompt: str,
+    params: Mapping[str, Any],
+    former_messages: object = None,
+) -> str:
     """The cache key: everything that can change the reply, and nothing else.
 
-    System, user and the sampling parameters go in.  A prompt asked twice at two
-    temperatures is two questions, and a cache keyed without the temperature
-    would answer the second with the first one's text -- the defect the tests
-    for this module exist to catch.
+    System, user, the sampling parameters and the conversation history go in.  A
+    prompt asked twice at two temperatures is two questions, and a cache keyed
+    without the temperature would answer the second with the first one's text --
+    the defect the tests for this module exist to catch.  The same holds, and
+    more quietly, for the history: the redirect dialogue sends the *same* prompt
+    text with a longer history each round, so a key without it would return
+    round one's answer to round three.
     """
 
     body = json.dumps(
@@ -124,6 +166,7 @@ def prompt_digest(system_prompt: str, user_prompt: str, params: Mapping[str, Any
             "system": system_prompt,
             "user": user_prompt,
             "params": {str(key): value for key, value in params.items()},
+            "history": _normalised_history(former_messages),
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -166,6 +209,12 @@ class LlmGuard:
         self.timeouts = 0
         self.limit_hits = 0
         self.calls_by_method: dict[str, int] = {}
+        #: The bypass channel's own counters.  Kept apart from ``calls`` so the
+        #: report can print 「搜索期调用 N 次 / 查重调用 M 次」 without either
+        #: number borrowing the other's meaning.
+        self.uncounted_calls = 0
+        self.uncounted_cache_hits = 0
+        self.uncounted_by_method: dict[str, int] = {}
         self._cache: dict[str, str] = {}
         self.cache_path: Path | None = None
         if cache_dir is not None:
@@ -182,6 +231,7 @@ class LlmGuard:
         user_prompt: str,
         system_prompt: str,
         temperature: float | None = None,
+        former_messages: list | None = None,
         **kwargs: Any,
     ) -> str:
         params = _sampling_params(temperature=temperature, **kwargs)
@@ -190,6 +240,8 @@ class LlmGuard:
             user_prompt=user_prompt,
             system_prompt=system_prompt,
             params=params,
+            former_messages=former_messages,
+            counted=True,
         )
 
     def build_messages_and_create_chat_completion(
@@ -199,6 +251,7 @@ class LlmGuard:
         system_prompt: str,
         json_mode: bool = False,
         temperature: float | None = None,
+        former_messages: list | None = None,
         **kwargs: Any,
     ) -> str:
         params = _sampling_params(json_mode=bool(json_mode), temperature=temperature, **kwargs)
@@ -207,6 +260,58 @@ class LlmGuard:
             user_prompt=user_prompt,
             system_prompt=system_prompt,
             params=params,
+            former_messages=former_messages,
+            counted=True,
+        )
+
+    # -- the explicit bypass (plan 7a) ---------------------------------------
+
+    def create_uncounted(
+        self,
+        *,
+        user_prompt: str,
+        system_prompt: str,
+        temperature: float | None = None,
+        former_messages: list | None = None,
+        **kwargs: Any,
+    ) -> str:
+        """``create`` outside the 200-call ceiling.
+
+        The novelty gate and the rewrites it triggers are a per-round
+        prerequisite, not part of the search, so plan 7a takes them out of the
+        budget.  Everything else still applies: the timeout, the prompt cache
+        and this object's own counters -- ``uncounted_calls`` instead of
+        ``calls``.  It is a named channel, not a quiet exception to the count.
+        """
+
+        params = _sampling_params(temperature=temperature, **kwargs)
+        return self._invoke(
+            "create",
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            params=params,
+            former_messages=former_messages,
+            counted=False,
+        )
+
+    def build_messages_and_create_chat_completion_uncounted(
+        self,
+        *,
+        user_prompt: str,
+        system_prompt: str,
+        json_mode: bool = False,
+        temperature: float | None = None,
+        former_messages: list | None = None,
+        **kwargs: Any,
+    ) -> str:
+        params = _sampling_params(json_mode=bool(json_mode), temperature=temperature, **kwargs)
+        return self._invoke(
+            "build_messages_and_create_chat_completion",
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            params=params,
+            former_messages=former_messages,
+            counted=False,
         )
 
     # -- everything else is the backend's ------------------------------------
@@ -227,21 +332,36 @@ class LlmGuard:
         user_prompt: str,
         system_prompt: str,
         params: Mapping[str, Any],
+        former_messages: list | None = None,
+        counted: bool = True,
     ) -> str:
-        key = prompt_digest(system_prompt, user_prompt, params)
+        key = prompt_digest(system_prompt, user_prompt, params, former_messages)
         cached = self._cache.get(key)
         if cached is not None:
             # A hit costs nothing: no call, no credit against the ceiling.
-            self.cache_hits += 1
+            if counted:
+                self.cache_hits += 1
+            else:
+                self.uncounted_cache_hits += 1
             return cached
         self.cache_misses += 1
-        if self.calls >= self.call_limit:
-            self.limit_hits += 1
-            raise LlmCallLimitExceeded(used=self.calls, limit=self.call_limit, digest=key)
-        self.calls += 1
-        self.calls_by_method[method] = self.calls_by_method.get(method, 0) + 1
+        if counted:
+            if self.calls >= self.call_limit:
+                self.limit_hits += 1
+                raise LlmCallLimitExceeded(used=self.calls, limit=self.call_limit, digest=key)
+            self.calls += 1
+            self.calls_by_method[method] = self.calls_by_method.get(method, 0) + 1
+        else:
+            # The bypass does not consult the ceiling at all -- that is what
+            # "not part of the 200-call budget" means -- but it is still
+            # counted, timed and cached like every other call.
+            self.uncounted_calls += 1
+            self.uncounted_by_method[method] = self.uncounted_by_method.get(method, 0) + 1
         call = self._dispatch(method)
-        text = self._timed(call, key=key, kwargs={"user_prompt": user_prompt, "system_prompt": system_prompt, **params})
+        kwargs: dict[str, Any] = {"user_prompt": user_prompt, "system_prompt": system_prompt, **params}
+        if former_messages:
+            kwargs["former_messages"] = list(former_messages)
+        text = self._timed(call, key=key, kwargs=kwargs)
         self._cache[key] = text
         self._append_cache(key, text, params)
         return text
@@ -345,6 +465,9 @@ class LlmGuard:
             "timeouts": self.timeouts,
             "timeout_seconds": self.timeout,
             "calls_by_method": dict(self.calls_by_method),
+            "uncounted_calls": self.uncounted_calls,
+            "uncounted_cache_hits": self.uncounted_cache_hits,
+            "uncounted_by_method": dict(self.uncounted_by_method),
             "round_id": self.round_id,
             "cache_path": None if self.cache_path is None else str(self.cache_path),
             "reason": None,

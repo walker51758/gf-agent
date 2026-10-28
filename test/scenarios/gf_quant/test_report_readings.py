@@ -443,28 +443,63 @@ def test_the_gate_pass_rate_is_over_the_leaves_the_report_ranks(tmp_path: Path) 
     assert report["readings"]["gate_pass_rate"]["value"] != 1.0
 
 
-def test_mechanism_coverage_counts_distinct_tags_not_records(tmp_path: Path) -> None:
-    """Three distinct tags across three carriers, with ``reversal`` carried twice."""
+def test_mechanism_coverage_reads_the_librarys_family_distribution(tmp_path: Path) -> None:
+    """Three of the twelve families appear, over a library of five records.
 
-    reading = _report(tmp_path)["readings"]["mechanism_coverage"]
-    # fundamental/reversal (branch a), reversal/lead_lag (leaf a/0), volume (branch b).
-    assert reading["value"] == 4
-    assert "3 node(s)" in reading["basis"]
-
-
-def test_a_tree_without_intuition_reports_no_coverage_rather_than_zero(tmp_path: Path) -> None:
-    """A run that proposed no intuition has no mechanism to cover.
-
-    ``0`` would say "the round covered no mechanism", which is a statement about
-    a round that ran; the honest answer is that no intuition record exists to
-    count tags from.
+    The share table is built by the production function rather than typed out
+    here: the prompt and this reading must print the same numbers, and a fixture
+    that re-implements the counting could agree with the test while disagreeing
+    with the judge.  ``share_sum`` is 0.8 for the same reason it is not 1.0 in
+    production -- one record carries two families.
     """
 
-    state = _sidecar(tmp_path)
-    stripped = replace(state, nodes={key: replace(node, intuition=None) for key, node in state.nodes.items()})
-    reading = build_report(stripped)["readings"]["mechanism_coverage"]
+    from rdagent.scenarios.gf_quant.strategy.search.novelty import mechanism_family_shares
+
+    shares = mechanism_family_shares(
+        [
+            ("inventory_cycle", "info_diffusion"),
+            ("inventory_cycle",),
+            ("seasonality",),
+            ("not_a_known_tag",),
+            (),
+        ]
+    )
+    reading = _report(tmp_path, mechanism_shares=shares)["readings"]["mechanism_coverage"]
+
+    assert reading["value"] == 3
+    assert reading["reason"] is None
+    assert reading["total_records"] == 5
+    assert len(reading["families"]) == 12
+    assert reading["share_sum"] == pytest.approx(0.8)
+    assert "3 of 12 families" in reading["basis"]
+    assert "5 memory record(s)" in reading["basis"]
+    # A label outside the reference list is listed, not dropped or re-guessed.
+    assert [row["tag"] for row in reading["outside"]] == ["not_a_known_tag"]
+    assert reading["outside"][0]["count"] == 1
+
+
+def test_no_memory_reports_no_coverage_rather_than_zero(tmp_path: Path) -> None:
+    """A run with no memory has no library to take a distribution over.
+
+    ``0`` would say "this round covered no mechanism", which is a statement about
+    a round that ran; the honest answer is that no share table existed at all.
+    """
+
+    reading = _report(tmp_path)["readings"]["mechanism_coverage"]
     assert reading["value"] is None
-    assert "carries no intuition" in reading["reason"]
+    assert "no mechanism share table" in reading["basis"]
+    assert "no library" in reading["reason"]
+
+
+def test_an_empty_memory_reports_no_coverage_rather_than_zero(tmp_path: Path) -> None:
+    from rdagent.scenarios.gf_quant.strategy.search.novelty import mechanism_family_shares
+
+    reading = _report(tmp_path, mechanism_shares=mechanism_family_shares([]))["readings"][
+        "mechanism_coverage"
+    ]
+    assert reading["value"] is None
+    assert reading["total_records"] == 0
+    assert "memory table is empty" in reading["reason"]
 
 
 # ---- 查重拒绝率 / 额度效率 ---------------------------------------------------
@@ -521,11 +556,16 @@ def test_the_first_pass_count_comes_from_the_rounds_own_record() -> None:
         SimpleNamespace(intuition_id="r2", rewritten=False),
         SimpleNamespace(intuition_id="r3", rewritten=True),
     )
-    round_result = SimpleNamespace(drafts=drafts, rejected=rejected, rewrite_attempts=2)
+    round_result = SimpleNamespace(drafts=drafts, rejected=rejected, slots_rewritten=2)
 
     tally = _round_tally(SimpleNamespace(log=SimpleNamespace(root_round=round_result)))
 
-    assert tally == {"generated": 5, "duplicates": 3, "first_pass_duplicates": 4}
+    assert tally == {
+        "generated": 5,
+        "duplicates": 3,
+        "slots_rewritten": 2,
+        "first_pass_duplicates": 4,
+    }
 
 
 def test_a_first_pass_count_that_cannot_be_reconciled_is_left_out() -> None:
@@ -535,11 +575,11 @@ def test_a_first_pass_count_that_cannot_be_reconciled_is_left_out() -> None:
 
     drafts = tuple(SimpleNamespace(intuition_id=f"d{index}") for index in range(5))
     rejected = tuple(SimpleNamespace(intuition_id=f"r{index}", rewritten=False) for index in range(3))
-    round_result = SimpleNamespace(drafts=drafts, rejected=rejected, rewrite_attempts=4)
+    round_result = SimpleNamespace(drafts=drafts, rejected=rejected, slots_rewritten=4)
 
     tally = _round_tally(SimpleNamespace(log=SimpleNamespace(root_round=round_result)))
 
-    assert tally == {"generated": 5, "duplicates": 3}
+    assert tally == {"generated": 5, "duplicates": 3, "slots_rewritten": 4}
 
 
 def test_credit_efficiency_uses_this_runs_spend_from_the_journal(tmp_path: Path) -> None:

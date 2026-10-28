@@ -131,6 +131,48 @@ class GFScenarioSettings(ExtendedBaseSettings):
     llm_base_url: str = "https://api.deepseek.com"
     """OpenAI-compatible DeepSeek API base URL."""
 
+    # ---- embedding backend (novelty retrieval) ----------------------------
+    # The novelty gate retrieves library neighbours by text vector instead of
+    # by mechanism tags.  The three settings below are the endpoint's identity;
+    # the credential is only ever read from the environment variable named by
+    # ``embedding_api_key_env`` -- it is never a configuration value, never
+    # logged and never written into a report.
+    embedding_api_key_env: str = "GFAGENT_EMBEDDING_API_KEY"
+    """Name of the environment variable holding the embedding API key."""
+
+    embedding_base_url: str = "https://ws-9xj6bzk2j3wrbl3j.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+    """OpenAI-compatible base URL of the embedding endpoint.
+
+    Read from ``GF_EMBEDDING_BASE_URL`` (the settings' ``GF_`` prefix supplies
+    the first half of the name); the default is the measured Bailian workspace
+    URL so a machine with only the key set works out of the box.
+    """
+
+    embedding_model: str = "qwen3.7-text-embedding"
+    """Embedding model name, as the endpoint reports it back.
+
+    Stored verbatim in the vector table's ``model`` column: a different model
+    means the old vectors are a different space and must be recomputed.
+    """
+
+    embedding_dimensions: int = 1024
+    """Vector width of ``embedding_model`` (Bailian offers 256/512/768/1024/1536/2048/2560)."""
+
+    embedding_batch_size: int = 8
+    """How many texts go into one request.
+
+    Hard-capped at :data:`embedding.MAX_BATCH_SIZE` (8) by the client: the
+    endpoint dropped the connection on a 20-text request (``IncompleteRead``,
+    234652 bytes read against 3738 outstanding), and eight per batch embedded
+    all 92 library rows without a failure.
+    """
+
+    embedding_timeout_seconds: int = 120
+    """Per-request timeout.  A batch of eight 1024-dimension vectors is ~330 KB."""
+
+    embedding_max_attempts: int = 3
+    """Attempts per batch before the round is failed; backoff doubles each time."""
+
     data_password_env: str = "SSH_CODE"
     """Name of the environment variable holding the SSH password."""
 

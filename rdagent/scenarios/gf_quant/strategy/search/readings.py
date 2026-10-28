@@ -58,6 +58,7 @@ def build_readings(
     branches: Sequence[Mapping[str, Any]],
     journal_events: Sequence[Mapping[str, Any]] | None = None,
     intuition_round: Mapping[str, Any] | None = None,
+    mechanism_shares: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """All seven, in the order plan 6.6 lists them.
 
@@ -70,6 +71,9 @@ def build_readings(
     continuation); only events carrying this state's ``run_id`` are read.
     ``intuition_round`` is the root round's own tally, ``{"generated": n,
     "duplicates": m}``; ``None`` when the run had no agent round to report.
+
+    ``mechanism_shares`` is the library's family distribution -- the same table
+    the judge's prompt renders.  ``None`` when the run had no memory to read.
     """
 
     events = tuple(journal_events or ())
@@ -79,7 +83,7 @@ def build_readings(
         "sibling_q_range_median": _sibling_range(decisions, select_total, skipped),
         "improvement_rate": _improvement_rate(state.nodes),
         "gate_pass_rate": _gate_pass_rate(branches),
-        "mechanism_coverage": _mechanism_coverage(state.nodes),
+        "mechanism_coverage": _mechanism_coverage(mechanism_shares),
         "duplicate_rejection_rate": _duplicate_rate(intuition_round),
         "credit_efficiency": _credit_efficiency(state, events),
     }
@@ -323,32 +327,59 @@ def _gate_pass_rate(branches: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _mechanism_coverage(nodes: Mapping[str, TreeNode]) -> dict[str, Any]:
-    tags: set[str] = set()
-    carriers = 0
-    for node in nodes.values():
-        intuition = node.intuition if isinstance(node.intuition, Mapping) else {}
-        mechanism_tags = intuition.get("mechanism_tags") or ()
-        if not mechanism_tags:
-            continue
-        carriers += 1
-        tags.update(str(tag) for tag in mechanism_tags if str(tag))
-    if not carriers:
+def _mechanism_coverage(shares: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Which mechanism families the project has actually mined, and how heavily.
+
+    This used to count distinct tags across the run's own nodes, which answered
+    "how many labels did this tree use" -- a number that says nothing about
+    where the library is crowded and cannot be compared between runs that
+    invented different labels.  What it reports now is the twelve-family
+    distribution over the whole memory table: the same percentages the judge is
+    shown, so a reader can check the agent against its own inputs.
+
+    ``value`` is how many of the twelve families appear at all.  The shares are
+    in ``families`` / ``outside`` / ``share_sum`` as well as the basis text: the
+    table cell keeps the count, the block under it prints the distribution, and
+    families outside the reference list are listed separately rather than dropped
+    or folded into a neighbour (they are 60 of the 72 labels in the current
+    library, so dropping them would misreport most of it).
+    """
+
+    if not shares:
         return {
             "value": None,
-            "basis": "0 nodes carry an intuition record",
+            "basis": "no mechanism share table was supplied",
             "reason": (
-                "this tree carries no intuition, so the label count would say 'the run "
-                "covered no mechanism' when the truth is 'the run had no intuition at all'"
+                "the run reported no intuition memory, so there is no library to take "
+                "the family distribution over"
             ),
         }
+    total = int(shares.get("total_records") or 0)
+    families = [dict(row) for row in (shares.get("families") or ())]
+    outside = [dict(row) for row in (shares.get("outside") or ())]
+    if total <= 0:
+        return {
+            "value": None,
+            "basis": "0 records in the intuition memory",
+            "reason": "the memory table is empty, so no family has a share",
+            "families": families,
+            "outside": outside,
+            "share_sum": 0.0,
+            "total_records": 0,
+        }
+    covered = [row for row in families if int(row.get("count") or 0) > 0]
+    share_sum = float(shares.get("share_sum") or 0.0)
     return {
-        "value": len(tags),
+        "value": len(covered),
         "basis": (
-            f"{len(tags)} distinct mechanism tag(s) across the intuition records of "
-            f"{carriers} node(s)"
+            f"{len(covered)} of {len(families)} families appear across {total} memory record(s); "
+            f"the twelve shares sum to {share_sum:.1%} because a record may carry 2-4 tags"
         ),
         "reason": None,
+        "families": families,
+        "outside": outside,
+        "share_sum": share_sum,
+        "total_records": total,
     }
 
 
@@ -358,13 +389,13 @@ def _mechanism_coverage(nodes: Mapping[str, TreeNode]) -> dict[str, Any]:
 def _duplicate_rate(intuition_round: Mapping[str, Any] | None) -> dict[str, Any]:
     """The share of this round's drafts the novelty gate refused.
 
-    The value is the share that *stay* duplicate after the one rewrite, because
-    that is the figure the round paid for: a slot the gate turned into a
-    different mechanism is not a loss.  The basis also carries how many the gate
-    called duplicate on the first pass, when the source reported it, because the
-    two numbers answer different questions -- the first says how good the
-    proposals are, the second says how much there was to block -- and a reader
-    comparing rounds needs both to tell "better ideas" from "looser gate".
+    The value is the share that *stay* duplicate after their rewrites -- the
+    figure the round paid for: a slot the gate turned into a different mechanism
+    is not a loss, however many attempts it took.  The basis also carries how
+    many the gate called duplicate on the first pass, when the source reported
+    it, because the two numbers answer different questions -- the first says how
+    good the proposals are, the second says how much there was to block -- and a
+    reader comparing rounds needs both to tell "better ideas" from "looser gate".
     """
 
     if intuition_round is None:

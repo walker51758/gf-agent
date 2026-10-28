@@ -357,7 +357,7 @@ def test_agent_rewrite_returns_nothing_on_a_bad_response() -> None:
     (draft,) = parse_intuitions(json.dumps([_draft(0)], ensure_ascii=False))
     backend = _Scripted(["not json"])
     agent = IntuitionAgent(backend=backend)
-    assert agent.rewrite([(1, draft)]) == ()
+    assert agent.rewrite([(1, draft)]).drafts == ()
     # The empty tuple is the decision and it does not change.  The sentence is
     # kept beside it, because a slot that vanishes without one is a round nobody
     # can diagnose from its own log.
@@ -371,9 +371,9 @@ def test_a_recovered_rewrite_leaves_no_error_behind() -> None:
 
     (draft,) = parse_intuitions(json.dumps([_draft(0)], ensure_ascii=False))
     agent = IntuitionAgent(backend=_Scripted(["not json"]))
-    assert agent.rewrite([(0, draft)]) == ()
+    assert agent.rewrite([(0, draft)]).drafts == ()
     assert draft.intuition_id in agent.rewrite_errors
 
     agent.client = type("_Ok", (), {"create": staticmethod(lambda **_kwargs: json.dumps([_draft(1)], ensure_ascii=False))})()
-    assert agent.rewrite([(0, draft)])
+    assert agent.rewrite([(0, draft)]).drafts
     assert draft.intuition_id not in agent.rewrite_errors

@@ -27,11 +27,23 @@ means "treat as duplicate": the failure contract in plan 4.4 is 「判定失败�
 would let the least trustworthy responses through into the tree with no way to
 tell afterwards.
 
-Retrieval is literal, not vectorised (plan 7.1): tag overlap first, character
-bigram similarity over title and thesis second, top 5.  For Chinese, bigrams
-over characters are a workable stand-in for a tokeniser, and the plan chose them
-so that adding an embedding backend later replaces this function alone while the
-judge contract stays put.
+Retrieval is by text vector.  Each row's retrieval text is 「标题 + 论点 + 机制」
+embedded by :class:`~.embedding.EmbeddingClient`; the draft is embedded the same
+way and the five highest cosines are recalled.  The tag/bigram scorer that used
+to live here is gone rather than kept as a fallback: its tag vocabulary was not
+self-consistent (92 rows used 72 tags, 60 invented, 48 used once), so falling
+back to it would answer a question about wording while looking like an answer
+about mechanism.  When the endpoint is unavailable the round fails
+(:class:`~.embedding.EmbeddingUnavailable`), and that is the intended outcome --
+a dedup that cannot look must not report "novel".
+
+A duplicate gets up to :data:`REWRITE_ATTEMPTS` rewrites, one at a time, each
+judged before the next one is asked for.  Per slot the judge and the intuition
+agent share one conversation (two parallel histories with the same content and
+their own system prompt and temperature), so the second rewrite can see what the
+first one tried and why it was refused.  The batch's five drafts are shown to
+the rewrite's judgement too, which is what lets ``nearest_id`` point at a sibling
+draft instead of being replaced by an unrelated library row.
 """
 
 from __future__ import annotations
@@ -39,14 +51,24 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+import numpy as np
+
+from rdagent.scenarios.gf_quant.strategy.search.embedding import (
+    EmbeddingClient,
+    EmbeddingStore,
+    cosine,
+    draft_text,
+    text_hash,
+)
 from rdagent.scenarios.gf_quant.strategy.search.intuition import (
     Intuition,
     IntuitionFormatError,
+    RewriteTurn,
 )
 from rdagent.scenarios.gf_quant.strategy.search.intuition_taxonomy import (
     MECHANISM_FAMILIES,
@@ -73,14 +95,17 @@ VERDICTS = (VERDICT_DUPLICATE, VERDICT_NOVEL)
 NEIGHBOUR_COUNT = 5
 HISTORY_COUNT = 20
 
-# Tags count for this much before bigram similarity is added.  A tag match is a
-# mechanism statement; a shared bigram is a shared word.  The plan orders the two
-# signals that way ("先按机制标签重合度排序，再用...二元组相似度补足"), and the
-# weights below are that ordering, not a tuned parameter.
-TAG_WEIGHT = 1.0
-BIGRAM_WEIGHT = 0.5
+#: Plan step 7: a duplicated draft is rewritten at most this many times, one at
+#: a time, each rewrite judged before the next is asked for.  Five attempts and
+#: five judgements are the cost of one refused slot -- there is no batch rewrite
+#: and no early give-up.
+REWRITE_ATTEMPTS = 5
 
-BIGRAM_SIZE = 2
+#: 一轮对话在**一侧**的历史里占几条消息：这一侧的提问（末尾接对方那一轮的引述）
+#: 与这一侧的回答。底座默认只保留 ``max_past_message_include`` = 10 条，两条一轮
+#: 正好装下五次重写、一条不丢；四条一轮只能装两轮，第 3 次起模型就看不见前两次
+#: 为什么失败了。对方的引述合在 user 位，不进 assistant 位——那会读成自己的话。
+MESSAGES_PER_ROUND = 2
 
 COLUMNS = (
     "intuition_id",
@@ -163,12 +188,18 @@ def _migrate(connection: sqlite3.Connection) -> None:
     Called on every open, so it has to be a no-op once the column is there --
     ``PRAGMA table_info`` is the check rather than a version number, because a
     file that was copied between machines has no trustworthy version to read.
+
+    The vector table rides along: ``CREATE TABLE IF NOT EXISTS`` is a no-op on an
+    existing file and creates it on one written before vectors existed, which is
+    exactly the migration a brand-new table needs.  ``EmbeddingStore`` owns the
+    DDL; this only guarantees it has run by the time anything reads memory.
     """
 
     present = {row["name"] for row in connection.execute("PRAGMA table_info(intuitions)")}
     for name, ddl in _ADDED_COLUMNS:
         if name not in present:
             connection.execute(f"ALTER TABLE intuitions ADD COLUMN {ddl}")
+    EmbeddingStore(connection).migrate()
     connection.commit()
 
 
@@ -200,10 +231,6 @@ class Neighbour:
     best_q: float | None = None
     gate_passed: bool | None = None
     reason: str = ""
-
-    @property
-    def tag_overlap(self) -> tuple[str, ...]:
-        return self.mechanism_tags
 
 
 @dataclass(frozen=True)
@@ -291,6 +318,19 @@ class NoveltyOutcome:
     Both default to empty so a caller that builds an outcome by hand -- a test
     double, a future intake -- keeps working, and so an intake that predates
     them reads as "not recorded" rather than as "nothing happened".
+
+    ``slots_rewritten`` counts *slots* whose first verdict was duplicate, not
+    rewrite calls: with up to five attempts per slot the two numbers would
+    otherwise be confused, and the first-pass duplicate count the report derives
+    from it has to be a count of drafts.
+
+    ``dropped_slots`` is likewise a count of slots.  ``rejected`` carries one
+    entry per failed attempt -- every rewrite the judge refused is a fact the
+    journal reports -- so the two are no longer the same number.
+
+    ``dialogue_contexts`` records, per rewritten slot, how many conversation
+    rounds happened and how many were dropped by the context-length cap.  It is
+    the only place that says a truncation occurred; see :class:`_SlotDialogue`.
     """
 
     accepted: tuple[Intuition, ...]
@@ -299,6 +339,8 @@ class NoveltyOutcome:
     dropped_slots: int
     first_pass: tuple[Intuition, ...] = ()
     rewrites: tuple[tuple[Intuition, Intuition], ...] = ()
+    slots_rewritten: int = 0
+    dialogue_contexts: tuple[dict[str, Any], ...] = ()
 
     @property
     def count(self) -> int:
@@ -311,6 +353,7 @@ class IntuitionMemory:
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path is not None else default_memory_path()
         self._connection: sqlite3.Connection | None = None
+        self._embedding_store: EmbeddingStore | None = None
 
     # -- lifecycle ---------------------------------------------------------
     def connect(self) -> sqlite3.Connection:
@@ -322,12 +365,28 @@ class IntuitionMemory:
             connection.commit()
             _migrate(connection)
             self._connection = connection
+            self._embedding_store = None
         return self._connection
+
+    @property
+    def embedding_store(self) -> EmbeddingStore:
+        """同一库文件里的向量表。
+
+        Lazily built on the live connection so the two tables always belong to
+        the same file: a memory opened on a temporary path in a test has its
+        vectors there too, and nothing has to keep two paths in step.
+        """
+
+        connection = self.connect()
+        if self._embedding_store is None:
+            self._embedding_store = EmbeddingStore(connection)
+        return self._embedding_store
 
     def close(self) -> None:
         if self._connection is not None:
             self._connection.close()
             self._connection = None
+            self._embedding_store = None
 
     def __enter__(self) -> "IntuitionMemory":
         self.connect()
@@ -360,6 +419,13 @@ class IntuitionMemory:
         invented when nothing was said: the column is read back by the next
         round as evidence, and a sentence this module made up would be
         indistinguishable from one the judge wrote.
+
+        The row's vector is dropped here, not upserted.  A rewrite replaces the
+        row under the same id, so whatever vector was stored belongs to text
+        that no longer exists; leaving it would let the next retrieval score a
+        draft against a sentence nobody wrote.  Recomputing one vector is cheap,
+        and :meth:`embedding.EmbeddingStore.fetch` would reject it anyway on the
+        text hash -- deleting it just makes the intent explicit.
         """
 
         if status not in STATUSES:
@@ -408,6 +474,7 @@ class IntuitionMemory:
                 reason,
             ),
         )
+        self.embedding_store.delete(intuition.intuition_id)
         connection.commit()
 
     def set_status(self, intuition_id: str, status: str) -> None:
@@ -579,87 +646,57 @@ def utc_now() -> str:
 # --- retrieval --------------------------------------------------------------
 
 
-def bigrams(text: str) -> set[str]:
-    """Character bigrams of a string, punctuation and spaces dropped.
-
-    Dropping whitespace and ASCII punctuation means ``PE 分位`` and ``PE分位``
-    share their bigrams, and Chinese needs nothing more than that.  A one-
-    character string yields itself, so a short title still contributes one
-    signal instead of vanishing.
-    """
-
-    cleaned = re.sub(r"[\s\W_]+", "", text or "", flags=re.UNICODE)
-    if len(cleaned) < BIGRAM_SIZE:
-        return {cleaned} if cleaned else set()
-    return {cleaned[index : index + BIGRAM_SIZE] for index in range(len(cleaned) - BIGRAM_SIZE + 1)}
-
-
-def bigram_similarity(left: str, right: str) -> float:
-    """Dice coefficient over character bigrams: 0 disjoint, 1 identical."""
-
-    first, second = bigrams(left), bigrams(right)
-    if not first or not second:
-        return 0.0
-    return 2.0 * len(first & second) / (len(first) + len(second))
-
-
-def retrieval_score(
-    draft_tags: Sequence[str],
-    draft_text: str,
-    neighbour: Neighbour,
-) -> float:
-    """Tag overlap plus bigram similarity, in the plan's ordering.
-
-    Tag overlap is the Jaccard ratio rather than the raw count so that a row
-    carrying four tags cannot outrank a row carrying two that agree with the
-    draft completely.
-    """
-
-    tags = set(draft_tags)
-    other = set(neighbour.mechanism_tags)
-    overlap = len(tags & other) / len(tags | other) if (tags or other) else 0.0
-    text = bigram_similarity(draft_text, f"{neighbour.title}{neighbour.thesis}")
-    return TAG_WEIGHT * overlap + BIGRAM_WEIGHT * text
-
-
-def nearest_neighbours(
-    tags: Sequence[str],
-    text: str,
-    pool: Sequence[Neighbour],
+def nearest_neighbours_by_cosine(
+    query_vector: Sequence[float],
+    pool_with_vectors: Sequence[tuple[Neighbour, Sequence[float]]],
     *,
     limit: int = NEIGHBOUR_COUNT,
 ) -> tuple[Neighbour, ...]:
-    """The ``limit`` most similar rows, best first.
+    """The ``limit`` most similar rows, best first, by cosine over text vectors.
 
-    Ties break on id so that a fixed table always yields a fixed ranking --
-    the rejection rate is a tracked number, and a retrieval order that shuffles
+    Ties break on id so that a fixed table always yields a fixed ranking -- the
+    rejection rate is a tracked number, and a retrieval order that shuffles
     between runs would make it move for no reason.
+
+    ``Neighbour.score`` carries the cosine.  A vector whose length differs from
+    the query's raises through :func:`embedding.cosine` rather than being scored
+    at zero: the two came from different models, and a silent zero would read as
+    "unrelated".
     """
 
-    scored = []
-    for neighbour in pool:
-        score = retrieval_score(tags, text, neighbour)
-        scored.append(
-            Neighbour(
-                intuition_id=neighbour.intuition_id,
-                title=neighbour.title,
-                thesis=neighbour.thesis,
-                mechanism=neighbour.mechanism,
-                mechanism_tags=neighbour.mechanism_tags,
-                signal_source=neighbour.signal_source,
-                signal_horizon_days=neighbour.signal_horizon_days,
-                universe=neighbour.universe,
-                direction=neighbour.direction,
-                status=neighbour.status,
-                score=score,
-                run_id=neighbour.run_id,
-                best_q=neighbour.best_q,
-                gate_passed=neighbour.gate_passed,
-                reason=neighbour.reason,
-            )
-        )
+    scored = [
+        _with_score(neighbour, cosine(query_vector, vector))
+        for neighbour, vector in pool_with_vectors
+    ]
     scored.sort(key=lambda item: (-item.score, item.intuition_id))
     return tuple(scored[:limit])
+
+
+def _with_score(neighbour: Neighbour, score: float) -> Neighbour:
+    """The same row with its similarity attached.
+
+    Every field travels.  ``nearest_neighbours_by_cosine`` used to rebuild the
+    object for the score alone and dropped the outcome columns, which the prompt
+    then silently lost.
+    """
+
+    return Neighbour(
+        intuition_id=neighbour.intuition_id,
+        title=neighbour.title,
+        thesis=neighbour.thesis,
+        mechanism=neighbour.mechanism,
+        mechanism_tags=neighbour.mechanism_tags,
+        signal_source=neighbour.signal_source,
+        signal_horizon_days=neighbour.signal_horizon_days,
+        universe=neighbour.universe,
+        direction=neighbour.direction,
+        status=neighbour.status,
+        score=score,
+        run_id=neighbour.run_id,
+        best_q=neighbour.best_q,
+        gate_passed=neighbour.gate_passed,
+        reason=neighbour.reason,
+    )
 
 
 # --- the judge --------------------------------------------------------------
@@ -675,50 +712,158 @@ _JUDGE_SYSTEM = (
 )
 
 
+#: 机制统计块里必须写明的一句话。一条记录带 2–4 个族标签，所以把占比相加会超过
+#: 100%；不写清楚，模型会把这张表当成一个分布来读，进而低估每一族的权重。
+SHARE_SUM_NOTE = "一条记录可以带 2 到 4 个族标签，所以各族占比之和大于 100%"
+
+
+def mechanism_family_shares(
+    tags_per_record: Iterable[Sequence[str]],
+    families: Sequence[Any] = MECHANISM_FAMILIES,
+) -> dict[str, Any]:
+    """十二个机制族各自占全库记录的百分比，外加清单之外的族。
+
+    统计对象是**全库累计**：查重智能体要判断的是「这个族已经被挖过多少次」，那是
+    一个跨轮次的量，不是本轮的标签分布。一条记录里同一个族只算一次；清单之外的
+    标签归到 ``outside`` 单独列出，不去猜它属于哪一族（标签体系里 60 个是自造的）。
+
+    ``share_sum`` 只合计清单内的十二族，就是提示词里那句「大于 100%」的数字。
+    """
+
+    records = [tuple(str(tag) for tag in tags if str(tag)) for tags in tags_per_record]
+    total = len(records)
+    counts = {family.tag: 0 for family in families}
+    outside: dict[str, int] = {}
+    for tags in records:
+        seen = set(tags)
+        for family in families:
+            if family.tag in seen:
+                counts[family.tag] += 1
+        for tag in seen:
+            if tag not in counts:
+                outside[tag] = outside.get(tag, 0) + 1
+
+    def _share(count: int) -> float:
+        return (count / total) if total else 0.0
+
+    rows = [
+        {"tag": family.tag, "name": family.name, "count": counts[family.tag], "share": _share(counts[family.tag])}
+        for family in families
+    ]
+    outside_rows = [
+        {"tag": tag, "count": count, "share": _share(count)}
+        for tag, count in sorted(outside.items(), key=lambda item: (-item[1], item[0]))
+    ]
+    return {
+        "total_records": total,
+        "families": rows,
+        "outside": outside_rows,
+        "share_sum": sum(row["share"] for row in rows),
+    }
+
+
+def mechanism_stats_block(shares: Mapping[str, Any] | None) -> str:
+    """The family distribution as the judge sees it, cumulative over the library.
+
+    The block is global and printed once, not per draft: it is the same number
+    for every draft, and repeating it five times would only make the prompt
+    longer.  Its stated purpose -- 「识别已被挖过很多次的族，倾向于提还没被挖透
+    的族」 -- is in the block because the number alone does not tell the model
+    what to do with it.
+    """
+
+    header = "【全库机制族累计占比】"
+    footer = (
+        f"说明：{SHARE_SUM_NOTE}。\n"
+        "用途：识别已被挖过很多次的族，倾向于提还没被挖透的族。"
+    )
+    if not shares or not int(shares.get("total_records") or 0):
+        return f"{header}\n记忆库里还没有记录，任何族都没有占比。\n{footer}"
+    total = int(shares["total_records"])
+    lines = [
+        f"- {row['tag']}（{row['name']}）：{row['share']:.1%}（{row['count']}/{total}）"
+        for row in shares.get("families") or ()
+    ]
+    outside = shares.get("outside") or ()
+    outside_line = (
+        "、".join(f"{row['tag']} {row['share']:.1%}（{row['count']}/{total}）" for row in outside)
+        if outside
+        else "无"
+    )
+    return (
+        f"{header}\n"
+        + "\n".join(lines)
+        + f"\n清单之外的族：{outside_line}"
+        + f"\n合计 {float(shares.get('share_sum') or 0.0):.1%}；{footer}"
+    )
+
+
 def judge_prompt(
     drafts: Sequence[Intuition],
     neighbours: Mapping[str, Sequence[Neighbour]],
-    pairs: Mapping[str, set[str]],
+    shares: Mapping[str, Any] | None = None,
+    *,
+    peers: Sequence[Any] = (),
 ) -> str:
-    """The batch judgement prompt: every draft, its recall set, its in-batch peers."""
+    """The batch judgement prompt: every draft, its recall set, the batch, the shares.
+
+    What a draft block carries is deliberate.  Title, thesis and mechanism, and
+    nothing else: the mechanism tags are gone because the label system is the
+    thing this change replaces, and the signal source and decay period are gone
+    because a draft's *implementation* is not what dedup decides on.
+
+    The recalled rows keep their id -- it is what ``nearest_id`` points at -- and
+    lose their tags.  They also still carry no outcome: plan 7.2 says the judge
+    dedups by mechanism and not by result, and printing ``best_q`` would let a
+    mechanism that scored badly come back ``novel`` for being different from a
+    failure.
+
+    ``peers`` are the rest of the batch.  They are listed as their own block
+    (not folded into each draft's recall) so that the rewrite's one-draft
+    judgement can still name a sibling draft; without them the judge can see the
+    duplicate and has no id to answer with.
+    """
 
     blocks: list[str] = []
     for index, draft in enumerate(drafts, start=1):
         recalled = neighbours.get(draft.intuition_id, ())
-        # Mechanism only, deliberately: plan 7.2 says the judge dedups by
-        # mechanism and not by result (「查重智能体只按机制判重，不按结果判重」).
-        # The recalled rows carry ``best_q`` / ``gate_passed``, and printing them
-        # here would let a mechanism that scored badly come back ``novel`` simply
-        # because being different from a failure looks attractive.
         recall_text = "\n".join(
-            f"    [{row.intuition_id}] {row.title}｜标签 {'/'.join(row.mechanism_tags)}｜{row.mechanism}"
-            for row in recalled
+            f"    [{row.intuition_id}] {row.title}｜{row.thesis}｜{row.mechanism}" for row in recalled
         )
-        peers = sorted(pairs.get(draft.intuition_id, set()))
-        peer_text = "、".join(peers) if peers else "无"
         blocks.append(
             f"草稿 {index}（id={draft.intuition_id}）\n"
             f"  标题：{draft.title}\n"
             f"  论点：{draft.thesis}\n"
             f"  机制：{draft.mechanism}\n"
-            f"  机制标签：{'/'.join(draft.mechanism_tags)}\n"
-            f"  信号来源：{draft.signal_source}｜衰减期 {draft.signal_horizon_days} 天\n"
-            f"  本轮内部标签相近的草稿：{peer_text}\n"
             f"  库内最近邻：\n{recall_text or '    无'}"
         )
-    return (
+    judging = {draft.intuition_id for draft in drafts}
+    peer_lines = [
+        f"  - 草稿（id={peer.intuition_id}）{peer.title}｜{peer.thesis}｜{peer.mechanism}"
+        for peer in peers
+        if peer.intuition_id not in judging
+    ]
+    sections = [
         "下面是一轮新提出的直觉草稿，以及记忆库里与它们最相似的历史直觉。\n"
-        "请逐条判断：这条草稿与某条历史直觉（或本轮另一条草稿）是否在讲同一个经济机制。\n\n"
-        f"{'\n\n'.join(blocks)}\n\n"
+        "请逐条判断：这条草稿与某条历史直觉（或本批另一条草稿）是否在讲同一个经济机制。",
+        mechanism_stats_block(shares),
+        "\n\n".join(blocks),
+    ]
+    if peer_lines:
+        sections.append(
+            "本批其它草稿（判定时可以指向它们，它们的 id 同样可以写进 nearest_id）：\n" + "\n".join(peer_lines)
+        )
+    sections.append(
         "判定口径：\n"
         "- duplicate：同一个经济机制。换实现、换持有期、换股票池、换因子表达式都算同一个机制。\n"
         "- novel：机制不同，或者虽然有共同标签但赚的是另一种钱。\n"
         "每条只返回一个判定。判为 duplicate 时给出 nearest_id（必须来自上面列出的 id）"
         "和 steer（建议转向的机制族，用一句话说清该往哪里想）。\n\n"
-        '返回 JSON 数组，每条对应一个草稿：\n'
+        "返回 JSON 数组，每条对应一个草稿：\n"
         '[{"intuition_id": "...", "verdict": "duplicate|novel", '
         '"nearest_id": "..." | "", "reason": "一句话理由", "steer": "..." | ""}]'
     )
+    return "\n\n".join(sections)
 
 
 def parse_judgements(response: str) -> dict[str, Mapping[str, Any]]:
@@ -802,6 +947,177 @@ def judgement_from(
 # --- the round-level intake -------------------------------------------------
 
 
+def default_context_message_limit() -> int:
+    """底座的 ``max_past_message_include``：多轮历史最多保留几条消息。
+
+    读它而不是自己写一个 10：上限改了而这里没改，模型收到的就是被底座从半轮切断
+    的历史，而报告还写着「未截断」。截断由 :class:`_SlotDialogue` 显式做，只丢
+    整轮，并把丢了几轮记下来。
+    """
+
+    from rdagent.oai.llm_conf import LLM_SETTINGS
+
+    return int(LLM_SETTINGS.max_past_message_include)
+
+
+@dataclass
+class _SlotDialogue:
+    """一个槽位的改道对话，两个智能体各持一份平行历史。
+
+    每轮在记录里存四段原文（两侧的提问与回答），发出去时每侧压成两条：自己的
+    提问，末尾接上对方那一轮的引述；自己的回答。引述一律留在 ``user`` 位——把
+    对方的话放进 ``assistant`` 位会让模型以为那是自己说的。
+
+    压成两条一轮是为了装得下：底座默认只保留 10 条历史，两条一轮正好五次重写
+    一条不丢；四条一轮只装两轮，第 3 次起就看不见前面的失败原因了。
+
+    ``nearest_id`` 在引述里解析成标题：直觉侧只有「与《某标题》重复」才让模型
+    知道自己一直撞的是哪个机制，一个裸 ``int_xxx`` 它读不懂。
+    """
+
+    slot: int
+    original_id: str
+    original_title: str
+    rounds: list[dict[str, str]] = field(default_factory=list)
+    truncated_rounds: int = 0
+
+    def record_intuition(self, turn: RewriteTurn, draft: Intuition) -> None:
+        self.rounds.append(
+            {
+                "intuition_prompt": turn.prompt,
+                "intuition_reply": turn.response or json.dumps(draft.as_payload(), ensure_ascii=False),
+                "judge_prompt": "",
+                "judge_reply": "",
+                "judge_quote": "",
+                "draft_quote": draft_quote(draft),
+            }
+        )
+
+    def record_judge(self, transcript: Mapping[str, Any], judged: Intuition, *, titles: Mapping[str, str] | None = None) -> None:
+        if not self.rounds:
+            return
+        record = self.rounds[-1]
+        record["judge_prompt"] = str(transcript.get("prompt") or "")
+        record["judge_reply"] = str(transcript.get("response") or "")
+        record["judge_quote"] = judgement_quote(judged, titles or {})
+
+    def as_payload(self) -> dict[str, Any]:
+        """这条对话的全部内容，供 journal / 报告读取。
+
+        ``turns`` 是每一轮的提问与回答原文。验收要求「从 sidecar 里能看到该槽位
+        的完整对话轮次，而不是只有最后一条结果」，所以这里不截断、不摘要；轮数由
+        ``rounds`` 单独给出，报告的读数用它。
+        """
+
+        return {
+            "slot": self.slot,
+            "intuition_id": self.original_id,
+            "title": self.original_title,
+            "rounds": len(self.rounds),
+            "truncated_rounds": self.truncated_rounds,
+            "turns": [dict(record) for record in self.rounds],
+        }
+
+    def messages(self, side: str, *, limit: int) -> list[dict[str, str]]:
+        """这一侧要发的历史，最多 ``limit`` 条消息，只丢整轮。
+
+        每轮两条（自己的提问带对方引述、自己的回答）。超过上限时从最早的一轮开始
+        整轮丢，并把丢掉的轮数记在 :attr:`truncated_rounds` 上——底座自己会从半轮
+        开始截，那样模型读到的最后一轮只剩回答没有提问。
+
+        默认上限 10 条、两条一轮，五次重写正好用满，正常路径不会丢掉任何一轮；
+        这段截断逻辑是给改了上限或者加了轮次的将来留的兜底。
+        """
+
+        # 只发**已经说完**的轮：查重侧在它自己那一问一答落盘之前就被调用，此刻最后
+        # 一轮只有直觉侧的提问与草稿引述，发出去等于把当前这份重写提示词再抄一遍给
+        # 它，而且两侧每轮的条数也对不上。判定失败的那一轮同样停在这里，不发半轮。
+        complete = [
+            record for record in self.rounds if record.get("intuition_reply") and record.get("judge_reply")
+        ]
+        per_round = MESSAGES_PER_ROUND
+        keep = max(1, int(limit) // per_round) if limit >= per_round else 0
+        dropped = max(0, len(complete) - keep)
+        if dropped:
+            self.truncated_rounds = max(self.truncated_rounds, dropped)
+        kept = complete[-keep:] if keep else []
+        messages: list[dict[str, str]] = []
+        for record in kept:
+            if side == "intuition":
+                messages.extend(_intuition_side_messages(record))
+            else:
+                messages.extend(_judge_side_messages(record))
+        return messages
+
+
+def _with_quote(own: str, quote: str) -> str:
+    """自己这条提问 + 对方那一轮的引述，中间空一行。"""
+
+    if not quote:
+        return own
+    if not own:
+        return quote
+    return f"{own}\n\n{quote}"
+
+
+def _intuition_side_messages(record: Mapping[str, str]) -> list[dict[str, str]]:
+    """直觉侧每轮两条：自己的改道提问（尾接查重判定引述）与自己的草稿。
+
+    第一轮重写没有引述可接，那条提问就是原样的改道提示词。
+    """
+
+    messages: list[dict[str, str]] = []
+    user = _with_quote(record.get("intuition_prompt", ""), record.get("judge_quote", ""))
+    if user:
+        messages.append({"role": "user", "content": user})
+    if record.get("intuition_reply"):
+        messages.append({"role": "assistant", "content": record["intuition_reply"]})
+    return messages
+
+
+def _judge_side_messages(record: Mapping[str, str]) -> list[dict[str, str]]:
+    """查重侧每轮两条：自己的判定提问（尾接直觉侧提交的草稿引述）与自己的判定。"""
+
+    messages: list[dict[str, str]] = []
+    user = _with_quote(record.get("judge_prompt", ""), record.get("draft_quote", ""))
+    if user:
+        messages.append({"role": "user", "content": user})
+    if record.get("judge_reply"):
+        messages.append({"role": "assistant", "content": record["judge_reply"]})
+    return messages
+
+
+def draft_quote(draft: Any) -> str:
+    """直觉稿子在查重侧历史里的引述写法：标题、论点、机制。"""
+
+    return (
+        f"直觉智能体提交了草稿《{getattr(draft, 'title', '')}》："
+        f"论点 {getattr(draft, 'thesis', '')}；机制 {getattr(draft, 'mechanism', '')}"
+    )
+
+
+def judgement_quote(judged: Any, titles: Mapping[str, str]) -> str:
+    """查重判定在直觉侧历史里的引述写法。
+
+    ``nearest_id`` 必须解析成标题。判定 JSON 里只有 id，直觉侧读不懂「与
+    int_ab12cd34ef56 重复」，也就不可能知道该躲开哪个机制。
+    """
+
+    if getattr(judged, "verdict", "") == VERDICT_NOVEL:
+        return "查重智能体说：这条与库里已有机制都不同，判为新颖。"
+    nearest = str(getattr(judged, "nearest_id", "") or "")
+    title = titles.get(nearest, "")
+    named = f"《{title}》" if title else (nearest or "库里某条记录")
+    steer = str(getattr(judged, "steer", "") or "")
+    reason = str(getattr(judged, "reason", "") or "")
+    text = f"查重智能体说：这条与{named}重复"
+    if steer:
+        text += f"，建议转向「{steer}」"
+    if reason:
+        text += f"。理由：{reason}"
+    return text
+
+
 class NoveltyAgent:
     """Judges a batch against memory, and owns the rewrite-or-drop decision.
 
@@ -809,6 +1125,11 @@ class NoveltyAgent:
     drafts, calls the judge, asks ``regenerate`` for rewrites, and returns what
     survived.  That keeps it usable from a test with a fake client and from the
     runner with a real one, and it keeps the memory writes in one place.
+
+    ``embedder`` is an :class:`~.embedding.EmbeddingClient` or an object with the
+    same ``embed`` / ``model`` / ``dimensions`` surface.  ``None`` means "build
+    the real one from settings on first retrieval", which is the production
+    path; tests inject a double so they never touch the endpoint.
     """
 
     def __init__(
@@ -821,7 +1142,12 @@ class NoveltyAgent:
         families: Sequence[Any] = MECHANISM_FAMILIES,
         neighbour_count: int = NEIGHBOUR_COUNT,
         history_count: int = HISTORY_COUNT,
+        embedder: Any | None = None,
+        rewrite_attempts: int = REWRITE_ATTEMPTS,
+        context_message_limit: int | None = None,
     ) -> None:
+        if int(rewrite_attempts) < 1:
+            raise ValueError("a rewrite ceiling below one would drop every duplicate without asking")
         self.memory = memory
         self.client = client
         self.regenerate = regenerate
@@ -829,6 +1155,17 @@ class NoveltyAgent:
         self.families = tuple(families)
         self.neighbour_count = neighbour_count
         self.history_count = history_count
+        self.embedder = embedder
+        self.rewrite_attempts = int(rewrite_attempts)
+        self.context_message_limit = (
+            int(context_message_limit) if context_message_limit is not None else default_context_message_limit()
+        )
+
+    # -- retrieval ---------------------------------------------------------
+    def _embedder(self) -> Any:
+        if self.embedder is None:
+            self.embedder = EmbeddingClient.from_settings()
+        return self.embedder
 
     def _recall(
         self,
@@ -836,7 +1173,7 @@ class NoveltyAgent:
         *,
         also: Sequence[Neighbour] = (),
     ) -> dict[str, tuple[Neighbour, ...]]:
-        """The library neighbours for each draft, one query per draft.
+        """The library neighbours for each draft, by cosine over text vectors.
 
         A draft never retrieves itself: its id is derived from its own text, so
         a row under that id is the same idea and comparing it to itself says
@@ -851,10 +1188,10 @@ class NoveltyAgent:
         earlier round stays visible, because "this mechanism is a duplicate of
         that one" is a finding, not a discard.
 
-        ``also`` is how a rewrite sees what it replaced.  The second pass judges
+        ``also`` is how a rewrite sees what it replaced.  Each attempt judges
         one regenerated draft, and the duplicate it exists to differ from has
         already been written down as ``rejected`` -- and is therefore hidden
-        from the plain recall by the rule above.  Passing that row back in
+        from the plain recall by the rule above.  Passing those rows back in
         explicitly is the difference between a rewrite that is checked against
         its original and one that is only checked against older rounds, which is
         exactly the case where a paraphrase used to come back ``novel``.
@@ -868,85 +1205,178 @@ class NoveltyAgent:
         for row in also:
             pooled.setdefault(row.intuition_id, row)
         pool = tuple(pooled.values())
+        library = self._library_vectors(pool)
+        queries = self._query_vectors(drafts)
         return {
-            draft.intuition_id: nearest_neighbours(
-                draft.mechanism_tags,
-                f"{draft.title}{draft.thesis}",
-                tuple(row for row in pool if row.intuition_id != draft.intuition_id),
+            draft.intuition_id: nearest_neighbours_by_cosine(
+                queries[draft.intuition_id],
+                tuple((row, library[row.intuition_id]) for row in pool if row.intuition_id != draft.intuition_id),
                 limit=self.neighbour_count,
             )
             for draft in drafts
         }
 
+    def _library_vectors(self, pool: Sequence[Neighbour]) -> dict[str, np.ndarray]:
+        """库里那些行的向量；缺的现算并回填。
+
+        「缺」有两种：新增记录天然没有向量，以及文本被改过导致 ``text_hash`` 对
+        不上。两种都现算——这是正常路径，不是错误。真正会报错的是接口不可用，
+        :class:`~.embedding.EmbeddingUnavailable` 从 ``embed`` 一路抛出去。
+        """
+
+        if not pool:
+            return {}
+        embedder = self._embedder()
+        store = self.memory.embedding_store
+        vectors: dict[str, np.ndarray] = {}
+        pending: list[tuple[Neighbour, str]] = []
+        for row in pool:
+            digest = text_hash(row.title, row.thesis, row.mechanism)
+            cached = store.fetch(row.intuition_id, digest=digest, model=embedder.model, dimensions=embedder.dimensions)
+            if cached is None:
+                pending.append((row, digest))
+            else:
+                vectors[row.intuition_id] = cached
+        if pending:
+            embedded = embedder.embed([draft_text(row.title, row.thesis, row.mechanism) for row, _ in pending])
+            for (row, digest), vector in zip(pending, embedded):
+                store.upsert(
+                    row.intuition_id,
+                    vector,
+                    digest=digest,
+                    model=embedder.model,
+                    dimensions=embedder.dimensions,
+                )
+                vectors[row.intuition_id] = np.asarray(vector, dtype=np.float32)
+        return vectors
+
+    def _query_vectors(self, drafts: Sequence[Intuition]) -> dict[str, np.ndarray]:
+        if not drafts:
+            return {}
+        embedder = self._embedder()
+        embedded = embedder.embed([draft_text(draft.title, draft.thesis, draft.mechanism) for draft in drafts])
+        return {
+            draft.intuition_id: np.asarray(vector, dtype=np.float32)
+            for draft, vector in zip(drafts, embedded)
+        }
+
+    def _family_shares(self) -> dict[str, Any]:
+        tags = [tuple(json.loads(row["mechanism_tags"] or "[]")) for row in self.memory.rows()]
+        return mechanism_family_shares(tags, self.families)
+
+    # -- the judge ---------------------------------------------------------
     def judge(
         self,
         drafts: Sequence[Intuition],
         *,
         also: Sequence[Intuition] = (),
+        peers: Sequence[Intuition] = (),
+        former_messages: Sequence[Mapping[str, str]] | None = None,
+        transcript: dict[str, Any] | None = None,
     ) -> dict[str, NoveltyJudgement]:
-        """One batch call.  Never raises for a bad response; reports duplicates.
+        """One call over ``drafts``.  Never raises for a bad response.
 
         ``also`` are drafts to put into every recall set even though the table
         would hide them -- the originals of the rewrites being judged.  See
         :meth:`_recall` for why they are hidden and why they are needed.
+
+        ``peers`` are the rest of the batch, listed in the prompt so the judge
+        can point ``nearest_id`` at a sibling draft.  The rewrite's judgement is
+        one draft at a time, so without them the judge could see the duplicate
+        and have no id to answer with.  The caller leaves the slot's own original
+        out of ``peers`` -- the block is「本批其它草稿」, and that original is what
+        the rewrite is trying to get away from.
+
+        ``former_messages`` is this slot's side of the conversation.  The batch
+        judgement passes none: it is the first turn of the round, there is no
+        dialogue before it.
+
+        ``transcript``, when given, receives the prompt, the raw response and
+        the id-to-title map the dialogue quotes from.  It is a sink rather than
+        return value so the call shape stays "ids in, judgements out".
         """
 
         recall = self._recall(drafts, also=[_as_neighbour(draft) for draft in also])
-        pairs = _peer_pairs(drafts)
-        prompt = judge_prompt(drafts, recall, pairs)
+        peer_list = tuple(drafts) + tuple(
+            peer for peer in peers if peer.intuition_id not in {draft.intuition_id for draft in drafts}
+        )
+        prompt = judge_prompt(drafts, recall, self._family_shares(), peers=peer_list)
+        fallbacks = {
+            draft.intuition_id: (recall[draft.intuition_id][0].intuition_id if recall[draft.intuition_id] else "")
+            for draft in drafts
+        }
+        titles = {row.intuition_id: row.title for rows in recall.values() for row in rows}
+        titles.update({draft.intuition_id: draft.title for draft in peer_list})
+        if transcript is not None:
+            transcript["prompt"] = prompt
+            transcript["titles"] = dict(titles)
+        kwargs: dict[str, Any] = {"user_prompt": prompt, "system_prompt": _JUDGE_SYSTEM}
+        if former_messages:
+            kwargs["former_messages"] = list(former_messages)
         try:
-            response = self.client.create(user_prompt=prompt, system_prompt=_JUDGE_SYSTEM)
+            response = self.client.create(**kwargs)
             entries = parse_judgements(response)
         except Exception:  # noqa: BLE001 - the failure contract is "treat as duplicate"
+            if transcript is not None:
+                transcript["response"] = ""
             return {
                 draft.intuition_id: NoveltyJudgement(
                     verdict=VERDICT_DUPLICATE,
-                    nearest_id=recall[draft.intuition_id][0].intuition_id if recall[draft.intuition_id] else "",
+                    nearest_id=fallbacks[draft.intuition_id],
                     steer="",
                     reason="查重调用失败，按重复处理",
                 )
                 for draft in drafts
             }
+        if transcript is not None:
+            transcript["response"] = str(response or "")
         return {
             draft.intuition_id: judgement_from(
                 entries.get(draft.intuition_id),
-                known_ids=[row.intuition_id for row in recall[draft.intuition_id]],
-                fallback_nearest=recall[draft.intuition_id][0].intuition_id if recall[draft.intuition_id] else "",
+                # Everything the prompt showed is a legal referent, plus the slot's
+                # original: it reaches ``recall`` through ``also``, so pointing at
+                # it (「又撞回原稿那个机制」) is recorded as written rather than
+                # rewritten to some unrelated neighbour.
+                known_ids={row.intuition_id for row in recall[draft.intuition_id]}
+                | {item.intuition_id for item in peer_list},
+                fallback_nearest=fallbacks[draft.intuition_id],
             )
             for draft in drafts
         }
 
+    # -- the round ---------------------------------------------------------
     def ensure_novel(self, drafts: Sequence[Intuition]) -> NoveltyOutcome:
-        """The whole intake of plan 5.1 step 2 and 7.3.
+        """The whole intake of plan 5.1 step 2 and 7.3, with the plan's step 7.
 
-        1. Judge the batch (in-batch peers and memory recall together -- one call).
-        2. Each duplicate gets one rewrite, told which mechanisms are taken.
-        3. A rewrite that the second judgement still calls duplicate is dropped:
-           its slot stays empty.  No substitute is pulled from anywhere, and the
+        1. Judge the batch once (in-batch peers and memory recall together).
+        2. Each duplicate is rewritten up to :data:`REWRITE_ATTEMPTS` times, one
+           at a time: rewrite, judge, and only then decide whether to ask again.
+           Every attempt's rewrite is written ``rejected`` before the next one is
+           asked for, so the next judgement can see what was already refused.
+        3. A slot that is still duplicate after the last attempt is dropped: its
+           place stays empty.  No substitute is pulled from anywhere, and the
            draft is not reworded into a "variant".
         4. Survivors are written ``proposed``; the caller marks the ones it puts
-           under the root ``selected``.  Doubles are written ``rejected``.
+           under the root ``selected``.
 
-        The two passes are also kept on the returned outcome (``first_pass``,
-        ``rewrites``) so the caller can report each turn as it happened.  That is
-        a record and not an input: nothing below reads either tuple, and a caller
-        that ignores them gets exactly the intake it got before they existed.
+        The turns are kept on the returned outcome (``first_pass``,
+        ``rewrites``, ``dialogue_contexts``) so the caller can report each one as
+        it happened.  They are a record and not an input: nothing below reads
+        them back to make a decision.
         """
 
         first = self.judge(drafts)
+        batch = tuple(drafts)
         survivors: list[Intuition] = []
         rejected: list[Intuition] = []
-        rejected_reasons: dict[str, str] = {}
         rewritten_titles: list[str] = []
-        # The intake's own record of the two passes.  Collected here, next to
-        # the branches that already make the decisions, rather than
-        # reconstructed by the caller from the survivors: a rewritten draft that
-        # was then dropped appears in neither ``accepted`` nor ``rewritten_titles``
-        # in a way a reader can pair up, and its first-pass verdict is gone.
         first_pass: list[Intuition] = []
         rewrites: list[tuple[Intuition, Intuition]] = []
+        contexts: list[dict[str, Any]] = []
+        dropped_slots = 0
+        slots_rewritten = 0
 
-        for draft in drafts:
+        for slot, draft in enumerate(drafts):
             verdict = first[draft.intuition_id]
             judged = draft.with_verdict(
                 verdict=verdict.verdict,
@@ -960,22 +1390,14 @@ class NoveltyAgent:
                 survivors.append(judged)
                 continue
 
-            rewritten = self._rewrite(judged)
-            if rewritten is None:
-                rejected.append(_as_rejected(judged, reason=judged.reason or "重写未产出可用草稿"))
-                # The column gets the judge's sentence, not the sentence above:
-                # the latter is this module explaining a dropped slot, and the
-                # table is read back as evidence of what the gate decided.
-                rejected_reasons[judged.intuition_id] = verdict.reason
-                continue
-            rewritten_titles.append(rewritten.title)
+            slots_rewritten += 1
             # The duplicate is written before its rewrite is judged, so the
             # second pass can see the idea it was told to move away from.  Without
             # this the rewrite is judged against library rows only, and a
             # paraphrase of the same mechanism -- which is exactly what a model
             # produces when asked to "turn" -- comes back novel with nothing in
             # the recall to contradict it.  The row is provisional: the slot ends
-            # up ``rejected`` if the rewrite also fails, and its ``nearest_id`` is
+            # up ``rejected`` if every attempt fails, and its ``nearest_id`` is
             # the neighbour the first pass named.
             self.memory.record(
                 judged,
@@ -985,7 +1407,81 @@ class NoveltyAgent:
                 nearest_id=judged.nearest_id,
                 reason=verdict.reason,
             )
-            second = self.judge((rewritten,), also=(judged,))[rewritten.intuition_id]
+            dialogue = _SlotDialogue(slot=slot, original_id=judged.intuition_id, original_title=judged.title)
+            survivor = self._rewrite_until_novel(
+                judged,
+                batch=batch,
+                dialogue=dialogue,
+                rewritten_titles=rewritten_titles,
+                rewrites=rewrites,
+                rejected=rejected,
+            )
+            contexts.append({**dialogue.as_payload(), "accepted": survivor is not None})
+            if survivor is not None:
+                survivors.append(survivor)
+            else:
+                dropped_slots += 1
+
+        statuses = self._persist(survivors)
+        return NoveltyOutcome(
+            accepted=tuple(
+                _with_status(draft, statuses.get(draft.intuition_id, STATUS_PROPOSED)) for draft in survivors
+            ),
+            rejected=tuple(rejected),
+            rewritten_titles=tuple(rewritten_titles),
+            dropped_slots=dropped_slots,
+            first_pass=tuple(first_pass),
+            rewrites=tuple(rewrites),
+            slots_rewritten=slots_rewritten,
+            dialogue_contexts=tuple(contexts),
+        )
+
+    def _rewrite_until_novel(
+        self,
+        judged: Intuition,
+        *,
+        batch: Sequence[Intuition],
+        dialogue: _SlotDialogue,
+        rewritten_titles: list[str],
+        rewrites: list[tuple[Intuition, Intuition]],
+        rejected: list[Intuition],
+    ) -> Intuition | None:
+        """串行重写直到通过，或用完次数。
+
+        Every attempt is paired with the slot's original draft in ``rewrites``
+        so a reader can follow one slot down the journal, and every refused
+        attempt lands in ``rejected`` -- ``dropped_slots`` counts slots, this
+        list counts turns.
+        """
+
+        previous = judged
+        also: list[Intuition] = [judged]
+        failed: list[Intuition] = []
+        for _attempt in range(1, self.rewrite_attempts + 1):
+            turn = self._rewrite_once(
+                previous,
+                former_messages=dialogue.messages("intuition", limit=self.context_message_limit),
+            )
+            if turn is None:
+                # No usable draft came back: the slot ends here.  Asking again
+                # would spend a call on a request the previous one could not
+                # answer, and there is nothing to judge.
+                break
+            rewritten = turn.drafts[0]
+            rewritten_titles.append(rewritten.title)
+            dialogue.record_intuition(turn, rewritten)
+            transcript: dict[str, Any] = {}
+            second = self.judge(
+                (rewritten,),
+                also=tuple(also),
+                # 「本批其它草稿」要的是**另外四条**：正在判的这条重写稿由草稿块
+                # 自己带着，这个槽位的原稿也不该再列一遍——它就是这条重写要躲开
+                # 的东西。原稿仍随 ``also`` 进召回候选，排进近邻前五时照旧可以被
+                # 指向（「又撞回原稿那个机制」），只是不再进这个块。
+                peers=tuple(peer for peer in batch if peer.intuition_id != judged.intuition_id),
+                former_messages=dialogue.messages("judge", limit=self.context_message_limit),
+                transcript=transcript,
+            )[rewritten.intuition_id]
             again = rewritten.with_verdict(
                 verdict=second.verdict,
                 nearest_id=second.nearest_id,
@@ -994,72 +1490,89 @@ class NoveltyAgent:
                 rewritten=True,
             )
             rewrites.append((judged, again))
+            dialogue.record_judge(transcript, again, titles=transcript.get("titles") or {})
             if second.verdict == VERDICT_NOVEL:
-                survivors.append(again)
-            else:
-                rejected.append(
-                    _as_rejected(
-                        again,
-                        reason=again.reason or "重写后仍与该机制重复",
-                    )
-                )
-                rejected_reasons[again.intuition_id] = second.reason
-                continue
-
-        statuses = self._persist(survivors, rejected, reasons=rejected_reasons)
-        return NoveltyOutcome(
-            accepted=tuple(
-                _with_status(draft, statuses.get(draft.intuition_id, STATUS_PROPOSED)) for draft in survivors
-            ),
-            rejected=tuple(rejected),
-            rewritten_titles=tuple(rewritten_titles),
-            dropped_slots=len(rejected),
-            first_pass=tuple(first_pass),
-            rewrites=tuple(rewrites),
-        )
+                return again
+            # This attempt stays in the table as a rejected row: the next
+            # retrieval must be able to see it, or the model can propose the
+            # same paraphrase again with nothing in the recall to stop it.
+            self.memory.record(
+                again,
+                run_id=self.run_id,
+                status=STATUS_REJECTED,
+                verdict=VERDICT_DUPLICATE,
+                nearest_id=again.nearest_id,
+                reason=second.reason,
+            )
+            failed.append(again)
+            rejected.append(_as_rejected(again, reason=again.reason or "重写后仍与该机制重复"))
+            also.append(again)
+            previous = again
+        if not failed:
+            # Not one rewrite produced a draft, so the dropped thing is the
+            # original -- the column already carries the first verdict's reason.
+            rejected.append(_as_rejected(judged, reason=judged.reason or "重写未产出可用草稿"))
+        return None
 
     # -- internals ---------------------------------------------------------
-    def _rewrite(self, duplicate: Intuition) -> Intuition | None:
+    def _rewrite_once(
+        self,
+        previous: Intuition,
+        *,
+        former_messages: Sequence[Mapping[str, str]] | None = None,
+    ) -> RewriteTurn | None:
+        """One rewrite call, normalised to a :class:`RewriteTurn`.
+
+        ``regenerate`` may be :meth:`intuition.IntuitionAgent.rewrite` (which
+        returns a :class:`~.intuition.RewriteTurn`), a plain callable returning
+        one draft, or a scripted stand-in returning a tuple.  All three are
+        accepted so a test can hand back a bare :class:`Intuition`; what is not
+        accepted is a draft with the same id as the one it replaces -- that is
+        the same idea, and judging it would spend a call to learn nothing.
+        """
+
         try:
-            candidate = self.regenerate(duplicate)
+            if former_messages:
+                candidate = self.regenerate(previous, former_messages=list(former_messages))
+            else:
+                candidate = self.regenerate(previous)
         except Exception:  # noqa: BLE001 - a failed rewrite costs the slot, not the round
             return None
         if candidate is None:
             return None
-        if isinstance(candidate, (list, tuple)):
-            candidate = next(iter(candidate), None)
-        if not isinstance(candidate, Intuition):
+        if isinstance(candidate, RewriteTurn):
+            turn = candidate
+        elif isinstance(candidate, (list, tuple)):
+            turn = RewriteTurn(drafts=tuple(candidate))
+        elif isinstance(candidate, Intuition):
+            turn = RewriteTurn(drafts=(candidate,))
+        else:
             return None
+        drafts = tuple(item for item in turn.drafts if isinstance(item, Intuition))
+        if not drafts:
+            return None
+        draft = drafts[0]
         try:
             # The rewrite must still pass the structural gate; a regeneration
             # that returns a malformed Intuition object is treated as none.
-            if not isinstance(candidate.title, str) or not candidate.mechanism_tags:
+            if not isinstance(draft.title, str) or not draft.mechanism_tags:
                 return None
         except Exception:  # noqa: BLE001 - defensive: a broken candidate is a dropped slot
             return None
-        if candidate.intuition_id == duplicate.intuition_id:
-            # Same idea back again, before even asking the judge: the rewrite
-            # loop would otherwise spend a second judgement on an identical row.
+        if draft.intuition_id == previous.intuition_id:
             return None
-        return candidate
+        return RewriteTurn(drafts=(draft,), prompt=turn.prompt, response=turn.response, error=turn.error)
 
-    def _persist(
-        self,
-        survivors: Sequence[Intuition],
-        rejected: Sequence[Intuition],
-        *,
-        reasons: Mapping[str, str] | None = None,
-    ) -> dict[str, str]:
-        """Write the round's intake.  Returns id -> status for the survivors.
+    def _persist(self, survivors: Sequence[Intuition]) -> dict[str, str]:
+        """Write the round's survivors.  Returns id -> status.
 
-        ``reasons`` carries the judge's rejection sentence per draft.  It is a
-        side channel rather than ``draft.reason`` because the returned
-        :class:`Intuition` objects are given a standing explanation of the drop
-        ("重写后仍与该机制重复") when the judge wrote none, and that sentence is
-        this module's, not the gate's.
+        The rejected rows are not written here: they were written as the round
+        decided them (the original before its rewrite, each refused attempt
+        before the next one), because the retrieval of the following call has to
+        see them.  Writing them again at the end would only repeat the same
+        rows.
         """
 
-        lookup = reasons or {}
         statuses: dict[str, str] = {}
         for draft in survivors:
             self.memory.record(
@@ -1070,15 +1583,6 @@ class NoveltyAgent:
                 nearest_id=draft.nearest_id,
             )
             statuses[draft.intuition_id] = STATUS_PROPOSED
-        for draft in rejected:
-            self.memory.record(
-                draft,
-                run_id=self.run_id,
-                status=STATUS_REJECTED,
-                verdict=VERDICT_DUPLICATE,
-                nearest_id=draft.nearest_id,
-                reason=lookup.get(draft.intuition_id, ""),
-            )
         return statuses
 
 
@@ -1158,14 +1662,3 @@ def _as_rejected(draft: Intuition, *, reason: str) -> Intuition:
         rewritten=draft.rewritten,
         extra_tags=draft.extra_tags,
     )
-
-
-def _peer_pairs(drafts: Sequence[Intuition]) -> dict[str, set[str]]:
-    pairs: dict[str, set[str]] = {draft.intuition_id: set() for draft in drafts}
-    for left in range(len(drafts)):
-        for right in range(left + 1, len(drafts)):
-            first, second = drafts[left], drafts[right]
-            if set(first.mechanism_tags) & set(second.mechanism_tags):
-                pairs[first.intuition_id].add(second.intuition_id)
-                pairs[second.intuition_id].add(first.intuition_id)
-    return pairs

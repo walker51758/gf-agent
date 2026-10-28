@@ -320,6 +320,49 @@ class _Service:
         return type("Result", (), {"record": record, "gate_failures": self.gate_failures})()
 
 
+class _HashEmbedder:
+    """Deterministic unit vectors for the novelty gate's retrieval, no network.
+
+    Unrelated texts hash to near-orthogonal directions, which is what a real
+    embedding looks like; the fake measures nothing, it only lets the retrieval
+    path run without an endpoint.
+    """
+
+    def __init__(self, *, dimensions: int = 64) -> None:
+        self.model = "fake-embedding"
+        self.dimensions = dimensions
+        self.batch_size = 8
+        self.calls = 0
+
+    def vector(self, text: str) -> list[float]:
+        import hashlib
+
+        import numpy as np
+
+        seed = int(hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16], 16)
+        raw = np.random.default_rng(seed).normal(size=self.dimensions)
+        return (raw / np.linalg.norm(raw)).tolist()
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        self.calls += 1
+        return [self.vector(text) for text in texts]
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "dimensions": self.dimensions,
+            "batch_size": self.batch_size,
+            "calls": self.calls,
+            "batches": self.calls,
+            "texts_sent": 0,
+            "cache_hits": 0,
+            "retries": 0,
+            "failures": 0,
+            "last_error": "",
+            "reason": None,
+        }
+
+
 def _agents(
     backend: Any,
     catalog: FieldCatalog,
@@ -336,6 +379,7 @@ def _agents(
         client=judge_backend(backend),
         regenerate=lambda draft: None,
         run_id="run_m2bii",
+        embedder=_HashEmbedder(),
     )
     factor_agent = FactorAgent(backend=backend, catalog=catalog)
     if service is not None:
@@ -563,6 +607,7 @@ def test_the_chain_run_produces_roots_and_spends_one_credit_each(cache: SearchDa
         evaluation_end=WINDOW[1],
         rebalance_frequency="monthly",
         agent_backend=backend,
+        agent_embedder=_HashEmbedder(),
         memory_path=tmp_path / "i.sqlite",
         work_dir=tmp_path / "work",
         journal_enabled=False,

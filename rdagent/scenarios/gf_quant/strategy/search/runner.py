@@ -677,6 +677,7 @@ def build_agent_proposal_source(
     run_id: str = "",
     notes: list[str] | None = None,
     field_catalog: Any | None = None,
+    embedder: Any | None = None,
 ) -> tuple[Any, list[str]]:
     """Wire the four agents into one :class:`AgentProposalSource`.
 
@@ -734,15 +735,18 @@ def build_agent_proposal_source(
         regenerate=None,  # replaced below: the rewrite needs the slot's steer
         run_id=run_id,
         families=resolved_families,
+        embedder=embedder,
     )
     # The rewrite goes through the same agent and the same temperature, and it is
     # given the rejected slot rather than the whole batch: the plan's word is
     # 改道 for one slot, and a batch rewrite would spend the same call to move
-    # every duplicate at once.
-    novelty_agent.regenerate = lambda draft: intuition_agent.rewrite(  # type: ignore[assignment]
+    # every duplicate at once.  ``former_messages`` is the slot's side of the
+    # redirect dialogue; the novelty agent owns it and hands it in.
+    novelty_agent.regenerate = lambda draft, *, former_messages=None: intuition_agent.rewrite(  # type: ignore[assignment]
         [(0, draft)],
         history=memory.recent_history(),
         taken=sorted({tag for tag in draft.mechanism_tags}),
+        former_messages=former_messages,
     )
     source = AgentProposalSource(
         intuition_agent=intuition_agent,
@@ -801,6 +805,10 @@ def run_search(
     widen_cap: int = 0,
     agent_chain: bool = True,
     agent_backend: Any | None = None,
+    #: The novelty gate's embedding client.  ``None`` means "build it from
+    #: settings on first retrieval", which is the production path; a test that
+    #: runs the agent chain injects a double so it never touches the endpoint.
+    agent_embedder: Any | None = None,
     context_factory: Any | None = None,
     memory_path: str | Path | None = None,
 ) -> SearchRun:
@@ -1017,6 +1025,7 @@ def run_search(
                     run_id=run_id,
                     notes=notes,
                     field_catalog=catalog,
+                    embedder=agent_embedder,
                 )
                 notes.extend(agent_notes)
                 # The round happens here, once, rather than inside
@@ -1241,11 +1250,18 @@ def run_search(
             journal_events=read_events(journal_path(sidecar_dir)) if journal_enabled else None,
             cache_root=search_cache.root,
             intuition_round=_round_tally(proposals),
+            # The mechanism distribution the judge was shown, computed from the
+            # same table it read: one number, one source.  ``None`` when the
+            # source kept no memory, which the reading prints as "not measured".
+            mechanism_shares=_mechanism_shares(proposals),
             # The guard's own counters, read here and not recomputed: the report
             # says what the object counted, and says why there is no count when
             # no guard was installed.
             llm=None if llm_guard is None else llm_guard.as_payload(),
             llm_reason=llm_guard_reason,
+            # Embedding is a separate endpoint and never goes through the guard,
+            # so its counts travel on their own.
+            embedding=_embedding_payload(proposals),
             # The arm the engine was actually built with, not a constant: the
             # report's job is to say which of the two runs on disk this was.
             widen_cap=widen_cap,
@@ -1386,14 +1402,23 @@ def _agent_calls(proposals: Any, name: str) -> int:
     return int(log.calls.get(name, 0))
 
 
-def _round_tally(proposals: Any) -> dict[str, int] | None:
+def _round_tally(proposals: Any) -> dict[str, Any] | None:
     """How many intuitions this run generated, and how they fared at the gate.
 
-    ``duplicates`` is the number that *stay* duplicate after their one rewrite --
-    the reading's main figure.  ``first_pass_duplicates`` is how many the gate
-    rejected before any rewrite existed; the two answer different questions (how
-    good the proposals are, and how much the gate had to block), so both are
-    reported and neither is derived from the other.
+    ``duplicates`` is the number of *slots* that stay duplicate after their
+    rewrites -- the reading's main figure.  ``first_pass_duplicates`` is how many
+    the gate rejected before any rewrite existed; the two answer different
+    questions (how good the proposals are, and how much the gate had to block),
+    so both are reported and neither is derived from the other.
+
+    ``duplicates`` comes from the round's ``dropped_slots``, not from
+    ``len(rejected)``: with up to five attempts per slot the rejected list holds
+    one entry per refused attempt, so its length is a count of turns.
+
+    ``contexts`` carries each rewritten slot's dialogue length and whether the
+    context had to be truncated -- the numbers plan 9 asks the report to show.
+    The turns themselves stay in the journal; a report is not the place for five
+    rounds of prompt text.
 
     ``None`` when the source kept no round (the declared panels have no novelty
     gate to report), which the reading prints as "not measured" rather than as a
@@ -1408,7 +1433,26 @@ def _round_tally(proposals: Any) -> dict[str, int] | None:
     rejected = getattr(round_result, "rejected", None)
     if drafts is None or rejected is None:
         return None
-    tally = {"generated": len(drafts), "duplicates": len(rejected)}
+    dropped = getattr(round_result, "dropped_slots", None)
+    tally: dict[str, Any] = {
+        "generated": len(drafts),
+        "duplicates": len(rejected) if dropped is None else int(dropped),
+    }
+    rewritten = getattr(round_result, "slots_rewritten", None)
+    if rewritten is not None:
+        tally["slots_rewritten"] = int(rewritten)
+    contexts = getattr(round_result, "dialogue_contexts", ()) or ()
+    if contexts:
+        tally["contexts"] = [
+            {
+                "slot": int(item.get("slot") or 0),
+                "intuition_id": str(item.get("intuition_id") or ""),
+                "rounds": int(item.get("rounds") or 0),
+                "truncated_rounds": int(item.get("truncated_rounds") or 0),
+                "accepted": bool(item.get("accepted")),
+            }
+            for item in contexts
+        ]
     first_pass = _first_pass_duplicates(round_result)
     if first_pass is not None:
         tally["first_pass_duplicates"] = first_pass
@@ -1419,18 +1463,18 @@ def _first_pass_duplicates(round_result: Any) -> int | None:
     """How many drafts the gate called duplicate before any rewrite.
 
     Counted from the round's own record rather than asked of it: every slot the
-    first judgement rejected either came back as a rewrite (``rewrite_attempts``
-    counts the ones that produced a draft) or was dropped where it stood
-    (``rejected`` entries still carrying ``rewritten=False``).  ``rejected``
-    alone is the number that *stay* duplicate, which is the other figure and not
-    this one.
+    first judgement rejected either entered the rewrite loop (``slots_rewritten``
+    counts those slots) or was dropped where it stood (``rejected`` entries still
+    carrying ``rewritten=False``).  ``rejected`` alone is not this figure: with up
+    to five attempts per slot it also holds the refused rewrites, and the number
+    that *stay* duplicate is ``dropped_slots``.
 
     ``None`` when the counts do not reconcile -- a round that claims a rewrite it
     did not record, or a first-pass count above the number of drafts it started
     from -- because a figure that contradicts the round is worse than no figure.
     """
 
-    rewrites = getattr(round_result, "rewrite_attempts", None)
+    rewrites = getattr(round_result, "slots_rewritten", None)
     rejected = getattr(round_result, "rejected", None)
     drafts = getattr(round_result, "drafts", None)
     if rewrites is None or rejected is None or drafts is None:
@@ -1440,6 +1484,39 @@ def _first_pass_duplicates(round_result: Any) -> int | None:
     if not 0 <= first_pass <= len(drafts):
         return None
     return first_pass
+
+
+def _mechanism_shares(proposals: Any) -> dict[str, Any] | None:
+    """The library's family distribution, over every row the memory holds.
+
+    The same function the judge's prompt uses, called on the same table: two
+    renderings of one number would eventually disagree, and the report exists to
+    say what the agent was actually shown.  ``None`` when this source has no
+    memory (the declared panels), which the reading reports as "not measured".
+    """
+
+    agent = getattr(proposals, "novelty_agent", None)
+    memory = getattr(agent, "memory", None) if agent is not None else None
+    if memory is None:
+        return None
+    from rdagent.scenarios.gf_quant.strategy.search.novelty import mechanism_family_shares
+
+    tags = [tuple(json.loads(row["mechanism_tags"] or "[]")) for row in memory.rows()]
+    return mechanism_family_shares(tags)
+
+
+def _embedding_payload(proposals: Any) -> dict[str, Any] | None:
+    """The embedding client's own counters, or ``None`` when there was no client.
+
+    The client is built lazily on the first retrieval, so a run whose agent chain
+    never reached the novelty gate has no object to read -- and that is reported
+    as "not measured", never as zero calls.
+    """
+
+    agent = getattr(proposals, "novelty_agent", None)
+    embedder = getattr(agent, "embedder", None) if agent is not None else None
+    payload = getattr(embedder, "as_payload", None)
+    return payload() if callable(payload) else None
 
 
 def _write_branch_results(report: Mapping[str, Any], proposals: Any) -> dict[str, Any]:

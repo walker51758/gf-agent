@@ -158,9 +158,18 @@ class RootRound:
     selected: tuple[Any, ...] = ()
     rejected: tuple[Any, ...] = ()
     dropped_slots: int = 0
-    rewrite_attempts: int = 0
+    #: How many slots entered the rewrite loop.  Not the number of rewrite calls:
+    #: a single slot can spend up to ``novelty.REWRITE_ATTEMPTS`` of those, and
+    #: the first-pass duplicate count the report derives from this has to be a
+    #: count of drafts.
+    slots_rewritten: int = 0
     error: str = ""
     outcomes: list[RootOutcome] = field(default_factory=list)
+    #: Per rewritten slot: how many conversation rounds it took, whether the
+    #: context was truncated, and the turns themselves.  Carried here so the
+    #: journal can show a slot's whole dialogue and the report can say how many
+    #: rounds we to the earlier ones -- see ``novelty._SlotDialogue``.
+    dialogue_contexts: tuple[dict[str, Any], ...] = ()
 
     @property
     def roots(self) -> list[RootOutcome]:
@@ -463,7 +472,14 @@ class AgentProposalSource:
             selected=accepted,
             rejected=tuple(getattr(outcome, "rejected", ()) or ()),
             dropped_slots=int(getattr(outcome, "dropped_slots", 0)),
-            rewrite_attempts=len(getattr(outcome, "rewritten_titles", ()) or ()),
+            # Slots, not rewrite calls: with up to five attempts per slot the two
+            # differ, and the first-pass duplicate count the report derives from
+            # this number has to be a count of drafts.
+            slots_rewritten=int(
+                getattr(outcome, "slots_rewritten", 0)
+                or len(getattr(outcome, "rewritten_titles", ()) or ())
+            ),
+            dialogue_contexts=tuple(getattr(outcome, "dialogue_contexts", ()) or ()),
         )
 
     def _record_draft(self, generation: Any, drafts: Sequence[Any]) -> None:
@@ -544,8 +560,26 @@ class AgentProposalSource:
         rewrites = tuple(getattr(outcome, "rewrites", ()) or ())
         accepted_ids = {str(getattr(item, "intuition_id", "")) for item in (getattr(outcome, "accepted", ()) or ())}
         rejected_ids = {str(getattr(item, "intuition_id", "")) for item in (getattr(outcome, "rejected", ()) or ())}
-        for original, rewritten in rewrites:
-            self._record_rewrite(original, rewritten, rejected_ids=rejected_ids, accepted_ids=accepted_ids)
+        contexts = {
+            str(item.get("intuition_id", "")): item
+            for item in (getattr(outcome, "dialogue_contexts", ()) or ())
+        }
+        # Which pair is the slot's last one.  The slot's whole dialogue is
+        # attached to that turn only: the same five rounds repeated on five
+        # events would multiply the journal for no extra information.
+        last_pair: dict[str, int] = {}
+        for index, (original, _) in enumerate(rewrites):
+            last_pair[str(getattr(original, "intuition_id", ""))] = index
+        for index, (original, rewritten) in enumerate(rewrites):
+            original_id = str(getattr(original, "intuition_id", ""))
+            self._record_rewrite(
+                original,
+                rewritten,
+                rejected_ids=rejected_ids,
+                accepted_ids=accepted_ids,
+                dialogue=contexts.get(original_id),
+                include_turns=last_pair.get(original_id) == index,
+            )
         # A duplicate whose rewrite produced no draft has no second turn to
         # record, so its drop is the turn: the tab still has to show that the
         # slot ended here rather than that the agent said nothing.
@@ -611,8 +645,16 @@ class AgentProposalSource:
         *,
         rejected_ids: set[str],
         accepted_ids: set[str],
+        dialogue: Mapping[str, Any] | None = None,
+        include_turns: bool = False,
     ) -> None:
-        """One duplicate's second turn: the idea it moved to, and whether it held."""
+        """One rewrite turn: the idea it moved to, whether it held, and the dialogue.
+
+        ``dialogue`` is the slot's conversation record.  ``include_turns`` adds
+        the rounds themselves -- every question and every answer -- and is set on
+        the slot's last turn only, because a reader follows the thread to its end
+        and the earlier turns would otherwise be repeated verbatim.
+        """
 
         new_id = str(getattr(rewritten, "intuition_id", ""))
         dropped = new_id in rejected_ids and new_id not in accepted_ids
@@ -626,22 +668,28 @@ class AgentProposalSource:
         title = f'rewrote "{_clip(getattr(original, "title", ""))}"'
         if tags:
             title += f" as {', '.join(tags[:2])}"
+        payload: dict[str, Any] = {
+            "original": {
+                "intuition_id": str(getattr(original, "intuition_id", "")),
+                "title": str(getattr(original, "title", "")),
+            },
+            "reason": str(getattr(original, "reason", "")),
+            "steer": str(getattr(original, "steer", "")),
+            "rewritten": _intuition_payload(rewritten),
+            "verdict": verdict,
+            "dropped": dropped,
+        }
+        if dialogue:
+            payload["dialogue_rounds"] = int(dialogue.get("rounds") or 0)
+            payload["context_truncated_rounds"] = int(dialogue.get("truncated_rounds") or 0)
+            if include_turns:
+                payload["dialogue"] = list(dialogue.get("turns") or ())
         self._say(
             _Origin(thread=intuition_thread(new_id), intuition_id=new_id or None),
             agent=AGENT_NOVELTY,
             phase=PHASE_REWRITE,
             title=title,
-            payload={
-                "original": {
-                    "intuition_id": str(getattr(original, "intuition_id", "")),
-                    "title": str(getattr(original, "title", "")),
-                },
-                "reason": str(getattr(original, "reason", "")),
-                "steer": str(getattr(original, "steer", "")),
-                "rewritten": _intuition_payload(rewritten),
-                "verdict": verdict,
-                "dropped": dropped,
-            },
+            payload=payload,
         )
 
     def produce_round(self) -> RootRound:

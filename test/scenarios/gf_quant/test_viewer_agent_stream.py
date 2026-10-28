@@ -360,6 +360,51 @@ class JournalWatcher(ScriptedStrategies):
 # ---- the source and the engine ----------------------------------------------
 
 
+class _HashEmbedder:
+    """Deterministic unit vectors, no network.
+
+    Each text hashes to a pseudo-random direction, which is what a real
+    embedding of an unrelated text looks like in a few hundred dimensions:
+    near-orthogonal.  Nothing here measures meaning -- the test needs the
+    retrieval path to run, and a stand-in that answered with constants would
+    make every cosine a tie.
+    """
+
+    def __init__(self, *, dimensions: int = 64) -> None:
+        self.model = "fake-embedding"
+        self.dimensions = dimensions
+        self.batch_size = 8
+        self.calls = 0
+
+    def vector(self, text: str) -> list[float]:
+        import hashlib
+
+        import numpy as np
+
+        seed = int(hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16], 16)
+        raw = np.random.default_rng(seed).normal(size=self.dimensions)
+        return (raw / np.linalg.norm(raw)).tolist()
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.calls += 1
+        return [self.vector(text) for text in texts]
+
+    def as_payload(self) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "dimensions": self.dimensions,
+            "batch_size": self.batch_size,
+            "calls": self.calls,
+            "batches": self.calls,
+            "texts_sent": 0,
+            "cache_hits": 0,
+            "retries": 0,
+            "failures": 0,
+            "last_error": "",
+            "reason": None,
+        }
+
+
 def _source(
     tmp_path: Path,
     *,
@@ -383,6 +428,7 @@ def _source(
         if rewrite is not None
         else (lambda draft: _parse(_draft(9, ["capex_cycle", "info_diffusion"]))[0]),
         run_id="run_stream",
+        embedder=_HashEmbedder(),
     )
     return AgentProposalSource(
         intuition_agent=IntuitionAgent(backend=backend, count=2),

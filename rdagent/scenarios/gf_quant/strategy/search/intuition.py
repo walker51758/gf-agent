@@ -663,6 +663,25 @@ class Generation:
 _EXPECTED = 5
 
 
+@dataclass(frozen=True)
+class RewriteTurn:
+    """一次改道调用的产物：交出的草稿，以及模型看到的提问与回答原文。
+
+    ``prompt`` / ``response`` 会被写进该槽位的对话历史，所以它们是这次调用**真的**
+    发出去和收回来的那两段文字，而不是事后再拼一份。测试替身回答时没有这两段，
+    留空即可——历史少一条比历史里出现一段没人说过的话好。
+
+    ``rewrite`` 曾经只返回一个元组（或一个草稿），调用方拿不到提问原文，也就没法
+    把改道做成真多轮；所以返回值改成这个对象，`drafts` 为空仍然等于「这个槽位没
+    产出」。
+    """
+
+    drafts: tuple[Any, ...] = ()
+    prompt: str = ""
+    response: str = ""
+    error: str = ""
+
+
 class _ClientAdapter:
     """Turn a callable into the ``create`` shape the agents use.
 
@@ -671,22 +690,48 @@ class _ClientAdapter:
     plain callable.  Accepting both means the production wiring and the test
     double travel through the same code path, which is the only way a test of
     the prompt can say anything about production.
+
+    ``uncounted`` selects the guard's bypass channel when the backend has one
+    (``LlmGuard`` does).  The novelty gate and the rewrites it triggers are not
+    part of the 200-call search budget, and the bypass is explicit rather than a
+    silent non-counting call: the guard still applies its timeout and its prompt
+    cache, and counts the calls in its own ``uncounted_calls``.  A backend
+    without the channel (a plain callable, a scripted test double) is used as
+    usual -- there is no counter to bypass.
     """
 
     def __init__(self, backend: Any, *, json_mode: bool = True) -> None:
         self.backend = backend
         self.json_mode = json_mode
 
-    def create(self, *, user_prompt: str, system_prompt: str, temperature: float | None = None) -> str:
+    def create(
+        self,
+        *,
+        user_prompt: str,
+        system_prompt: str,
+        temperature: float | None = None,
+        former_messages: Sequence[Mapping[str, Any]] | None = None,
+        uncounted: bool = False,
+    ) -> str:
         backend = self.backend
-        extra = {} if temperature is None else {"temperature": temperature}
+        extra: dict[str, Any] = {} if temperature is None else {"temperature": temperature}
+        # Only send the key when there is history: an empty list means the same
+        # thing to every backend, and omitting it keeps a caller that does not
+        # know about ``former_messages`` working unchanged.
+        if former_messages:
+            extra["former_messages"] = [dict(message) for message in former_messages]
         if hasattr(backend, "build_messages_and_create_chat_completion"):
-            return backend.build_messages_and_create_chat_completion(
+            method = backend.build_messages_and_create_chat_completion
+            if uncounted and hasattr(backend, "build_messages_and_create_chat_completion_uncounted"):
+                method = backend.build_messages_and_create_chat_completion_uncounted
+            return method(
                 user_prompt=user_prompt,
                 system_prompt=system_prompt,
                 json_mode=self.json_mode,
                 **extra,
             )
+        if uncounted and hasattr(backend, "create_uncounted"):
+            return backend.create_uncounted(user_prompt=user_prompt, system_prompt=system_prompt, **extra)
         return backend(user_prompt=user_prompt, system_prompt=system_prompt, **extra)
 
 
@@ -764,11 +809,22 @@ class IntuitionAgent:
         *,
         history: Sequence[Any] = (),
         taken: Sequence[str] = (),
-    ) -> tuple[Any, ...]:
-        """One rewrite for the duplicated slots.  Returns fewer on a bad response."""
+        former_messages: Sequence[Mapping[str, Any]] | None = None,
+    ) -> RewriteTurn:
+        """One rewrite for the duplicated slots.  Returns fewer on a bad response.
+
+        ``former_messages`` is this slot's side of the redirect dialogue: the
+        previous attempts and what the judge said about them.  It is sent as the
+        backend's own history so the model reads it as a conversation rather than
+        as another paragraph of instructions.
+
+        The call goes through the guard's uncounted channel: a rewrite is part of
+        the dedup step, and plan 7a keeps the 200-call ceiling for the search
+        itself.  The guard still applies its timeout and prompt cache.
+        """
 
         if not rejected:
-            return ()
+            return RewriteTurn()
         prompt = rewrite_prompt(
             rejected=rejected,
             families=self.families,
@@ -781,50 +837,76 @@ class IntuitionAgent:
                 user_prompt=prompt,
                 system_prompt=_SYSTEM,
                 temperature=INTUITION_TEMPERATURE,
+                former_messages=former_messages,
+                uncounted=True,
             )
             drafts = parse_intuitions(response, salt="rewrite")
         except (IntuitionFormatError, Exception) as exc:  # noqa: BLE001 - a failed rewrite drops the slot
-            # The return value is unchanged -- () has always meant "this slot
-            # produced nothing" -- but the sentence is kept, because the caller
-            # must be able to write the reason into the journal.  Silence here is
-            # what let four rewrites disappear without a trace: they came back
-            # with a whole trading instruction in ``direction``, every one was
-            # refused, and nothing in the run said so.
+            # The return value is unchanged -- an empty tuple has always meant
+            # "this slot produced nothing" -- but the sentence is kept, because
+            # the caller must be able to write the reason into the journal.
+            # Silence here is what let four rewrites disappear without a trace:
+            # they came back with a whole trading instruction in ``direction``,
+            # every one was refused, and nothing in the run said so.
             for _, draft in rejected:
                 key = str(getattr(draft, "intuition_id", "") or "")
                 if key:
                     self.rewrite_errors[key] = f"{type(exc).__name__}: {exc}"
-            return ()
+            return RewriteTurn(prompt=prompt, response="", error=f"{type(exc).__name__}: {exc}")
         for _, draft in rejected:
             self.rewrite_errors.pop(str(getattr(draft, "intuition_id", "") or ""), None)
-        return tuple(drafts)
+        return RewriteTurn(drafts=tuple(drafts), prompt=prompt, response=str(response or ""))
 
 
 class JudgeClient:
     """The judge's client: callable, and with the ``create`` the agent calls.
 
     ``NoveltyAgent.judge`` calls ``self.client.create(user_prompt=...,
-    system_prompt=...)`` and passes no temperature.  A bare function satisfies
-    the first half of that and not the second, and the failure is silent in the
-    worst possible direction: ``AttributeError`` is caught by the agent's
-    fail-closed handler and every draft is then recorded as a duplicate.  So the
-    object is both -- ``__call__`` for a caller that wants a plain function,
-    ``create`` for the agent -- and the temperature travels on both paths.
+    system_prompt=..., former_messages=...)`` and passes no temperature.  A bare
+    function satisfies the first half of that and not the second, and the failure
+    is silent in the worst possible direction: ``AttributeError`` is caught by
+    the agent's fail-closed handler and every draft is then recorded as a
+    duplicate.  So the object is both -- ``__call__`` for a caller that wants a
+    plain function, ``create`` for the agent -- and the temperature travels on
+    both paths.
+
+    The judgement goes through the guard's uncounted channel (plan 7a): dedup is
+    a per-round prerequisite, not part of the search's 200-call budget.  The
+    guard still applies its timeout and its prompt cache, and the call is counted
+    separately in ``uncounted_calls``.
     """
 
     def __init__(self, adapter: "_ClientAdapter", temperature: float) -> None:
         self._adapter = adapter
         self.temperature = float(temperature)
 
-    def create(self, *, user_prompt: str, system_prompt: str) -> str:
+    def create(
+        self,
+        *,
+        user_prompt: str,
+        system_prompt: str,
+        former_messages: Sequence[Mapping[str, Any]] | None = None,
+    ) -> str:
         return self._adapter.create(
             user_prompt=user_prompt,
             system_prompt=system_prompt,
             temperature=self.temperature,
+            former_messages=former_messages,
+            uncounted=True,
         )
 
-    def __call__(self, *, user_prompt: str, system_prompt: str) -> str:
-        return self.create(user_prompt=user_prompt, system_prompt=system_prompt)
+    def __call__(
+        self,
+        *,
+        user_prompt: str,
+        system_prompt: str,
+        former_messages: Sequence[Mapping[str, Any]] | None = None,
+    ) -> str:
+        return self.create(
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            former_messages=former_messages,
+        )
 
 
 def judge_backend(backend: Any, *, temperature: float = 0.2) -> JudgeClient:

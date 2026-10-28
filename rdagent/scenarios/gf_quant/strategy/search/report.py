@@ -96,6 +96,9 @@ LLM_COUNTER_FIELDS = (
     "timeouts",
     "timeout_seconds",
     "calls_by_method",
+    "uncounted_calls",
+    "uncounted_cache_hits",
+    "uncounted_by_method",
     "round_id",
     "cache_path",
 )
@@ -366,14 +369,24 @@ def _data_coverage(cache_root: str | Path | None) -> dict[str, Any]:
 def _llm_section(
     payload: Mapping[str, Any] | None,
     reason: str = "",
+    embedding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Plan 6.4's three guards, as the run's own guard counted them.
+    """Plan 6.4's three guards plus the dedup step's own two counters.
 
     Every number comes from the guard object and none is recomputed here: a
     total derived in the report would be a second version of the guard's count,
     and the two would disagree the day one of them changed.  What the report does
     compute is the one check a reader can make without the guard -- whether the
     counters close -- and it prints the verdict beside them.
+
+    ``calls`` is the search's own count, the one the 200-call ceiling applies to.
+    ``uncounted_calls`` is the novelty gate and the rewrites it triggered: plan
+    7a takes them out of the ceiling, and keeping the two columns apart is what
+    lets a reader see both without either borrowing the other's meaning.
+
+    ``embedding`` is the embedding client's payload.  It never goes through this
+    guard -- different endpoint, no prompt -- so it is a section of its own; it
+    is ``None`` when no client was ever built.
 
     ``payload is None`` means no guard was installed, and every field is null
     with the run's reason.  A zero would read as "the guard ran and counted
@@ -382,6 +395,7 @@ def _llm_section(
 
     blank: dict[str, Any] = dict.fromkeys(LLM_COUNTER_FIELDS)
     blank["reconciles"] = None
+    blank["embedding"] = dict(embedding) if embedding is not None else None
     if payload is None:
         return {
             **blank,
@@ -397,13 +411,19 @@ def _llm_section(
     section["reason"] = (
         None if not missing else "the guard payload does not carry " + ", ".join(missing)
     )
-    # A cache miss is every prompt that was not served from the cache: the calls
-    # actually made, plus the ones refused at the ceiling.  Printing the check
-    # lets a reader confirm the guard's arithmetic instead of trusting it.
-    counters = [section["calls"], section["cache_misses"], section["limit_hits"]]
+    # A cache miss is every prompt that was not served from the cache: the counted
+    # calls actually made, the uncounted ones, plus the calls refused at the
+    # ceiling.  Printing the check lets a reader confirm the guard's arithmetic
+    # instead of trusting it.
+    counters = [
+        section["calls"],
+        section["cache_misses"],
+        section["limit_hits"],
+        section["uncounted_calls"],
+    ]
     if all(isinstance(value, int) and not isinstance(value, bool) for value in counters):
-        calls, misses, refusals = counters
-        section["reconciles"] = misses == calls + refusals
+        calls, misses, refusals, uncounted = counters
+        section["reconciles"] = misses == calls + refusals + uncounted
     return section
 
 
@@ -480,16 +500,19 @@ def build_report(
     llm: Mapping[str, Any] | None = None,
     llm_reason: str = "",
     widen_cap: int | None = None,
+    mechanism_shares: Mapping[str, Any] | None = None,
+    embedding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Group every leaf under its branch, rank the readable ones, keep the rest.
 
     ``run_frequency`` is only the fallback label for a node that never named its
     own cadence; a node that chose one reports what it chose.
 
-    ``journal_events``, ``cache_root``, ``intuition_round``, ``llm`` and
-    ``widen_cap`` feed the sections the sidecar cannot answer (the readings, the
-    data coverage, the model calls and the arm).  Each is optional, and each says
-    in its own section what it would have needed when it is absent.
+    ``journal_events``, ``cache_root``, ``intuition_round``, ``llm``,
+    ``widen_cap``, ``mechanism_shares`` and ``embedding`` feed the sections the
+    sidecar cannot answer (the readings, the data coverage, the model calls, the
+    arm and the mechanism distribution).  Each is optional, and each says in its
+    own section what it would have needed when it is absent.
     """
 
     nodes = state.nodes
@@ -543,6 +566,7 @@ def build_report(
         branches=branches,
         journal_events=journal_events,
         intuition_round=intuition_round,
+        mechanism_shares=mechanism_shares,
     )
     return {
         "run_id": state.run_id,
@@ -584,7 +608,11 @@ def build_report(
         },
         "readings": readings,
         "data_coverage": _data_coverage(cache_root),
-        "llm": _llm_section(llm, llm_reason),
+        "llm": _llm_section(llm, llm_reason, embedding),
+        # The round's own tally, including each rewritten slot's dialogue length
+        # and any context truncation.  Kept here so the report can print it and
+        # so a reader can check the rejection rate against the round it came from.
+        "root_round": dict(intuition_round) if intuition_round is not None else None,
         "arm": _arm_section(journal_events, widen_cap, state.run_id),
         # Filled in by the run after the report is assembled, because it needs the
         # novelty memory handle and the writing happens against a live table.  The
@@ -815,6 +843,7 @@ def _reading_lines(readings: Mapping[str, Any]) -> list[str]:
         return []
     lines = ["## Readings", "", "| reading | value | basis |", "| --- | --- | --- |"]
     missing: list[str] = []
+    mechanism: Mapping[str, Any] | None = None
     # In the order plan 6.6 lists them, not alphabetically: a reader comparing two
     # rounds reads down the same column position, and the caller built the
     # mapping in that order.
@@ -822,6 +851,8 @@ def _reading_lines(readings: Mapping[str, Any]) -> list[str]:
         reading = readings[name] or {}
         value = reading.get("value")
         basis = str(reading.get("basis") or "")
+        if name == "mechanism_coverage" and reading.get("families") is not None:
+            mechanism = reading
         if value is None:
             lines.append(f"| `{name}` | — | not computed |")
             missing.append(f"- `{name}`: {reading.get('reason') or 'no reason recorded'}")
@@ -834,6 +865,49 @@ def _reading_lines(readings: Mapping[str, Any]) -> list[str]:
     if missing:
         lines.extend(missing)
         lines.append("")
+    if mechanism is not None:
+        lines.extend(_mechanism_lines(mechanism))
+    return lines
+
+
+def _mechanism_lines(reading: Mapping[str, Any]) -> list[str]:
+    """The twelve families' shares, then the ones outside the reference list.
+
+    The table row only carries the count of families seen; the distribution is
+    what a reader needs to know which mechanism has been mined to death.  The
+    outside list is separate on purpose (plan 7.4「报告里单列」): a label nobody
+    defined is evidence about the proposal layer, and folding it into a named
+    family would report a coverage that does not exist.
+    """
+
+    total = int(reading.get("total_records") or 0)
+    families = reading.get("families") or ()
+    outside = reading.get("outside") or ()
+    if not total or not families:
+        return []
+    lines = ["### Mechanism families", ""]
+    lines.append(
+        f"Cumulative over all {total} memory record(s); the shares sum to "
+        f"{float(reading.get('share_sum') or 0.0):.1%} because a record may carry 2-4 tags."
+    )
+    lines.append("")
+    lines.append("| family | share | records |")
+    lines.append("| --- | --- | --- |")
+    for row in families:
+        lines.append(
+            f"| `{row.get('tag')}` ({row.get('name')}) | {float(row.get('share') or 0.0):.1%} | "
+            f"{int(row.get('count') or 0)} |"
+        )
+    lines.append("")
+    if outside:
+        rendered = "、".join(
+            f"`{row.get('tag')}` {float(row.get('share') or 0.0):.1%}（{int(row.get('count') or 0)}）"
+            for row in outside
+        )
+        lines.append(f"- families outside the reference list: {rendered}")
+    else:
+        lines.append("- families outside the reference list: none")
+    lines.append("")
     return lines
 
 
@@ -863,11 +937,15 @@ def _coverage_lines(coverage: Mapping[str, Any]) -> list[str]:
 
 
 def _llm_lines(llm: Mapping[str, Any]) -> list[str]:
-    """The three model-call guards of plan 6.4, in one block.
+    """The model-call guards, the dedup bypass and the embedding endpoint.
 
     Printed even when nothing was counted, because "no guard was installed" is
     the answer to the question this section asks; a missing section would look
     like a report from before the field existed.
+
+    The counted and uncounted columns are printed as two lines rather than one
+    total: the ceiling applies to the first only (plan 7a), and a summed number
+    would hide which one it was applied to.
     """
 
     if not llm:
@@ -879,8 +957,12 @@ def _llm_lines(llm: Mapping[str, Any]) -> list[str]:
         lines.append("")
         return lines
     ceiling = "ceiling reached" if llm.get("hit_limit") else "below the ceiling"
-    lines.append(f"- calls: {calls} of a {llm.get('limit')}-call ceiling ({ceiling})")
+    lines.append(f"- search calls: {calls} of a {llm.get('limit')}-call ceiling ({ceiling})")
     lines.append(f"- refused at the ceiling: {llm.get('limit_hits')}")
+    lines.append(
+        f"- novelty calls (not counted against the ceiling): {llm.get('uncounted_calls')} "
+        f"({llm.get('uncounted_cache_hits')} served from the cache)"
+    )
     cache_path = llm.get("cache_path")
     where = f"file `{cache_path}`" if cache_path else "kept in memory only (the run named no cache directory)"
     lines.append(
@@ -894,15 +976,63 @@ def _llm_lines(llm: Mapping[str, Any]) -> list[str]:
     by_method = llm.get("calls_by_method") or {}
     if by_method:
         rendered = ", ".join(f"{name} {count}" for name, count in sorted(by_method.items()))
-        lines.append(f"- by call shape: {rendered}")
+        lines.append(f"- by call shape (search): {rendered}")
+    uncounted_by_method = llm.get("uncounted_by_method") or {}
+    if uncounted_by_method:
+        rendered = ", ".join(f"{name} {count}" for name, count in sorted(uncounted_by_method.items()))
+        lines.append(f"- by call shape (novelty): {rendered}")
+    embedding = llm.get("embedding")
+    if embedding is None:
+        lines.append("- embedding: not measured (no embedding client was built in this run)")
+    else:
+        lines.append(
+            f"- embedding: {embedding.get('calls')} request(s), {embedding.get('batches')} batch(es), "
+            f"{embedding.get('texts_sent')} text(s), {embedding.get('cache_hits')} cache hit(s), "
+            f"{embedding.get('retries')} retr(ies), {embedding.get('failures')} failure(s) "
+            f"(model {embedding.get('model')}, {embedding.get('batch_size')} per batch max)"
+        )
     if llm.get("reason"):
         lines.append(f"- note: {llm['reason']}")
     if llm.get("reconciles") is False:
         lines.append(
             f"> The guard's counters do not close: {llm.get('cache_misses')} cache misses against "
-            f"{calls} calls plus {llm.get('limit_hits')} refusals. The call count is the number the "
+            f"{calls} search calls plus {llm.get('limit_hits')} refusals plus "
+            f"{llm.get('uncounted_calls')} novelty calls. The search call count is the number the "
             "ceiling was applied to; read the other two with that in mind."
         )
+    lines.append("")
+    return lines
+
+
+def _round_lines(intuition_round: Mapping[str, Any] | None) -> list[str]:
+    """The redirect dialogues: how many rounds each slot used, and truncation.
+
+    Plan 9 asks the report to say how many conversation rounds a slot took and
+    whether the context was cut.  Both numbers come from the round's own record;
+    the turns themselves live in the journal, where a reader chasing a specific
+    slot can find them.
+
+    A truncation is printed as the number of rounds that were dropped, not as a
+    warning: "context truncated" without a count leaves a reader unable to tell
+    whether one round or all of them went missing.
+    """
+
+    if not intuition_round:
+        return []
+    contexts = intuition_round.get("contexts") or ()
+    if not contexts:
+        return []
+    lines = ["## Rewrite dialogue", ""]
+    for context in contexts:
+        outcome = "accepted" if context.get("accepted") else "dropped"
+        line = (
+            f"- slot {int(context.get('slot') or 0)}: {int(context.get('rounds') or 0)} round(s), "
+            f"{outcome}"
+        )
+        truncated = int(context.get("truncated_rounds") or 0)
+        if truncated:
+            line += f"; 上下文已截断，丢弃了最早 {truncated} 轮"
+        lines.append(line)
     lines.append("")
     return lines
 
@@ -1005,6 +1135,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.extend(_reading_lines(report.get("readings") or {}))
     lines.extend(_coverage_lines(report.get("data_coverage") or {}))
     lines.extend(_llm_lines(report.get("llm") or {}))
+    lines.extend(_round_lines(report.get("root_round")))
     lines.extend(_writeback_lines(report.get("intuition_writeback") or {}))
 
     for branch_index, branch in enumerate(report.get("branches") or (), start=1):
