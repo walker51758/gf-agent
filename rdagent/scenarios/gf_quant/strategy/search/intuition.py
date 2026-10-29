@@ -574,13 +574,17 @@ def intuition_prompt(
         (
             f"要求：\n"
             f"1. 恰好 {count} 条，机制互不相同。同一机制换个持有期或换个因子不算不同。\n"
-            "2. mechanism_tags 给 2 到 4 个标签，用小写英文短标签（如 earnings_quality）。\n"
+            f"2. mechanism_tags 给 {MIN_MECHANISM_TAGS} 到 {MAX_MECHANISM_TAGS} 个标签，"
+            "用小写英文短标签（如 earnings_quality）。\n"
             "3. signal_horizon_days 是这个逻辑预期多久被修正，用交易日整数，不是调仓间隔。\n"
             "4. direction 取 long_short / long_only / short_only / long_high / long_low 之一。"
             "long_short 是双边；long_only 单边做多、由因子自身方向决定多哪一头；short_only 单边做空；"
             "long_high 是单边做多因子值最高的一组（等价于 long_only 且因子方向为 +1），long_low 是其镜像。\n"
-            "5. failure_mode 写一个可观察的反证条件，不要写「市场不好」这类无法检验的话。\n"
-            "6. 不要写因子表达式、不要写代码、不要提回测参数。\n"
+            # 这条生成侧一直没写，重写侧也没有。解析器按长度拒收，一次就整条作废，
+            # 所以两个产出草稿的提示词都要写，数字取同一份常量。
+            f"5. universe 不超过 {MAX_TITLE_CHARS} 个字符（如「全部 A 股」）。\n"
+            "6. failure_mode 写一个可观察的反证条件，不要写「市场不好」这类无法检验的话。\n"
+            "7. 不要写因子表达式、不要写代码、不要提回测参数。\n"
         ),
     ]
     if feedback:
@@ -631,6 +635,12 @@ def rewrite_prompt(
                 "2. 机制必须与原草稿不同，也要与占用列表不同；换持有期、换因子不算新机制。\n"
                 "3. 字段与前一版相同：title / thesis / mechanism / mechanism_tags / signal_source / "
                 "signal_horizon_days / universe / direction / failure_mode。\n"
+                # 只报字段名不等于说了它能装什么。标签个数这条生成提示词一直写着，
+                # 重写提示词漏了：实测有重写稿带 5 个标签被解析器拒收，槽位第一次
+                # 尝试就死。universe 的 120 字符上限两边都没写，一并补在这里。
+                f"4. mechanism_tags 给 {MIN_MECHANISM_TAGS} 到 {MAX_MECHANISM_TAGS} 个标签，"
+                "用小写英文短标签（如 earnings_quality）。\n"
+                f"5. universe 不超过 {MAX_TITLE_CHARS} 个字符（如「全部 A 股」）。\n"
                 # The enum is restated because the field list above only names
                 # ``direction``.  Without this sentence four rewrites came back
                 # with a whole trading instruction in the field ("做空（或低配）…"),
@@ -638,7 +648,7 @@ def rewrite_prompt(
                 # Wording copied verbatim from :func:`intuition_prompt` so the two
                 # prompts cannot drift apart on the one field the parser checks
                 # against a closed set.
-                "4. direction 取 long_short / long_only / short_only / long_high / long_low 之一。"
+                "6. direction 取 long_short / long_only / short_only / long_high / long_low 之一。"
                 "long_short 是双边；long_only 单边做多、由因子自身方向决定多哪一头；short_only 单边做空；"
                 "long_high 是单边做多因子值最高的一组（等价于 long_only 且因子方向为 +1），long_low 是其镜像。\n"
             ),

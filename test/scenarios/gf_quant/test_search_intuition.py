@@ -16,6 +16,7 @@ import pytest
 
 from rdagent.scenarios.gf_quant.strategy.search.intuition import (
     DRAFTS_PER_ROUND,
+    MAX_TITLE_CHARS,
     IntuitionAgent,
     IntuitionFormatError,
     data_families_block,
@@ -29,6 +30,7 @@ from rdagent.scenarios.gf_quant.strategy.search.intuition_taxonomy import (
     MECHANISM_FAMILIES,
     KNOWN_TAGS,
     MIN_MECHANISM_TAGS,
+    MAX_MECHANISM_TAGS,
     canonical_tag,
     taxonomy_prompt_block,
 )
@@ -351,6 +353,35 @@ def test_rewrite_prompt_restates_the_direction_enum() -> None:
     for direction in ("long_short", "long_only", "short_only", "long_high", "long_low"):
         assert direction in prompt, f"the rewrite prompt does not name {direction}"
     assert "direction 取" in prompt
+
+
+def test_both_prompts_say_how_many_tags_and_how_long_universe() -> None:
+    """The two structural rules, in every prompt that asks for a draft.
+
+    A real run lost a slot on its first attempt to five tags: the checker counts
+    them and refuses the batch, so the rule has to be in the prompt that asks for
+    the rewrite and not only in the prompt that asks for the first draft.  The
+    universe ceiling was in neither.  Both numbers now come from the constants the
+    checker uses, so a prompt cannot agree with itself about a wrong number; this
+    asserts the sentences are actually in both texts, one prompt at a time.
+    """
+
+    (draft,) = parse_intuitions(json.dumps([_draft(0)], ensure_ascii=False))
+    prompts = {
+        "generation": intuition_prompt(families=MECHANISM_FAMILIES),
+        "rewrite": rewrite_prompt(
+            rejected=[(0, draft)],
+            families=MECHANISM_FAMILIES,
+            history=(),
+            data_families=(),
+            taken=(),
+        ),
+    }
+    for name, prompt in prompts.items():
+        assert (
+            f"{MIN_MECHANISM_TAGS} 到 {MAX_MECHANISM_TAGS} 个标签" in prompt
+        ), f"the {name} prompt does not say how many tags a draft may carry"
+        assert f"不超过 {MAX_TITLE_CHARS} 个字符" in prompt, f"the {name} prompt does not cap universe"
 
 
 def test_agent_rewrite_returns_nothing_on_a_bad_response() -> None:
