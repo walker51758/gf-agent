@@ -57,6 +57,11 @@ body {
 .app {
   display: grid;
   grid-template-rows: auto auto auto auto auto;
+  /* One column, and its width is the width of the window.  Left to itself the
+     grid sized the column to the widest block on the page, so on a narrow
+     window one long row could make the whole page wider than the window and
+     every part of it would then scroll sideways. */
+  grid-template-columns: minmax(0, 1fr);
   min-height: 100vh;
   gap: 8px;
   padding: 10px;
@@ -111,6 +116,8 @@ body {
   font-family: var(--sans);
   font-size: 12px;
   max-width: 420px;
+  /* A long run id must not push the header wider than the window. */
+  min-width: 0;
 }
 
 .picker-small {
@@ -122,6 +129,10 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
+  /* On a narrow screen the badge, the run id and the three run buttons do not
+     fit on one line, and a status bar that overflows the header hides the
+     badge the reader came to look at.  They wrap instead. */
+  flex-wrap: wrap;
 }
 
 .badge {
@@ -170,6 +181,7 @@ body {
 .stat .v {
   font-family: var(--mono);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .gauge {
@@ -285,11 +297,15 @@ body {
   align-items: center;
   gap: 10px;
   flex: 1 1 420px;
-  min-width: 320px;
+  /* The floor of 320px was here to keep the scrubber usable, but it was also a
+     floor on the width of the whole page: below it the bar overflowed
+     sideways instead of wrapping onto a second line. */
+  min-width: 0;
 }
 
 .scrubber {
-  flex: 1;
+  flex: 1 1 160px;
+  min-width: 0;
   accent-color: var(--accent);
 }
 
@@ -298,6 +314,11 @@ body {
   font-size: 11px;
   color: var(--muted);
   white-space: nowrap;
+  /* The readout keeps its shape on one line and gives up the tail rather than
+     widening the bar past the edge of the window. */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .replay-reason {
@@ -807,18 +828,21 @@ tr.is-not-taken td:first-child { color: #9aa7b8; }
 }
 
 /* ---- the observatory ---------------------------------------------------- */
-/* A full-width reading of the run under the tree: the conversation, the
-   decisions, the branch summaries, and the two coverage cards the page already
-   had.  The panel gets a real height rather than a share of the viewport --
-   a transcript needs a fixed viewport of its own for "keep my place" to mean
+/* A full-width reading of the run: the log, the conversation, the decisions,
+   the branch summaries, and the two coverage cards the page already had.  It
+   sits directly under the run and replay controls, because the log is what a
+   reader watches while a search is going and burying it under the tree put
+   its filters and its first records below the fold of a 1280x720 screen.
+   The panel gets a real height rather than a share of the viewport -- a
+   transcript needs a fixed viewport of its own for "keep my place" to mean
    anything -- and grows with its content up to a cap, after which each pane
-   scrolls inside itself.  The document still scrolls: this is the last section
-   on the page, and a tall ledger must not become a strip. */
+   scrolls inside itself.  The document still scrolls: the tree is under it
+   now, and a tall ledger must not become a strip. */
 .observatory {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   gap: 0;
-  min-height: 420px;
+  min-height: 0;
   min-width: 0;
   background: var(--panel);
   border: 1px solid var(--border);
@@ -865,12 +889,19 @@ tr.is-not-taken td:first-child { color: #9aa7b8; }
   font-family: var(--mono);
   font-size: 11px;
   color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
+/* The band the panes are read in.  Its height is a share of the window
+   rather than a fixed number of pixels, so on a short screen the log still
+   gets a readable band -- its filters, its context and a screenful of
+   records -- while the head of the tree, with its Fit button, stays on the
+   first screen below it. */
 .obs-body {
   display: grid;
-  min-height: 420px;
-  max-height: min(78vh, 780px);
+  min-height: min(420px, 56vh);
+  max-height: min(640px, 64vh);
   min-width: 0;
 }
 
@@ -2163,4 +2194,339 @@ tr.is-selected td { background: #1b2634; }
 
 .card-box-body {
   white-space: pre-wrap;
+}
+
+/* On a narrow window the tree and the reading panel stop sharing a row.
+   Side by side they are wider than the window -- a 300px reading column
+   beside a tree that has been squeezed to a strip -- and the pair together
+   are what pushed the page sideways.  The tree keeps the width, the detail
+   panel moves under it, and both stay readable. */
+@media (max-width: 900px) {
+  .stage {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+  }
+
+  .canvas-panel {
+    height: min(520px, 68vh);
+  }
+
+  .detail {
+    max-height: 60vh;
+  }
+
+  /* The replay bar's parts sit side by side while there is room for them and
+     stack when there is not.  Side by side, the width of all of them together
+     is the width the page needs, and on a narrow window that was more than
+     the window had: the bar pushed the whole page sideways. */
+  .replaybar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .replay-controls {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  /* The log's own context block takes most of the band when the window is
+     this narrow, so the band is allowed to be taller here: the tree is under
+     it and stacked, and a taller band costs nothing but a longer page. */
+  .obs-body {
+    max-height: min(760px, 88vh);
+  }
+}
+
+/* ---- the flow log ------------------------------------------------------ */
+/* The log is the reader's path through a run: every record the search wrote,
+   in the order it wrote them.  It is dense on purpose -- one line per record,
+   with the evidence one click away -- because a run writes hundreds of records
+   and the reader is looking for the three that mattered.
+
+   The stage and the severity are written out in words, so the colours below
+   only reinforce a difference the text already carries. */
+
+#pane-log {
+  grid-template-rows: auto auto minmax(0, 1fr);
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.log-context {
+  padding: 8px 14px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.log-context-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.log-context-title {
+  margin: 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.log-context-state {
+  font-size: 12px;
+  color: var(--accent);
+}
+
+/* The context is a set of label and value pairs, and it is read across rather
+   than down: the label sits beside its value in a narrow column so eighteen
+   of them fit in three columns instead of eighteen rows. */
+.log-context .kv {
+  display: grid;
+  /* The floor of 320px is a measure, not a promise: on a narrow
+     window it has to give, or the context block scrolls sideways. */
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+  gap: 0 24px;
+}
+
+.log-context .kv-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.log-context .kv-k { flex: 0 0 150px; }
+.log-context .kv-v { flex: 1 1 auto; }
+
+.log-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.log-filters,
+.log-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.log-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.log-filter-label {
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.log-search {
+  width: 130px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 12px;
+  padding: 3px 6px;
+}
+
+.log-counts {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.log-follow.is-active {
+  color: #cfe3ff;
+  border-color: var(--accent);
+}
+
+.log-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  padding: 2px 0 24px;
+}
+
+.log-entry {
+  position: relative;
+  border-bottom: 1px solid var(--border);
+}
+
+.log-entry > summary {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 14px 5px 28px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 13px;
+}
+
+.log-entry > summary::-webkit-details-marker { display: none; }
+.log-entry > summary::marker { content: ''; }
+
+.log-entry > summary::before {
+  content: '\25B8';
+  position: absolute;
+  left: 10px;
+  top: 5px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.log-entry[open] > summary::before { content: '\25BE'; }
+.log-entry > summary:hover { background: var(--panel); }
+
+.log-seq {
+  flex: 0 0 44px;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.log-time {
+  flex: 0 0 62px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.log-stage {
+  flex: 0 0 84px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.log-kind {
+  flex: 0 0 66px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.log-node {
+  flex: 0 0 78px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--accent);
+}
+
+.log-line {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.log-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.log-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+/* The severity and the stage are both written out in the row, so the colours
+   only reinforce what the text already says. */
+.log-entry[data-severity="warn"] .log-title { color: #f2cc60; }
+.log-entry[data-severity="error"] .log-title { color: #ffb4ad; }
+.log-entry[data-stage="think"] .log-stage { color: #b79ae0; }
+.log-entry[data-stage="propose"] .log-stage { color: #d0a24a; }
+.log-entry[data-stage="choose"] .log-stage { color: #8fb8d8; }
+.log-entry[data-stage="measure"] .log-stage { color: #7ee2b8; }
+
+.log-body {
+  padding: 8px 14px 12px 28px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.log-group { margin-top: 10px; }
+
+.log-group-title {
+  margin: 0 0 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.log-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.log-list li {
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
+
+.log-raw { margin-top: 10px; }
+
+.log-raw-head {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.log-raw-body {
+  margin: 6px 0 0;
+  padding: 8px;
+  max-height: 340px;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.log-body table.grid tr.is-chosen td {
+  background: #16202e;
+  color: #cfe3ff;
+}
+
+/* On a narrow screen the fixed columns give up their width first: the record
+   number, the clock and the stage are the least useful of the six once the
+   line itself has to fit. */
+@media (max-width: 1200px) {
+  .log-entry > summary { gap: 8px; }
+  .log-seq { flex-basis: 34px; }
+  .log-time { flex-basis: 54px; }
+  .log-stage { flex-basis: 66px; }
+  .log-kind { flex-basis: 56px; }
+  .log-node { flex-basis: 64px; }
+  .log-context .kv { grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); }
 }

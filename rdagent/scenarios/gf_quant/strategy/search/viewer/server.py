@@ -35,7 +35,14 @@ from rdagent.scenarios.gf_quant.strategy.search.control import (
     read_control_state,
     write_control_state,
 )
-from rdagent.scenarios.gf_quant.strategy.search.isolation import production_paths
+from rdagent.scenarios.gf_quant.strategy.search.data_cache import (
+    CACHE_MANIFEST,
+    describe_universe,
+)
+from rdagent.scenarios.gf_quant.strategy.search.isolation import (
+    production_paths,
+    repository_root,
+)
 from rdagent.scenarios.gf_quant.strategy.search.journal import (
     EVENT_EVALUATE,
     EVENT_EXPAND,
@@ -131,6 +138,52 @@ def node_cards(entry: RunEntry) -> dict[str, dict[str, Any]]:
     )
 
 
+#: Reads of the report and of a cache manifest, cached on the file's own size
+#: and mtime.  Both are written once and then stay put, and the page polls every
+#: second and a half: without the cache the server would re-read a couple of
+#: megabytes of report on every poll.
+_REPORT_CACHE: dict[str, tuple[int, float, dict[str, Any]]] = {}
+_UNIVERSE_CACHE: dict[str, tuple[int, float, dict[str, Any]]] = {}
+
+
+def _report_facts(directory: Path) -> dict[str, Any]:
+    """The two things the viewer reads out of a run's report.
+
+    The report is a couple of megabytes and the page polls every second and a
+    half, so the file is read once per state and only the parts the viewer
+    asks about are kept: the run's own cadence, and the cache's description of
+    the universe the run scored against.
+    """
+
+    path = directory / REPORT_FILENAME
+    try:
+        stat = path.stat()
+    except OSError:
+        _REPORT_CACHE.pop(str(path), None)
+        return {}
+    key = str(path)
+    cached = _REPORT_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime:
+        return cached[2]
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        payload = {}
+    if not isinstance(payload, Mapping):
+        payload = {}
+    coverage = payload.get("data_coverage")
+    facts: dict[str, Any] = {
+        "rebalance_frequency": payload.get("rebalance_frequency"),
+        # Which run wrote the report.  The universe the report reprints belongs
+        # to that run, and a journal can hold a later run than the one that
+        # wrote it.
+        "run_id": str(payload.get("run_id") or ""),
+        "data_coverage": dict(coverage) if isinstance(coverage, Mapping) else None,
+    }
+    _REPORT_CACHE[key] = (stat.st_size, stat.st_mtime, facts)
+    return facts
+
+
 def _run_cadence(entry: RunEntry) -> str:
     """The cadence a node inherits when it names none, as the run recorded it.
 
@@ -141,18 +194,134 @@ def _run_cadence(entry: RunEntry) -> str:
     run at.
     """
 
-    if entry.sidecar is None:
-        return DEFAULT_REBALANCE_FREQUENCY
-    report = entry.sidecar.parent / REPORT_FILENAME
-    if not report.exists():
-        return DEFAULT_REBALANCE_FREQUENCY
-    try:
-        payload = json.loads(report.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return DEFAULT_REBALANCE_FREQUENCY
-    if isinstance(payload, Mapping) and payload.get("rebalance_frequency"):
-        return str(payload["rebalance_frequency"])
+    frequency = _report_facts(entry.directory).get("rebalance_frequency")
+    if frequency:
+        return str(frequency)
     return DEFAULT_REBALANCE_FREQUENCY
+
+
+def _cache_universe(root: Path) -> dict[str, Any]:
+    """What the cache at ``root`` holds, as the cache itself measures it.
+
+    The same helper the report uses, so the number the viewer shows and the
+    number the report prints are one measurement rather than two.
+    """
+
+    manifest = root / CACHE_MANIFEST
+    try:
+        stat = manifest.stat()
+    except OSError:
+        _UNIVERSE_CACHE.pop(str(root), None)
+        return {}
+    key = str(root)
+    cached = _UNIVERSE_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime:
+        return cached[2]
+    description = describe_universe(root)
+    _UNIVERSE_CACHE[key] = (stat.st_size, stat.st_mtime, description)
+    return description
+
+
+def _resolve_cache_root(recorded: str) -> Path | None:
+    """The cache directory a report named, or ``None`` when it cannot be found.
+
+    A run started from the repository root names its cache relatively; a run
+    given an absolute path names it absolutely.  Both are resolved, the
+    relative one against the repository the run belonged to rather than against
+    wherever the server happens to be running.
+    """
+
+    candidate = Path(recorded)
+    if candidate.is_absolute():
+        return candidate if candidate.is_dir() else None
+    try:
+        rooted = repository_root() / candidate
+    except RuntimeError:
+        return None
+    return rooted if rooted.is_dir() else None
+
+
+def run_universe(
+    entry: RunEntry, events: Sequence[Mapping[str, Any]] | None = None
+) -> dict[str, Any] | None:
+    """How many names the run scored against, and which index they came from.
+
+    Three places record it, and the first one that answers wins:
+
+    1. the run's own opening event, which a run writes before it spends
+       anything and which therefore answers for a run that is still going;
+    2. the report the run wrote when it ended, which reprints the cache's own
+       description of the universe;
+    3. the cache the report names, read through the same helper the report
+       uses, which is what an archive written before either of the first two
+       existed can still answer.
+
+    The alias the tree and the agents use -- ``csi_all`` -- says which book was
+    traded and is never a source for the count.  An older sample run carries
+    the same alias as a full-index one, so a count read off the alias would
+    report a sample's sixty names as a universe of five thousand.
+
+    ``None`` means the run recorded nothing about the size of its universe,
+    which is a different answer from a universe of no names and is drawn as a
+    dash on screen.
+    """
+
+    for event in reversed(list(events or ())):
+        if not isinstance(event, Mapping) or event.get("event") != EVENT_RUN_START:
+            continue
+        count = event.get("universe_symbol_count")
+        code = str(event.get("universe_index_code") or "")
+        measured = isinstance(count, int) and count > 0
+        if measured or code:
+            return {
+                "symbol_count": int(count) if measured else None,
+                "index_code": code,
+                "run_id": str(event.get("run_id") or ""),
+                "source": "run_start",
+            }
+        break
+
+    report = _report_facts(entry.directory)
+    # Which run wrote the report, and therefore which run's universe the
+    # numbers below belong to.
+    report_run = str(report.get("run_id") or "")
+    coverage = report.get("data_coverage")
+    if not isinstance(coverage, Mapping):
+        return None
+    universe = coverage.get("universe")
+    if isinstance(universe, Mapping):
+        count = universe.get("symbol_count")
+        code = str(universe.get("index_code") or "")
+        measured = isinstance(count, int) and count > 0
+        if measured or code:
+            return {
+                "symbol_count": int(count) if measured else None,
+                "index_code": code,
+                "universe_rule": str(universe.get("universe_rule") or ""),
+                "run_id": report_run,
+                "source": "report",
+            }
+    recorded = str(coverage.get("cache_root") or "")
+    if not recorded:
+        return None
+    root = _resolve_cache_root(recorded)
+    if root is None:
+        return None
+    description = _cache_universe(root)
+    count = int(description.get("symbol_count") or 0)
+    code = str(description.get("index_code") or "")
+    if not count and not code:
+        return None
+    return {
+        "symbol_count": count or None,
+        "index_code": code,
+        "universe_rule": str(description.get("universe_rule") or ""),
+        "run_id": report_run,
+        # Read from the cache's manifest now, not measured when the run ran: the
+        # cache may have been rebuilt since.  The page says so where it shows
+        # the number.
+        "source": "cache",
+    }
 
 
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -164,6 +333,7 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/viewer.css": ("viewer.css", "text/css; charset=utf-8"),
     "/policy.js": ("policy.js", "application/javascript; charset=utf-8"),
+    "/logview.js": ("logview.js", "application/javascript; charset=utf-8"),
     "/viewer.js": ("viewer.js", "application/javascript; charset=utf-8"),
 }
 
@@ -498,11 +668,21 @@ def status_for(
         "best_node": None,
         "last_event_t": None,
         "events": 0,
+        # Which run this reading describes: the newest one in the journal.  The
+        # page needs it to know whether the facts it is holding belong to the
+        # run it is showing, or to a later run that replaced it.
+        "run_id": entry.run_id,
+        # How many names the run scored against, when the run recorded it.  A
+        # dash rather than a zero when nothing recorded it: the run may have
+        # been scored against a universe this viewer cannot measure.
+        "universe": None,
     }
     if not entry.has_journal:
+        base["universe"] = run_universe(entry)
         return base
     events = journal_events(entry.journal) if stream is None else list(stream)
     if not events:
+        base["universe"] = run_universe(entry)
         return base
     latest = str(events[-1].get("run_id", ""))
     scoped = [event for event in events if str(event.get("run_id", "")) == latest]
@@ -563,6 +743,8 @@ def status_for(
         base["stalled"] = False
 
     base["state"] = state
+    base["run_id"] = latest
+    base["universe"] = run_universe(entry, scoped)
     base["evaluations"] = evaluations
     base["cache_hits"] = cache_hits
     base["best_node"] = best_node
@@ -846,6 +1028,7 @@ __all__ = [
     "journal_events",
     "make_server",
     "resolve_run",
+    "run_universe",
     "serve",
     "status_for",
 ]

@@ -114,7 +114,7 @@ def _draft(index: int, tags: list[str] | None = None) -> dict[str, Any]:
         "signal_source": "财务报表",
         "signal_horizon_days": 120,
         "universe": "全部 A 股",
-        "direction": "long_short",
+        "direction": "long_only",
         "failure_mode": "若营运资本上升的样本在随后两季毛利率没有系统性下滑，则此逻辑不成立。",
     }
 
@@ -255,6 +255,9 @@ class ScriptedFactors:
         feedback: str = "",
         existing: Sequence[str] = (),
         avoid: Sequence[str] = (),
+        factor_directive: str = "",
+        earlier_recommendations: Sequence[str] = (),
+        must_keep: Sequence[str] = (),
     ) -> tuple[tuple[FactorDraft, ...], ...]:
         self.calls += 1
         if self._sets:

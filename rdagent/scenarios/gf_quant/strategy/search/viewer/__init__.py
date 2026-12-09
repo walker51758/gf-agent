@@ -7,9 +7,10 @@ import; the viewer is imported by one command and is allowed to pull in
 server itself is reached through :func:`rdagent...search.viewer_server` so that
 importing this package does not start a listener either.
 
-The page it serves is three static files under ``assets/``.  There is no build
-step and no CDN: the machine this runs on has no route to one, and a tool for
-inspecting a search that quietly needed the network would be worse than none.
+The page it serves is a handful of static files under ``assets/``.  There is
+no build step and no CDN: the machine this runs on has no route to one, and a
+tool for inspecting a search that quietly needed the network would be worse than
+none.
 """
 
 from rdagent.scenarios.gf_quant.strategy.search.viewer.server import (

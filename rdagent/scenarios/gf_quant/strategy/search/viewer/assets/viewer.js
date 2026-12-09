@@ -70,6 +70,20 @@ const has = (v, fallback) => (v === null || v === undefined ? fallback : v);
 const fmtQ = (v) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(4) : DASH);
 const fmt2 = (v) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : DASH);
 
+// A candidate row's own Q, as the tables print it.  A measurement the evaluator
+// withheld is still a number -- the diagnostics need it -- and the table says
+// so beside it rather than printing it as a reading.
+const candidateOwnQText = (candidate) => {
+  const shown = fmtQ(candidate.own_q);
+  return candidate.measurement_valid === false ? `${shown} (withheld)` : shown;
+};
+
+// Whether these candidates carry a prior at all.  A run that does not write one
+// would otherwise print a column of dashes beside real numbers.
+const candidatesHavePrior = (candidates) => arr(candidates).some(
+  (candidate) => typeof candidate.prior === 'number' && Number.isFinite(candidate.prior),
+);
+
 const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
 // A quant reads a Sharpe, a turnover and a drawdown, not a float64.  Six
@@ -177,7 +191,17 @@ const state = {
   // The active tab is page state rather than DOM state, because every poll
   // rebuilds the pane below it and a class on a button would be the only thing
   // left holding the operator's choice.
-  tab: 'talk',
+  tab: 'log',
+  // The log's own reading position: which records are on screen, which of them
+  // are open, and whether the list follows the newest one.  Kept here rather
+  // than in the document so a poll cannot lose it.
+  logFilters: { stage: '', agent: '', severity: '', node: '' },
+  logOpen: new Map(),      // record key -> whether its body is expanded
+  logRows: new Map(),      // record key -> the row already on screen
+  logControls: {},         // the filter controls, so their values can be reset
+  logCounts: null,         // the line that counts what is on screen
+  logFollow: true,         // stick to the newest record as it arrives
+  logPlaced: -1,           // where the page last put the list
   talkHidden: new Set(),   // roles the operator has switched off
   talkBranchOnly: false,   // restrict the transcript to the selected node's branch
   talkOpen: new Map(),     // turn key -> whether its body is expanded
@@ -191,13 +215,15 @@ const refs = {};
 function bindRefs() {
   const ids = [
     'run-picker', 'status-badge', 'run-id', 'stat-credits', 'stat-phi', 'stat-phi-fill',
-    'stat-nodes', 'stat-evals', 'stat-cache', 'stat-window', 'stat-universe', 'stat-seed',
+    'stat-nodes', 'stat-evals', 'stat-cache', 'stat-window', 'stat-universe', 'stat-names',
+    'stat-seed',
     'stat-last-event', 'error-strip', 'mode-live', 'mode-replay', 'play-btn', 'speed-select',
     'scrubber', 'scrub-readout', 'replay-reason', 'fit-btn', 'tree-svg', 'canvas-wrap',
     'node-tip', 'detail-panel', 'factor-coverage', 'credit-flow',
     'ctl-pause', 'ctl-resume', 'ctl-stop',
-    'stat-agent-turns', 'observatory', 'obs-meta', 'pane-talk', 'pane-decisions',
-    'pane-branches', 'pane-coverage', 'talk-bar', 'talk-scroll',
+    'stat-agent-turns', 'observatory', 'obs-meta', 'pane-log', 'pane-talk',
+    'pane-decisions', 'pane-branches', 'pane-coverage', 'talk-bar', 'talk-scroll',
+    'log-context', 'log-bar', 'log-scroll', 'log-rows', 'log-none', 'log-message',
   ];
   for (const id of ids) {
     refs[camel(id)] = document.getElementById(id);
@@ -264,6 +290,19 @@ async function loadRuns() {
   return runs;
 }
 
+// The name a run carries in the picker.  A saved run lives in a directory whose
+// name is the same for every run -- "sidecar" is what the search writes -- so
+// the label names the run's own path instead, which is what tells two of them
+// apart.  The option's value is the run's path and does not change.
+function runPickerLabel(run) {
+  const id = str(run && run.id);
+  const parts = id.split('/').filter(Boolean);
+  if (parts.length > 1 && parts[parts.length - 1] === 'sidecar') {
+    return parts.slice(0, parts.length - 1).join('/');
+  }
+  return str(run && run.label, id) || id;
+}
+
 function renderRunPicker() {
   const picker = refs.runPicker;
   const previous = state.runId;
@@ -276,13 +315,18 @@ function renderRunPicker() {
     const option = el('option');
     option.value = str(run.id);
     const nodes = num(run.nodes, 0);
-    option.textContent = `${str(run.label, str(run.id))} \u2014 ${nodes} nodes \u2014 ${run.has_journal === true ? 'journal' : 'no journal'}`;
+    option.textContent = `${runPickerLabel(run)} \u2014 ${nodes} nodes \u2014 ${run.has_journal === true ? 'journal' : 'no journal'}`;
     picker.appendChild(option);
   }
   if (previous) picker.value = previous;
 }
 
 async function selectRun(runId) {
+  // The previous run's poll timer is disarmed before anything is awaited.  It
+  // would otherwise fire while this run's first fetch was still in the air,
+  // ask for the whole journal a second time, and leave every event on the page
+  // twice -- which is what doubled the replay's counters.
+  clearTimeout(state.pollTimer);
   state.runId = runId;
   state.runMeta = state.runs.find((run) => str(run.id) === runId) || null;
   state.sidecar = null;
@@ -307,6 +351,15 @@ async function selectRun(runId) {
   state.talkFocusApplied = null;
   state.talkBranchOnly = false;
   state.talkHidden = new Set();
+  // A node filter names a node of the run that was on screen a moment ago, so
+  // it does not carry to the next run.  The stage, the voice and the severity
+  // are questions about the reader rather than about the run, and they do.
+  state.logFilters.node = '';
+  state.logOpen = new Map();
+  state.logRows = new Map();
+  state.logFollow = true;
+  state.logPlaced = -1;
+  if (state.logControls && state.logControls.node) state.logControls.node.value = '';
   // A new run is a new reading position, and the panel's record of what it shows
   // names a node of the old run.  Clearing it is what lets the first panel of the
   // new run be built rather than suppressed as a match.
@@ -397,11 +450,22 @@ function schedulePoll() {
 }
 
 async function poll() {
+  // The run this poll is about, named before the request goes out.  A response
+  // that lands after the reader has picked another run belongs to the run they
+  // left, and putting its events into this run's list mixes two runs'
+  // records together.
+  const runId = state.runId;
   try {
-    const payload = await apiGet(`/api/events?run=${encodeURIComponent(state.runId)}&since=${state.lastSeq}`);
+    const payload = await apiGet(`/api/events?run=${encodeURIComponent(runId)}&since=${state.lastSeq}`);
+    if (runId !== state.runId) return;
     if (isObj(payload)) {
       const incoming = arr(payload.events).filter(isObj);
       for (const event of incoming) {
+        const seq = num(event.seq, -1);
+        // An event the page already holds is not appended again.  A repeated
+        // fetch -- the same journal asked for twice -- would otherwise leave
+        // every record on the page twice and count each evaluation twice.
+        if (seq <= state.lastSeq) continue;
         state.events.push(event);
         state.lastSeq = Math.max(state.lastSeq, num(event.seq, state.lastSeq));
         if (CARD_EVENTS.has(str(event.event))) {
@@ -449,6 +513,11 @@ function blankNode(id, depth) {
     taken: null,
     offered_truncated: false,
     evaluated: false,
+    // The sequence number of the measurement that produced this node's result.
+    // A node's result is final the moment it is measured, so this is what
+    // tells the page whether the reading was already available at the point
+    // being replayed.
+    evaluatedAt: null,
     gate_passed: false,
     gate_failures: [],
     q_value: null,
@@ -469,6 +538,9 @@ function blankNode(id, depth) {
     // The engine's own reading, carried by the sidecar and by the evaluate
     // event.  The tree shows this, not an average recomputed from q_sum/q_valid.
     own_q: null,
+    // The best Q found anywhere below this node, as the engine's back
+    // propagation recorded it.
+    subtree_best: null,
     // Which of the four proposal programs built this node.  Written by the
     // engine on the expand record and again on the evaluate record, and by the
     // sidecar per node; the tree colours an edge by it and never guesses.
@@ -498,7 +570,15 @@ function ensureNode(nodes, id, depth) {
 // cannot disagree.  Both numbers come from the engine's own reading; the gate is
 // shown beside it as its own marker.
 function nodeQ(node) {
-  const card = ViewerPolicy.cardFor(node && node.node_id, state.cards);
+  if (!node) return null;
+  // A node the log has not measured yet has no reading at all.  The card is the
+  // server's copy of the finished measurement, so taking its number for such a
+  // node would show a result from the future -- and the finished tree holds
+  // that number even when the reader is looking at a moment before it.
+  const measured = node.evaluated === true
+    || (typeof node.own_q === 'number' && Number.isFinite(node.own_q));
+  if (!measured) return null;
+  const card = ViewerPolicy.cardFor(node.node_id, state.cards);
   return ViewerPolicy.qValue(node, card);
 }
 
@@ -868,6 +948,14 @@ function replayEvents(events, upto, rootHint) {
   let runStart = null;
   let runEnd = null;
   let stopReason = null;
+  // What the run looked like at this point in the log, and whether it had
+  // announced itself yet.  The header's badge reads these while the page
+  // replays: the server's own reading covers the whole journal, so it would
+  // say "running" for a run that had already ended by the time the reader is
+  // looking.
+  let runState = 'idle';
+  let sawStart = false;
+  let lastT = null;
 
   ensureNode(nodes, rootId, 0);
 
@@ -877,12 +965,26 @@ function replayEvents(events, upto, rootHint) {
     if (!isObj(event)) continue;
     const seq = num(event.seq, index);
     lastSeq = seq;
+    lastT = num(event.t, lastT);
 
     switch (str(event.event)) {
       case 'run_start': {
         runStart = event;
+        sawStart = true;
         if (str(event.root_id)) rootId = str(event.root_id);
         ensureNode(nodes, rootId, 0);
+        // A continuation opens a new budget and a new ledger, so the counters
+        // restart with it.  Carrying the earlier run's spend forward put that
+        // run's credits beside the newer run's budget, and the header then read
+        // as a spend no run had ever made.  The tree is not reset: the nodes
+        // the new run inherited are still the nodes that exist.
+        creditsSpent = 0;
+        evaluations = 0;
+        cacheHits = 0;
+        lastPhi = null;
+        runState = 'running';
+        runEnd = null;
+        stopReason = null;
         break;
       }
       case 'select': {
@@ -947,6 +1049,10 @@ function replayEvents(events, upto, rootHint) {
         if (!node) break;
         const valid = event.valid_q === undefined ? true : event.valid_q === true;
         node.evaluated = true;
+        // The sequence number of the measurement.  A node's result is final the
+        // moment it is measured, so this is what tells the page whether the
+        // reading was already available at the position being replayed.
+        node.evaluatedAt = seq;
         node.gate_passed = event.gate_passed === undefined ? valid : event.gate_passed === true;
         node.gate_failures = arr(event.gate_failures).map((value) => str(value));
         const q = typeof event.q === 'number' && Number.isFinite(event.q) ? event.q : null;
@@ -979,8 +1085,21 @@ function replayEvents(events, upto, rootHint) {
         if (!node.edge_kind && evaluated && str(evaluated.edge_kind)) {
           node.edge_kind = str(evaluated.edge_kind);
         }
-        if (node.credits_charged === null && evaluated
-            && typeof evaluated.credits_charged === 'number' && Number.isFinite(evaluated.credits_charged)) {
+        // The record the engine wrote for the measured node carries the sums the
+        // tree keeps: how much Q the node has collected and how many of those
+        // readings were valid.  They are the log's to say, and a reader
+        // scrubbing back must not see the finished run's numbers on a node the
+        // log has not measured yet.
+        if (evaluated && typeof evaluated.q_sum === 'number' && Number.isFinite(evaluated.q_sum)) {
+          node.q_sum = evaluated.q_sum;
+        }
+        if (evaluated && typeof evaluated.q_valid === 'number' && Number.isFinite(evaluated.q_valid)) {
+          node.q_valid = evaluated.q_valid;
+        }
+        // The charge belongs to the measurement: the expansion record carries
+        // the node's charge before it was measured, which is zero.
+        if (evaluated && typeof evaluated.credits_charged === 'number'
+            && Number.isFinite(evaluated.credits_charged)) {
           node.credits_charged = evaluated.credits_charged;
         }
         if (node.terminal === null && evaluated && (evaluated.terminal === true || evaluated.terminal === false)) {
@@ -1005,12 +1124,26 @@ function replayEvents(events, upto, rootHint) {
         // Post-state snapshots.  They are assigned, never re-derived: the engine
         // folds every valid Q along the path, and re-deriving that here would
         // only reproduce an approximation of a number we were handed exactly.
+        // The engine writes two numbers per visited node: the node's own Q and
+        // the best Q found anywhere below it.  Older journals wrote a single
+        // `q_value` under the node's own name, so both spellings are read --
+        // otherwise every ancestor's score is silently dropped for every run
+        // written by the current engine.
         for (const entry of arr(event.visited).filter(isObj)) {
           const node = ensureNode(nodes, str(entry.node_id), 0);
           if (!node) continue;
           node.visits = num(entry.visits, node.visits);
-          const q = entry.q_value;
-          if (typeof q === 'number' && Number.isFinite(q)) node.q_value = q;
+          const own = typeof entry.own_q === 'number' && Number.isFinite(entry.own_q)
+            ? entry.own_q
+            : typeof entry.q_value === 'number' && Number.isFinite(entry.q_value)
+              ? entry.q_value : null;
+          if (own !== null) {
+            node.own_q = own;
+            node.q_value = own;
+          }
+          if (typeof entry.subtree_best === 'number' && Number.isFinite(entry.subtree_best)) {
+            node.subtree_best = entry.subtree_best;
+          }
         }
         break;
       }
@@ -1042,17 +1175,23 @@ function replayEvents(events, upto, rootHint) {
         break;
       }
       case 'state': {
-        if (str(event.state) === 'stopped') stopReason = 'stopped by the operator';
+        const kind = str(event.state);
+        if (kind === 'stopped') stopReason = 'stopped by the operator';
+        else if (kind === 'paused') runState = 'paused';
+        else if (kind === 'resumed') runState = 'running';
         break;
       }
       case 'run_end': {
         runEnd = event;
+        runState = event.stopped === true ? 'stopped' : 'finished';
         break;
       }
       default:
         break;
     }
   }
+
+  if (runState === 'idle' && sawStart) runState = 'running';
 
   return {
     source: 'journal',
@@ -1068,6 +1207,8 @@ function replayEvents(events, upto, rootHint) {
     lastPhi,
     lastExpandedId,
     lastSeq,
+    lastT,
+    runState,
     runStart,
     runEnd,
     stopReason,
@@ -1172,12 +1313,30 @@ function firstRoot(nodes) {
 // each side only fills what the other left empty.  A node's factor set and its
 // specs are fixed at creation, so filling them from the flushed sidecar cannot
 // leak future state into a replayed prefix.
+// The fields a node is born with.  They are fixed the moment the node is
+// created, so a copy of them from the sidecar cannot show a reader a result
+// that had not happened yet at the position being read.
+const CREATION_FIELDS = ['signal', 'gating', 'composition', 'config_hash'];
+// The fields a measurement produces.  These are the log's to say: the sidecar
+// holds the finished run's numbers, and a reader scrubbing back must not see
+// them on a node the log has not measured yet.  A journal that never wrote one
+// of them leaves it absent rather than borrowing the sidecar's value.
+const MEASUREMENT_FIELDS = ['metrics', 'skip_reason', 'q_sum', 'q_valid',
+  'credits_charged', 'terminal'];
+
 function enrichFromSidecar(view, sidecarNodes) {
   if (!sidecarNodes || !sidecarNodes.size) return;
+  // A run with no journal is read from the sidecar alone, so every field comes
+  // from it.  A run with a journal is read from the journal, and the sidecar
+  // only supplies what the journal could not have known.
+  const journalled = view.source === 'journal';
+  const fields = journalled
+    ? CREATION_FIELDS
+    : CREATION_FIELDS.concat(MEASUREMENT_FIELDS);
   for (const [id, node] of view.nodes) {
     const ref = sidecarNodes.get(id);
     if (!ref) continue;
-    for (const key of ['signal', 'gating', 'composition', 'metrics', 'config_hash', 'skip_reason']) {
+    for (const key of fields) {
       if (node[key] === null || node[key] === undefined) node[key] = ref[key];
     }
     if ((!Array.isArray(node.factor_names) || !node.factor_names.length)
@@ -1188,22 +1347,21 @@ function enrichFromSidecar(view, sidecarNodes) {
         && Array.isArray(ref.path) && ref.path.length && view.source === 'sidecar') {
       node.path = ref.path.slice();
     }
-    if (node.q_sum === null || node.q_sum === undefined) node.q_sum = ref.q_sum;
-    if (node.q_valid === null || node.q_valid === undefined) node.q_valid = ref.q_valid;
     if (node.edge_label === null || node.edge_label === undefined) node.edge_label = ref.edge_label;
     if (!node.detail) node.detail = ref.detail;
-    if (!node.cached && ref.cached) node.cached = ref.cached;
-    if (!node.gate_failures.length && ref.gate_failures.length) node.gate_failures = ref.gate_failures.slice();
     // The sidecar names every node's program, so a run read without its journal
     // still colours its edges.  The four program names and the engine's own
     // bookkeeping kinds both travel in `edge_kind`; the tree colours the four
     // and leaves the rest neutral.
     if (!node.edge_kind && str(ref.edge_kind)) node.edge_kind = str(ref.edge_kind);
-    if (node.credits_charged === null && typeof ref.credits_charged === 'number') {
-      node.credits_charged = ref.credits_charged;
-    }
-    if (node.terminal === null && (ref.terminal === true || ref.terminal === false)) {
-      node.terminal = ref.terminal;
+    // The measurement's own facts, which start out holding a value rather than
+    // nothing and so cannot go through the list above.  A run read from its
+    // journal takes them from the journal.
+    if (!journalled) {
+      if (!node.cached && ref.cached) node.cached = true;
+      if (!node.gate_failures.length && ref.gate_failures.length) {
+        node.gate_failures = ref.gate_failures.slice();
+      }
     }
   }
 }
@@ -1458,8 +1616,8 @@ function renderDisconnected() {
     refs.statusBadge.textContent = 'offline';
     refs.runId.textContent = DASH;
     for (const ref of [refs.statCredits, refs.statPhi, refs.statNodes, refs.statEvals,
-      refs.statCache, refs.statWindow, refs.statUniverse, refs.statSeed, refs.statLastEvent,
-      refs.statAgentTurns]) {
+      refs.statCache, refs.statWindow, refs.statUniverse, refs.statNames, refs.statSeed,
+      refs.statLastEvent, refs.statAgentTurns]) {
       ref.textContent = DASH;
     }
     refs.statPhiFill.style.width = '0%';
@@ -1495,7 +1653,13 @@ function ledgerFor(view) {
   const endCredits = isObj(end.credits) ? end.credits : {};
   const replaying = state.view === 'replay' && view.source === 'journal';
 
-  const total = num(has(live.total, start.total_credits), 0);
+  // The budget belongs to a run, so while the page replays the denominator
+  // has to come from the run the cursor is in and not from the newest run the
+  // server is watching.  A continued run resets its budget, so the newer run's
+  // total beside the older run's spend read as a spend no run had ever made.
+  const total = replaying
+    ? num(start.total_credits, 0)
+    : num(has(live.total, start.total_credits), 0);
   let spent;
   if (replaying) {
     spent = num(view.creditsSpent, 0);
@@ -1522,6 +1686,63 @@ function ledgerFor(view) {
   return { total, spent, phi, cacheHits, evaluations };
 }
 
+// The run the page is showing.  While it replays, that is the run the cursor
+// is in and not the newest one the tree belongs to: the sidecar holds the
+// later run's id, so a reader scrubbing back into an earlier run was being
+// told the name of a run they were not looking at.
+function runIdFor(view) {
+  const replaying = state.view === 'replay' && view.source === 'journal';
+  const fromStart = str(view.runStart && view.runStart.run_id);
+  const fromSidecar = str(state.sidecar && state.sidecar.run_id);
+  const fallback = str(state.runId, DASH);
+  return replaying
+    ? str(fromStart, str(fromSidecar, fallback))
+    : str(fromSidecar, str(fromStart, fallback));
+}
+
+// How many names the run on screen scored against, and where that number
+// came from.  The header's own universe stat keeps the alias the tree and the
+// agents trade under, because that is the identity the run was built on; this
+// is the size of the book behind it.
+//
+// The facts the server carries describe one run -- the newest one in the
+// journal -- and while the page replays, the run under the cursor may be an
+// earlier one.  Putting the newer run's count beside the older run's numbers
+// is the same mistake as borrowing its budget, so the server's facts are used
+// only when they are the cursor's run's own; otherwise the run's own opening
+// is asked, and a run that recorded neither is drawn as a dash rather than as
+// a zero, because no names measured is not the same as no measurement taken.
+function measuredUniverse(view) {
+  const replaying = state.view === 'replay' && view.source === 'journal';
+  const status = state.status;
+  const facts = isObj(status) && isObj(status.universe) ? status.universe : {};
+  const start = isObj(view.runStart) ? view.runStart : {};
+  const cursorRun = str(start.run_id);
+  const newestRun = str(status && status.run_id);
+  const factsRun = str(facts.run_id);
+  const serverScoped = !replaying
+    || (!!cursorRun && cursorRun === newestRun && (!factsRun || factsRun === cursorRun));
+  const count = num(has(serverScoped ? facts.symbol_count : null, start.universe_symbol_count), null);
+  const code = str(has(serverScoped ? facts.index_code : null, start.universe_index_code));
+  const source = serverScoped ? str(facts.source) : 'run_start';
+  const text = count === null && !code
+    ? DASH
+    : (count === null ? code : (code ? `${count} \u00b7 ${code}` : String(count)));
+  return { text: text, title: universeTitle(source) };
+}
+
+// Where the number came from, said where the reader can see it.  A number
+// read from the cache's manifest now is not a number measured when the run
+// ran, and the page says which of the two it is showing.
+function universeTitle(source) {
+  if (source === 'run_start') return 'measured when the run started';
+  if (source === 'report') return 'measured from the cache when the run ended';
+  if (source === 'cache') {
+    return 'read from the cache\u2019s manifest now; not measured when the run ran';
+  }
+  return '';
+}
+
 function clockText(t) {
   const seconds = num(t, NaN);
   if (!Number.isFinite(seconds)) return DASH;
@@ -1532,17 +1753,20 @@ function clockText(t) {
 
 function renderHeader(view) {
   const status = state.status;
-  const liveState = str(status && status.state, 'idle');
+  // While the page replays, the badge says what the run looked like at the
+  // cursor rather than what it looks like now: the server's reading covers the
+  // whole journal, so a finished run would still say "running".
+  const replaying = state.view === 'replay' && view && view.source === 'journal';
+  const liveState = replaying
+    ? str(view.runState, 'idle')
+    : str(status && status.state, 'idle');
   refs.statusBadge.dataset.state = liveState;
   refs.statusBadge.textContent = liveState;
   refs.statusBadge.title = liveState === 'stopped' ? 'click to resume watching this run' : '';
   refs.statusBadge.style.cursor = liveState === 'stopped' ? 'pointer' : 'default';
   renderControls();
 
-  refs.runId.textContent = str(
-    state.sidecar && state.sidecar.run_id,
-    str(view.runStart && view.runStart.run_id, str(state.runId, DASH)),
-  );
+  refs.runId.textContent = runIdFor(view);
 
   const ledger = ledgerFor(view);
   refs.statCredits.textContent = ledger.total > 0 ? `${ledger.spent} / ${ledger.total}` : `${ledger.spent}`;
@@ -1558,8 +1782,11 @@ function renderHeader(view) {
   const to = str(start.evaluation_end);
   refs.statWindow.textContent = from || to ? `${from || '?'} ${ARROW} ${to || '?'}` : DASH;
   refs.statUniverse.textContent = str(start.universe, DASH);
+  const measured = measuredUniverse(view);
+  refs.statNames.textContent = measured.text;
+  refs.statNames.title = measured.title;
   refs.statSeed.textContent = start.seed === undefined ? DASH : str(start.seed);
-  refs.statLastEvent.textContent = clockText(status && status.last_event_t);
+  refs.statLastEvent.textContent = clockText(replaying ? view.lastT : (status && status.last_event_t));
 }
 
 // ---- tree canvas --------------------------------------------------------
@@ -2221,6 +2448,19 @@ function renderDetail(view) {
   panel.dataset.panelNode = str(state.selected, '\u0000');
 }
 
+// The server's card for a node, but only once the node has been measured.  A
+// node's result is final the moment it is measured, so a card for a node the
+// log has not reached yet would put a reading from the future on screen -- and
+// a reader scrubbing back through a run must not see one.  A run with no
+// journal has no order to be wrong about, so its card is used as it comes.
+function cardAtCursor(view, node) {
+  const card = ViewerPolicy.cardFor(node.node_id, state.cards);
+  if (!card) return null;
+  if (!view || view.source !== 'journal') return card;
+  if (num(node.evaluatedAt, -1) < 0) return null;
+  return card;
+}
+
 function buildDetail(panel, view, node) {
   if (!node) {
     panel.appendChild(el('p', 'empty',
@@ -2245,7 +2485,7 @@ function buildDetail(panel, view, node) {
   // is already in the card, and printing both would be two sources for one
   // number.  A live run's nodes get cards from /api/cards as soon as the poll
   // sees them, so the fallback is left for a node the server has never described.
-  const card = ViewerPolicy.cardFor(node.node_id, state.cards);
+  const card = cardAtCursor(view, node);
   if (card) {
     panel.appendChild(renderCard(card));
   } else {
@@ -2551,35 +2791,43 @@ function renderOfferedActions(view, node) {
   }
   const taken = isObj(event.taken) ? str(event.taken.label) : str(event.chosen_label);
   const offered = arr(event.offered);
+  // The prior is one term of the old score.  A run that does not write one
+  // would print a column of dashes beside the labels, so the column is there
+  // only when a row carries a prior.
+  const showPrior = candidatesHavePrior(offered)
+    || candidatesHavePrior(isObj(event.taken) ? [event.taken] : []);
   const rows = [];
   for (const action of offered) {
     const label = str(action.label);
     const isTaken = label === taken;
+    const cells = [
+      { text: isTaken ? `${label} \u2605` : label, title: str(action.detail) },
+      { text: str(action.kind), title: str(action.detail) },
+      { text: isTaken ? 'taken' : 'not taken' },
+    ];
+    if (showPrior) cells.push({ text: fmtQ(action.prior), numeric: true });
     rows.push({
       cls: isTaken ? 'is-winner' : 'is-not-taken',
-      cells: [
-        { text: isTaken ? `${label} \u2605` : label, title: str(action.detail) },
-        { text: str(action.kind), title: str(action.detail) },
-        { text: isTaken ? 'taken' : 'not taken' },
-        { text: fmtQ(action.prior), numeric: true },
-      ],
+      cells: cells,
     });
   }
   if (taken && !offered.some((action) => str(action.label) === taken)) {
+    const cells = [
+      { text: `${taken} \u2605` },
+      { text: str(isObj(event.taken) ? event.taken.kind : '') },
+      { text: 'taken' },
+    ];
+    if (showPrior) {
+      cells.push({ text: fmtQ(isObj(event.taken) ? event.taken.prior : null), numeric: true });
+    }
     rows.push({
       cls: 'is-winner',
-      cells: [
-        { text: `${taken} \u2605` },
-        { text: str(isObj(event.taken) ? event.taken.kind : '') },
-        { text: 'taken' },
-        { text: fmtQ(isObj(event.taken) ? event.taken.prior : null), numeric: true },
-      ],
+      cells: cells,
     });
   }
-  body.appendChild(tableScroll(dataTable(
-    [{ label: 'action' }, { label: 'kind' }, { label: '' }, { label: 'prior', numeric: true }],
-    rows,
-  )));
+  const columns = [{ label: 'action' }, { label: 'kind' }, { label: '' }];
+  if (showPrior) columns.push({ label: 'prior', numeric: true });
+  body.appendChild(tableScroll(dataTable(columns, rows)));
   if (event.offered_truncated === true) {
     body.appendChild(el('p', 'note', 'The journal recorded only the first of the actions offered here.'));
   }
@@ -2590,7 +2838,7 @@ function renderOfferedActions(view, node) {
 }
 
 // The most recent select event this node appeared in, with every sibling that
-// was scored alongside it.  own q, the normalised q and the prior-scaled bonus
+// was scored alongside it.  own q, the normalised q and the exploration bonus
 // side by side are what separates "lost on a worse backtest" from "lost on an
 // exploration term it could not catch up on".
 function renderSelectionBreakdown(view, node) {
@@ -2611,34 +2859,37 @@ function renderSelectionBreakdown(view, node) {
     body.appendChild(el('p', 'note', 'The select event recorded no candidate scores.'));
     return section('selection score breakdown', body);
   }
+  // The prior is one term of the old score.  A run that does not write one
+  // would print a column of dashes beside real numbers, so the column is
+  // there only when a row carries a prior.
+  const showPrior = candidatesHavePrior(candidates);
   const rows = candidates.map((candidate) => {
     const label = str(candidate.label, str(candidate.child_id));
     const isWinner = !!chosen && label === chosen;
+    const cells = [
+      // Same rule as the ledger's hop table: the label is the identity, and
+      // the aside's tables scroll rather than hide it behind a tooltip.
+      { text: isWinner ? `${label} \u2605` : label, title: label },
+      { text: candidateOwnQText(candidate), numeric: true },
+      { text: fmtQ(candidate.q_norm), numeric: true },
+    ];
+    if (showPrior) cells.push({ text: fmtQ(candidate.prior), numeric: true });
+    cells.push({ text: fmtQ(candidate.bonus), numeric: true });
+    cells.push({ text: fmtQ(candidate.score), numeric: true });
     return {
       cls: isWinner ? 'is-winner' : 'is-not-taken',
-      cells: [
-        // Same rule as the ledger's hop table: the label is the identity, and
-        // the aside's tables scroll rather than hide it behind a tooltip.
-        { text: isWinner ? `${label} \u2605` : label, title: label },
-        { text: fmtQ(candidate.own_q), numeric: true },
-        { text: fmtQ(candidate.q_norm), numeric: true },
-        { text: fmtQ(candidate.prior), numeric: true },
-        { text: fmtQ(candidate.bonus), numeric: true },
-        { text: fmtQ(candidate.score), numeric: true },
-      ],
+      cells: cells,
     };
   });
-  body.appendChild(tableScroll(dataTable(
-    [
-      { label: 'action' },
-      { label: 'own q', numeric: true },
-      { label: 'q norm', numeric: true },
-      { label: 'prior', numeric: true },
-      { label: 'bonus', numeric: true },
-      { label: 'score', numeric: true },
-    ],
-    rows,
-  )));
+  const columns = [
+    { label: 'action' },
+    { label: 'own q', numeric: true },
+    { label: 'q norm', numeric: true },
+  ];
+  if (showPrior) columns.push({ label: 'prior', numeric: true });
+  columns.push({ label: 'bonus', numeric: true });
+  columns.push({ label: 'score', numeric: true });
+  body.appendChild(tableScroll(dataTable(columns, rows)));
   return section('selection score breakdown', body);
 }
 
@@ -2652,7 +2903,7 @@ function renderSelectionBreakdown(view, node) {
 // which costs the reader their scroll offset inside the pane and restarts any
 // running CSS animation -- so an unchanged reading must not touch the DOM.
 
-const TAB_KEYS = ['talk', 'decisions', 'branches', 'coverage'];
+const TAB_KEYS = ['log', 'talk', 'decisions', 'branches', 'coverage'];
 
 const ROLE_GLYPHS = {
   intuition: 'I', novelty: 'N', factor: 'F', strategy: 'S', critique: 'C', other: '?',
@@ -2791,14 +3042,15 @@ function renderObservatory(view) {
       button.classList.toggle('is-active', active);
       button.setAttribute('aria-selected', active ? 'true' : 'false');
     }
-    const pane = { talk: refs.paneTalk, decisions: refs.paneDecisions, branches: refs.paneBranches,
-      coverage: refs.paneCoverage }[key];
+    const pane = { log: refs.paneLog, talk: refs.paneTalk, decisions: refs.paneDecisions,
+      branches: refs.paneBranches, coverage: refs.paneCoverage }[key];
     if (pane) pane.hidden = key !== state.tab;
   }
   // Exactly one tab renders, and it is the tab the header has to describe, so
   // the summary comes back from that pane and goes to the header here.
   let summary = '';
-  if (state.tab === 'decisions') summary = renderDecisions(view);
+  if (state.tab === 'log') summary = renderLog(view);
+  else if (state.tab === 'decisions') summary = renderDecisions(view);
   else if (state.tab === 'branches') summary = renderBranches(view);
   else if (state.tab === 'coverage') summary = renderCoverage(view);
   else summary = renderTalk(view);
@@ -2814,6 +3066,25 @@ function setTab(key) {
 // One message for every pane, so a disconnected page never looks like a run
 // that had nothing to say.
 function renderObservatoryEmpty(message) {
+  // The log keeps its shell.  The context box, the filter bar and the list are
+  // permanent parts of the page, so a message about a run that is not on
+  // screen belongs inside the list.  Wiping the pane here detached the whole
+  // shell, and every later write went to a node that was no longer on the
+  // page -- which left the pane showing its loading line for ever.
+  if (refs.paneLog) {
+    for (const box of [refs.logContext, refs.logBar]) {
+      if (!box) continue;
+      delete box.dataset.signature;
+      box.replaceChildren();
+    }
+    if (refs.logRows) {
+      refs.logRows.replaceChildren();
+      state.logRows = new Map();
+    }
+    state.logCounts = null;
+    state.logControls = {};
+    logMessage(message);
+  }
   for (const pane of [refs.paneDecisions, refs.paneBranches]) {
     if (!pane) continue;
     delete pane.dataset.signature;
@@ -4256,41 +4527,43 @@ function hopBlock(hop, index) {
     scale = Math.max(scale, Math.abs(num(candidate.q_norm, 0)), Math.abs(num(candidate.bonus, 0)));
   }
 
+  // The prior is one term of the old score.  A run that does not write one
+  // would print a column of dashes beside real numbers, so the column is
+  // there only when a row carries a prior.
+  const showPrior = candidatesHavePrior(candidates);
   const rows = candidates.map((candidate) => {
     const label = str(candidate.label, str(candidate.child_id));
     const isWinner = (winnerLabel && label === winnerLabel)
       || (winnerId && str(candidate.child_id) === winnerId);
+    const cells = [
+      // The full label, not a 30-character cut: an action id is how a candidate
+      // is identified, and the table scrolls sideways anyway.  `title` stays for
+      // the pointer path, but nothing depends on hovering here.
+      { text: isWinner ? `${label} \u2605` : label, title: label },
+      { text: candidateOwnQText(candidate), numeric: true },
+      { text: fmtQ(candidate.q_norm), numeric: true },
+    ];
+    if (showPrior) cells.push({ text: fmtQ(candidate.prior), numeric: true });
+    cells.push({ text: fmtQ(candidate.bonus), numeric: true });
+    cells.push({ text: fmtQ(candidate.score), numeric: true });
+    cells.push({ node: scoreBars(candidate, scale) });
+    cells.push({ text: candidate.terminal === true ? 'yes' : candidate.terminal === false ? 'no' : DASH });
     return {
       cls: isWinner ? 'is-winner' : 'is-not-taken',
-      cells: [
-        // The full label, not a 30-character cut: an action id is how a candidate
-        // is identified, and the table scrolls sideways anyway.  `title` stays for
-        // the pointer path, but nothing depends on hovering here.
-        { text: isWinner ? `${label} \u2605` : label, title: label },
-        { text: fmtQ(candidate.own_q), numeric: true },
-        { text: fmtQ(candidate.q_norm), numeric: true },
-        { text: fmtQ(candidate.prior), numeric: true },
-        { text: fmtQ(candidate.bonus), numeric: true },
-        { text: fmtQ(candidate.score), numeric: true },
-        { node: scoreBars(candidate, scale) },
-        { text: candidate.terminal === true ? 'yes' : candidate.terminal === false ? 'no' : DASH },
-      ],
+      cells: cells,
     };
   });
-  block.appendChild(tableScroll(domTable(
-    [
-      { label: 'candidate' },
-      { label: 'own q', numeric: true },
-      { label: 'q norm', numeric: true },
-      { label: 'prior', numeric: true },
-      { label: 'bonus', numeric: true },
-      { label: 'score', numeric: true },
-      { label: 'q norm / bonus' },
-      { label: 'terminal' },
-    ],
-    rows,
-    'hop-table',
-  )));
+  const columns = [
+    { label: 'candidate' },
+    { label: 'own q', numeric: true },
+    { label: 'q norm', numeric: true },
+  ];
+  if (showPrior) columns.push({ label: 'prior', numeric: true });
+  columns.push({ label: 'bonus', numeric: true });
+  columns.push({ label: 'score', numeric: true });
+  columns.push({ label: 'q norm / bonus' });
+  columns.push({ label: 'terminal' });
+  block.appendChild(tableScroll(domTable(columns, rows, 'hop-table')));
   return block;
 }
 
@@ -4671,6 +4944,391 @@ function renderCreditFlow(view) {
     + `${view.cacheHits ? ` (${view.cacheHits} served from cache, not charged)` : ''}.`));
 }
 
+// ---- the flow log -------------------------------------------------------
+// One chronological list of everything the run did, in the order it did it.
+//
+// The list is the reader's path through a run: what was asked, what came back,
+// what was refused, what was chosen, what it measured, and what the search did
+// next.  The tree answers "which configurations exist"; this answers "what
+// happened", which the tree cannot.
+//
+// Three things make it usable while a run is still going.
+//
+//   * A row that is already on screen keeps its element.  The list is
+//     reconciled rather than rebuilt, so a text selection inside a row
+//     survives the next poll and an open row stays open.
+//   * The list follows the newest record only while the reader is already at
+//     the bottom.  A reader who has scrolled up to read something is not
+//     dragged back down by the next record.
+//   * A record's detail is built the first time it is opened.  Six hundred
+//     records with their evidence already in the document would cost more than
+//     the page is worth; six hundred closed rows cost one line each.
+
+// The records the log shows.  While the page replays, that is the prefix up
+// to the cursor: a reader scrubbing back sees the run as it was, and what came
+// after the cursor is gone rather than merely hidden.
+function logEvents() {
+  const upto = state.view === 'replay' ? state.replayIndex : state.events.length - 1;
+  return state.events.slice(0, Math.max(upto, 0) + 1);
+}
+
+function logRowsFor(events) {
+  const rows = [];
+  for (const event of arr(events)) {
+    if (!isObj(event)) continue;
+    rows.push(ViewerLog.describe(event));
+  }
+  return rows;
+}
+
+// Whether the list is showing its newest record.  The page's own scroll is
+// recognised by the position the page put the list at, so a page following a
+// live run cannot mistake its own scroll for the reader's and switch the
+// follow off.
+function logAtBottom() {
+  const scroll = refs.logScroll;
+  if (!scroll) return true;
+  return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32;
+}
+
+function scrollLogToEnd() {
+  const scroll = refs.logScroll;
+  if (!scroll) return;
+  scroll.scrollTop = scroll.scrollHeight;
+  state.logPlaced = scroll.scrollTop;
+}
+
+// The line that stands in for the list when there is nothing to read.  It
+// lives inside the list box, so the pane keeps one shape whether or not a run
+// is on screen.
+function logMessage(text) {
+  const box = refs.logScroll;
+  if (!box) return;
+  let node = refs.logMessage;
+  if (!node) {
+    node = el('p', 'empty', text);
+    node.id = 'log-message';
+    box.appendChild(node);
+    refs.logMessage = node;
+  }
+  node.textContent = text;
+  node.hidden = false;
+  if (refs.logNone) refs.logNone.hidden = true;
+}
+
+function renderLog(view) {
+  if (!refs.paneLog) return '';
+  if (typeof ViewerLog === 'undefined') return '';
+  const events = logEvents();
+  const rows = logRowsFor(events);
+  const shown = ViewerLog.filterRows(rows, state.logFilters);
+  const counts = ViewerLog.summarize(rows);
+
+  renderLogContext(events);
+  renderLogBar(rows, counts);
+
+  const list = refs.logRows;
+  if (list) reconcileLogRows(list, shown);
+  if (refs.logNone) refs.logNone.hidden = shown.length > 0;
+  // The standing line steps aside the moment there is something to read, and
+  // says what is true about the run when there is not.
+  if (rows.length > 0) {
+    if (refs.logMessage) refs.logMessage.hidden = true;
+  } else {
+    const loading = state.status === null;
+    const text = loading
+      ? 'Loading this run\u2019s record\u2026'
+      : hasJournal()
+        ? 'This run has no recorded events yet.'
+        : 'This run has no journal, so there is no recorded flow to read.';
+    if (!refs.logMessage || refs.logMessage.textContent !== text) logMessage(text);
+  }
+
+  if (state.logFollow) scrollLogToEnd();
+
+  const parts = [plural(shown.length, 'record')];
+  if (shown.length !== rows.length) parts.push('of ' + plural(rows.length, 'record'));
+  if (counts.warnings) {
+    parts.push(counts.warnings + (counts.warnings === 1 ? ' with a problem' : ' with problems'));
+  }
+  if (counts.errors) parts.push(counts.errors + ' failed');
+  if (state.view === 'replay' && events.length) {
+    const last = events[events.length - 1];
+    parts.push('replay at seq ' + str(last.seq));
+  }
+  return parts.join(' \u00b7 ');
+}
+
+// What the reader needs before the first line: which run this is, what it may
+// spend, over which window it is scored, and whether it has ended.  Read from
+// the records themselves, so it is true at the replay cursor as well as at the
+// end of the run.
+function renderLogContext(events) {
+  const box = refs.logContext;
+  if (!box) return;
+  const context = ViewerLog.context(events);
+  const signature = JSON.stringify(context.fields);
+  if (box.dataset.signature === signature) return;
+  box.dataset.signature = signature;
+  box.replaceChildren();
+  if (!context.fields.length) {
+    box.appendChild(el('p', 'note',
+      'This run has no journal, so there is no recorded flow to read.'));
+    return;
+  }
+  const head = el('div', 'log-context-head');
+  head.appendChild(el('h2', 'log-context-title', 'This run'));
+  head.appendChild(el('span', 'log-context-state', ViewerLog.lifecycle(events)));
+  box.appendChild(head);
+  box.appendChild(kvTable(context.fields));
+}
+
+// The four questions a reader asks of a long log: which stage, which voice,
+// how serious, and which node.  Each is independent, and an empty answer asks
+// nothing.
+function renderLogBar(rows, counts) {
+  const bar = refs.logBar;
+  if (!bar) return;
+  const agents = Object.keys(counts.agents).sort();
+  const signature = agents.join(',');
+  if (bar.dataset.signature !== signature) {
+    bar.dataset.signature = signature;
+    bar.replaceChildren();
+    const filters = el('div', 'log-filters');
+    filters.appendChild(logSelect('stage', 'stage',
+      [['', 'every stage']].concat(ViewerLog.STAGES.map((stage) => [stage.key, stage.label]))));
+    filters.appendChild(logSelect('agent', 'voice',
+      [['', 'every voice']].concat(agents.map((agent) => [agent, agent]))));
+    filters.appendChild(logSelect('severity', 'severity',
+      [['', 'every severity']].concat(ViewerLog.SEVERITIES.map((one) => [one, one]))));
+    filters.appendChild(logSearch());
+    filters.appendChild(logClear());
+    bar.appendChild(filters);
+    const tools = el('div', 'log-tools');
+    tools.appendChild(logFollowButton());
+    const countsNode = el('span', 'log-counts');
+    tools.appendChild(countsNode);
+    state.logCounts = countsNode;
+    bar.appendChild(tools);
+  }
+  // The controls keep their own values, so changing a filter does not rebuild
+  // the bar and take the reader's focus with it.
+  syncLogControls();
+  if (state.logCounts) {
+    state.logCounts.textContent = Object.keys(counts.stages).sort()
+      .map((stage) => stage + ' ' + counts.stages[stage]).join(' \u00b7 ');
+  }
+  updateLogFollow();
+}
+
+function syncLogControls() {
+  const controls = state.logControls || {};
+  for (const name of ['stage', 'agent', 'severity']) {
+    const control = controls[name];
+    if (!control) continue;
+    const wanted = str(state.logFilters[name]);
+    if (control.value !== wanted) control.value = wanted;
+  }
+}
+
+function logSelect(name, label, options) {
+  const wrap = el('label', 'log-filter');
+  wrap.appendChild(el('span', 'log-filter-label', label));
+  const select = el('select', 'picker picker-small log-select');
+  select.dataset.filter = name;
+  for (const option of options) {
+    const node = el('option', null, option[1]);
+    node.value = option[0];
+    select.appendChild(node);
+  }
+  select.value = str(state.logFilters[name]);
+  select.addEventListener('change', () => {
+    state.logFilters[name] = select.value;
+    render();
+  });
+  wrap.appendChild(select);
+  state.logControls[name] = select;
+  return wrap;
+}
+
+function logSearch() {
+  const wrap = el('label', 'log-filter');
+  wrap.appendChild(el('span', 'log-filter-label', 'node'));
+  const input = el('input', 'log-search');
+  input.type = 'search';
+  input.placeholder = 'node id';
+  input.value = str(state.logFilters.node);
+  input.addEventListener('input', () => {
+    state.logFilters.node = input.value;
+    render();
+  });
+  wrap.appendChild(input);
+  state.logControls.node = input;
+  return wrap;
+}
+
+function logClear() {
+  const button = el('button', 'btn btn-small', 'clear');
+  button.type = 'button';
+  button.title = 'show every record again';
+  button.addEventListener('click', () => {
+    state.logFilters = { stage: '', agent: '', severity: '', node: '' };
+    if (state.logControls && state.logControls.node) state.logControls.node.value = '';
+    render();
+  });
+  return button;
+}
+
+function logFollowButton() {
+  const button = el('button', 'btn btn-small log-follow', 'follow');
+  button.type = 'button';
+  button.addEventListener('click', () => {
+    state.logFollow = !state.logFollow;
+    if (state.logFollow) scrollLogToEnd();
+    updateLogFollow();
+    render();
+  });
+  state.logControls.follow = button;
+  return button;
+}
+
+function updateLogFollow() {
+  const button = state.logControls && state.logControls.follow;
+  if (!button) return;
+  button.textContent = state.logFollow ? 'following' : 'follow';
+  button.classList.toggle('is-active', state.logFollow);
+  button.title = state.logFollow
+    ? 'the list stays at the newest record'
+    : 'the list stays where you left it; press to follow the run again';
+}
+
+// The rows already on screen are reused rather than rebuilt.  That is what
+// keeps a text selection inside a row alive across a poll, and what keeps an
+// open row open.
+function reconcileLogRows(list, rows) {
+  const wanted = new Set();
+  for (const row of rows) wanted.add(row.key);
+  for (const [key, entry] of state.logRows) {
+    if (wanted.has(key)) continue;
+    if (entry.element.parentNode) entry.element.parentNode.removeChild(entry.element);
+    state.logRows.delete(key);
+  }
+  let previous = null;
+  for (const row of rows) {
+    let entry = state.logRows.get(row.key);
+    if (!entry) {
+      entry = { element: logRow(row) };
+      state.logRows.set(row.key, entry);
+    }
+    const element = entry.element;
+    const expected = previous ? previous.nextSibling : list.firstChild;
+    if (expected !== element) list.insertBefore(element, expected);
+    previous = element;
+  }
+}
+
+function logRow(row) {
+  const details = el('details', 'log-entry');
+  details.dataset.key = row.key;
+  details.dataset.stage = row.stage;
+  details.dataset.severity = row.severity;
+  const head = el('summary', 'log-head');
+  head.appendChild(el('span', 'log-seq', row.seq === null ? DASH : String(row.seq)));
+  head.appendChild(el('span', 'log-time', clockText(row.t)));
+  head.appendChild(el('span', 'log-stage', row.stageLabel));
+  head.appendChild(el('span', 'log-kind', row.kind));
+  if (row.nodeId) head.appendChild(el('span', 'log-node', row.nodeId));
+  const line = el('span', 'log-line');
+  line.appendChild(el('span', 'log-title', row.title));
+  if (row.summary) line.appendChild(el('span', 'log-summary', row.summary));
+  head.appendChild(line);
+  details.appendChild(head);
+
+  // The evidence is built the first time the row is opened.  A closed row
+  // costs one line, and a run writes several hundred of them.
+  let built = false;
+  details.addEventListener('toggle', () => {
+    state.logOpen.set(row.key, details.open);
+    if (!details.open || built) return;
+    built = true;
+    details.appendChild(logBody(row));
+  });
+  if (state.logOpen.get(row.key) === true) {
+    details.open = true;
+    built = true;
+    details.appendChild(logBody(row));
+  }
+  return details;
+}
+
+function logBody(row) {
+  const body = el('div', 'log-body');
+  if (row.facts.length) body.appendChild(kvTable(row.facts));
+  for (const group of arr(row.groups)) {
+    const block = el('div', 'log-group');
+    block.appendChild(el('h3', 'log-group-title', group.title));
+    if (group.pairs) {
+      block.appendChild(kvTable(group.pairs));
+    } else {
+      const list = el('ul', 'log-list');
+      for (const item of arr(group.items)) list.appendChild(el('li', null, item));
+      block.appendChild(list);
+    }
+    body.appendChild(block);
+  }
+  if (row.table) body.appendChild(logTable(row.table));
+  if (row.nodeId) {
+    const button = el('button', 'btn btn-small', 'Show ' + row.nodeId + ' in the tree');
+    button.type = 'button';
+    button.addEventListener('click', () => selectNode(row.nodeId));
+    body.appendChild(button);
+  }
+  // The record as it was written, for anything this page had no reading for.
+  const raw = el('details', 'log-raw');
+  raw.appendChild(el('summary', 'log-raw-head', 'the record as written'));
+  let text = '';
+  try {
+    text = JSON.stringify(row.raw, null, 2);
+  } catch (_error) {
+    text = String(row.raw);
+  }
+  raw.appendChild(el('pre', 'log-raw-body', text === undefined ? '(empty)' : text));
+  body.appendChild(raw);
+  return body;
+}
+
+function logTable(table) {
+  const columns = arr(table.columns).filter((column) => {
+    if (!column.onlyWhenPresent) return true;
+    return arr(table.rows).some((row) => row[column.key] !== null && row[column.key] !== undefined);
+  });
+  const rows = arr(table.rows).map((row) => ({
+    cls: row.chosen ? 'is-chosen' : null,
+    cells: columns.map((column) => ({ numeric: !!column.numeric, text: logCell(row, column) })),
+  }));
+  return tableScroll(dataTable(columns, rows));
+}
+
+function logCell(row, column) {
+  const value = row[column.key];
+  if (column.key === 'label') {
+    const text = str(value);
+    if (!text) return DASH;
+    return row.chosen ? '\u25b8 ' + text : text;
+  }
+  if (column.format === 'q4') return fmtQ(value);
+  if (column.format === 'whole') {
+    return typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value)) : DASH;
+  }
+  if (column.format === 'yesno') {
+    if (value === true) return 'yes';
+    if (value === false) return 'no';
+    return DASH;
+  }
+  const text = str(value);
+  return text === '' ? DASH : text;
+}
+
 // ---- replay controls ----------------------------------------------------
 
 function syncReplayAvailability(enabled) {
@@ -4876,6 +5534,19 @@ function wireControls() {
   containWheel(refs.paneBranches);
   containWheel(refs.paneCoverage);
   for (const card of document.querySelectorAll('.card-body')) containWheel(card);
+
+  // The log follows the newest record only while the reader is at the bottom
+  // of it.  The page's own scroll is recognised by the position the page put
+  // the list at, so a page following a live run cannot mistake its own scroll
+  // for the reader's and switch the follow off.
+  if (refs.logScroll) {
+    refs.logScroll.addEventListener('scroll', () => {
+      if (!refs.logScroll) return;
+      if (refs.logScroll.scrollTop === state.logPlaced) return;
+      state.logFollow = logAtBottom();
+      updateLogFollow();
+    });
+  }
 }
 
 // ---- boot ---------------------------------------------------------------

@@ -67,6 +67,10 @@
         <span class="v" id="stat-universe">&mdash;</span>
       </div>
       <div class="stat">
+        <span class="k">names</span>
+        <span class="v" id="stat-names">&mdash;</span>
+      </div>
+      <div class="stat">
         <span class="k">seed</span>
         <span class="v" id="stat-seed">&mdash;</span>
       </div>
@@ -96,6 +100,56 @@
       <span class="scrub-readout" id="scrub-readout">no journal</span>
     </div>
     <p class="replay-reason" id="replay-reason" hidden></p>
+  </section>
+
+  <section class="observatory" id="observatory">
+    <div class="obs-head">
+      <div class="tabs" role="tablist" aria-label="Observatory">
+        <button type="button" class="tab is-active" id="tab-log" role="tab"
+                aria-selected="true" aria-controls="pane-log" data-tab="log">Log</button>
+        <button type="button" class="tab" id="tab-talk" role="tab"
+                aria-selected="false" aria-controls="pane-talk" data-tab="talk">Talk</button>
+        <button type="button" class="tab" id="tab-decisions" role="tab"
+                aria-selected="false" aria-controls="pane-decisions" data-tab="decisions">Decisions</button>
+        <button type="button" class="tab" id="tab-branches" role="tab"
+                aria-selected="false" aria-controls="pane-branches" data-tab="branches">Branches</button>
+        <button type="button" class="tab" id="tab-coverage" role="tab"
+                aria-selected="false" aria-controls="pane-coverage" data-tab="coverage">Coverage</button>
+      </div>
+      <div class="obs-meta" id="obs-meta"></div>
+    </div>
+    <div class="obs-body">
+      <section class="tabpane" id="pane-log" data-pane="log" role="tabpanel"
+               aria-labelledby="tab-log" hidden>
+        <div class="log-context" id="log-context"></div>
+        <div class="log-bar" id="log-bar"></div>
+        <div class="log-scroll" id="log-scroll">
+          <div class="log-rows" id="log-rows"></div>
+          <p class="empty" id="log-none" hidden>No record matches the current filters.</p>
+        </div>
+      </section>
+      <section class="tabpane" id="pane-talk" data-pane="talk" role="tabpanel" aria-labelledby="tab-talk">
+        <div class="talk-bar" id="talk-bar"></div>
+        <div class="talk-scroll" id="talk-scroll"></div>
+      </section>
+      <section class="tabpane" id="pane-decisions" data-pane="decisions" role="tabpanel"
+               aria-labelledby="tab-decisions" hidden></section>
+      <section class="tabpane" id="pane-branches" data-pane="branches" role="tabpanel"
+               aria-labelledby="tab-branches" hidden></section>
+      <section class="tabpane" id="pane-coverage" data-pane="coverage" role="tabpanel"
+               aria-labelledby="tab-coverage" hidden>
+        <div class="cov-grid">
+          <div class="card" id="factor-coverage-card">
+            <h2 class="panel-title">Factor coverage</h2>
+            <div class="card-body" id="factor-coverage"></div>
+          </div>
+          <div class="card" id="credit-flow-card">
+            <h2 class="panel-title">Credit flow</h2>
+            <div class="card-body" id="credit-flow"></div>
+          </div>
+        </div>
+      </section>
+    </div>
   </section>
 
   <main class="stage">
@@ -129,47 +183,9 @@
     </aside>
   </main>
 
-  <section class="observatory" id="observatory">
-    <div class="obs-head">
-      <div class="tabs" role="tablist" aria-label="Observatory">
-        <button type="button" class="tab is-active" id="tab-talk" role="tab"
-                aria-selected="true" aria-controls="pane-talk" data-tab="talk">Talk</button>
-        <button type="button" class="tab" id="tab-decisions" role="tab"
-                aria-selected="false" aria-controls="pane-decisions" data-tab="decisions">Decisions</button>
-        <button type="button" class="tab" id="tab-branches" role="tab"
-                aria-selected="false" aria-controls="pane-branches" data-tab="branches">Branches</button>
-        <button type="button" class="tab" id="tab-coverage" role="tab"
-                aria-selected="false" aria-controls="pane-coverage" data-tab="coverage">Coverage</button>
-      </div>
-      <div class="obs-meta" id="obs-meta"></div>
-    </div>
-    <div class="obs-body">
-      <section class="tabpane" id="pane-talk" data-pane="talk" role="tabpanel" aria-labelledby="tab-talk">
-        <div class="talk-bar" id="talk-bar"></div>
-        <div class="talk-scroll" id="talk-scroll"></div>
-      </section>
-      <section class="tabpane" id="pane-decisions" data-pane="decisions" role="tabpanel"
-               aria-labelledby="tab-decisions" hidden></section>
-      <section class="tabpane" id="pane-branches" data-pane="branches" role="tabpanel"
-               aria-labelledby="tab-branches" hidden></section>
-      <section class="tabpane" id="pane-coverage" data-pane="coverage" role="tabpanel"
-               aria-labelledby="tab-coverage" hidden>
-        <div class="cov-grid">
-          <div class="card" id="factor-coverage-card">
-            <h2 class="panel-title">Factor coverage</h2>
-            <div class="card-body" id="factor-coverage"></div>
-          </div>
-          <div class="card" id="credit-flow-card">
-            <h2 class="panel-title">Credit flow</h2>
-            <div class="card-body" id="credit-flow"></div>
-          </div>
-        </div>
-      </section>
-    </div>
-  </section>
-
 </div>
 <script src="policy.js"></script>
+<script src="logview.js"></script>
 <script src="viewer.js"></script>
 </body>
 </html>
