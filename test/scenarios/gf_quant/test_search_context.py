@@ -52,7 +52,7 @@ def _payload(index: int) -> dict[str, object]:
         "signal_source": "财务报表与价格",
         "signal_horizon_days": 60,
         "universe": "全部 A 股",
-        "direction": "long_short",
+        "direction": "long_only",
         "failure_mode": "库存上升样本里下修与毛利率下滑同时发生即为反证。",
     }
 

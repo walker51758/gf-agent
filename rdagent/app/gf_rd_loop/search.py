@@ -8,11 +8,13 @@ would mean a dispatcher whose branches have nothing in common.
 
 One command, end to end::
 
-    python -m rdagent.app.gf_rd_loop.search --credits 72 --refresh-data
+    python -m rdagent.app.gf_rd_loop.search --credits 72
 
 The default budget is 72 (the plan's default and formal-run setting); a smoke
 run passes ``--credits 20`` explicitly.  ``--eval-start``/``--eval-end`` set the
 one window both the factor evaluation and the backtest are scored on.
+``--exploration-strength`` (also spelled ``--c-puct``) sets how far the walk
+looks beyond the branch that already looks best.
 
 The old collaboration layer is untouched and remains available as the control
 path; nothing here imports or modifies it.
@@ -20,8 +22,8 @@ path; nothing here imports or modifies it.
 
 from __future__ import annotations
 
-import inspect
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -30,15 +32,11 @@ import typer
 from rdagent.scenarios.gf_quant.strategy.search.actions import DEFAULT_RUN_SEED
 from rdagent.scenarios.gf_quant.strategy.search.budget import DEFAULT_TOTAL_CREDITS
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import (
-    DEFAULT_SYMBOL_COUNT,
-    DEFAULT_YEARS,
     SearchDataCache,
-    update_cache,
+    default_cache_root,
+    describe_universe,
 )
-from rdagent.scenarios.gf_quant.strategy.search.factor_eval import (
-    EVALUATION_WINDOW_END,
-    EVALUATION_WINDOW_START,
-)
+from rdagent.scenarios.gf_quant.strategy.search.engine import DEFAULT_C_PUCT
 from rdagent.scenarios.gf_quant.strategy.search.isolation import (
     SearchPaths,
     isolated_paths,
@@ -55,21 +53,6 @@ def _emit(title: str, payload: Any) -> None:
     typer.echo(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, default=str))
 
 
-def _runner_accepts_widen_cap() -> bool:
-    """Does this build's ``run_search`` take a ``widen_cap`` argument?
-
-    The engine's widen arm is one argument away from the command line, but the
-    assembly function that constructs the engine lives in :mod:`runner`, and this
-    command can only pass what that signature accepts.  Reading the signature is
-    how the flag can be offered honestly: at its default (0) nothing is forwarded
-    and the command behaves exactly as it did before, and a non-zero request that
-    cannot reach the engine is refused rather than quietly running the default arm
-    under the AB arm's name.
-    """
-
-    return "widen_cap" in inspect.signature(run_search).parameters
-
-
 def main(
     credits: int = typer.Option(
         DEFAULT_TOTAL_CREDITS, min=1, help="Total search budget in credits for this run."
@@ -80,34 +63,40 @@ def main(
         "under git_ignore_folder/gf_quant/search_test and never touch production paths.",
     ),
     run_name: str = typer.Option("run", help="Subdirectory name under the chosen root."),
-    cache_root: Path | None = typer.Option(None, help="Override the cache directory."),
-    refresh_data: bool = typer.Option(False, help="Pull fresh panels from rqdatac (2 API calls)."),
-    no_pull: bool = typer.Option(
-        False, help="Refuse to pull when the cache is absent instead of pulling it."
+    cache_root: Path | None = typer.Option(
+        None,
+        help=(
+            "Cache directory to read.  The default is the full-index cache under "
+            "git_ignore_folder/gf_quant, which holds every name that was an index "
+            "member on at least one day of the window.  Point it at the older "
+            "60-name cache to re-read a historical run."
+        ),
     ),
-    symbols: int = typer.Option(DEFAULT_SYMBOL_COUNT, min=10, help="Index members to cache."),
-    years: int = typer.Option(DEFAULT_YEARS, min=1, help="Years of daily history to cache."),
     rebalance_frequency: str = typer.Option(
         "monthly", help="Rebalance schedule: daily, weekly, monthly or quarterly."
     ),
     fresh_tree: bool = typer.Option(False, help="Ignore an existing sidecar and start a new tree."),
-    widen_cap: int = typer.Option(
-        0,
-        min=0,
+    exploration_strength: float = typer.Option(
+        DEFAULT_C_PUCT,
+        "--exploration-strength",
+        "--c-puct",
         help=(
-            "Extra proposal batches an internal node may be asked for, per node.  0 keeps "
-            "the plan's default rule (only a leaf expands, plan 5.2); 1 is the M6 "
-            "comparison arm -- pure leaf expansion against one more batch at the same "
-            "budget and seed."
+            "Exploration strength: how much the walk prefers an untried branch over "
+            "the one that already looks best.  A larger value sends it further "
+            "afield, a smaller one digs into what it has.  0 is pure exploitation."
         ),
     ),
     checkpoint_every: int = typer.Option(
-        5,
+        1,
         help=(
-            "Write the tree to the sidecar every N credits, so an interrupted run can "
-            "be continued with the same command.  The checkpoint never advances "
-            "'runs completed'; only a finished run does.  0 or a negative number "
-            "turns it off, leaving the single write at the end."
+            "Write the tree to the sidecar while the run goes, so an interrupted run "
+            "can be continued with the same command.  1 (the default) writes after "
+            "every completed evaluation, including the ones that hit the cache and "
+            "spent no credit.  A number above 1 writes on every Nth booked credit "
+            "instead, which is a coarser record: an evaluation that cost nothing "
+            "moves the run no further along that stride.  The checkpoint never "
+            "advances 'runs completed'; only a finished run does.  0 or a negative "
+            "number turns it off, leaving the single write at the end."
         ),
     ),
     no_proposals: bool = typer.Option(False, help="Registry-only action space, no LLM proposal rounds."),
@@ -128,17 +117,19 @@ def main(
         "same route and a defect stays reproducible.",
     ),
     report: Path | None = typer.Option(None, help="Write a JSON run report to this path."),
-    eval_start: str = typer.Option(
-        EVALUATION_WINDOW_START,
+    eval_start: str | None = typer.Option(
+        None,
         help=(
-            "First day of the one window both halves are scored on.  The factor "
-            "evaluation and the strategy backtest use the same period, so a factor "
-            "verdict and a strategy verdict describe one stretch of time."
+            "First day of the one window both halves are scored on.  Left alone, "
+            "the window is the cache's own first trading day, so the run is not "
+            "reported as truncated.  The factor evaluation and the strategy "
+            "backtest use the same period, so a factor verdict and a strategy "
+            "verdict describe one stretch of time."
         ),
     ),
-    eval_end: str = typer.Option(
-        EVALUATION_WINDOW_END,
-        help="Last day of the evaluation window (inclusive).",
+    eval_end: str | None = typer.Option(
+        None,
+        help="Last day of the evaluation window (inclusive).  Left alone, it is the cache's own last trading day.",
     ),
     no_journal: bool = typer.Option(
         False,
@@ -159,42 +150,40 @@ def main(
 
     if data_root not in ("production", "test"):
         raise typer.BadParameter("data_root must be 'production' or 'test'")
-    if widen_cap and not _runner_accepts_widen_cap():
+    if not math.isfinite(exploration_strength) or exploration_strength < 0:
         raise typer.BadParameter(
-            "this build's run_search does not accept widen_cap yet, so --widen-cap "
-            "cannot reach the engine; running the default arm instead would report "
-            "an AB result for a run that never used the second arm"
+            "the exploration strength must be a finite number of zero or more"
         )
     paths: SearchPaths = (
         production_paths() if data_root == "production" else isolated_paths(run_name)
     )
     paths = SearchPaths(
         root=paths.root,
-        cache=cache_root or paths.cache,
+        cache=cache_root or default_cache_root(),
         sidecar=paths.sidecar,
         work=paths.work,
         log=paths.log,
     ).create()
 
-    if refresh_data:
-        manifest = update_cache(
-            paths.cache, symbol_count=symbols, years=years, force=True
+    # The cache is read, never built.  A run that cannot find one says so and
+    # stops, instead of pulling a small cache of its own and quietly scoring the
+    # whole search against a slice of the universe.
+    if not (paths.cache / "manifest.json").exists():
+        raise typer.BadParameter(
+            f"no search cache at {paths.cache}.  The default is the full-index cache "
+            f"under git_ignore_folder/gf_quant; build it with "
+            f"scripts/build_csi_all_share_cache.py, or point --cache-root at a cache "
+            f"that is already on disk."
         )
-        _emit("cache (pulled)", manifest.as_payload())
-    elif not (paths.cache / "manifest.json").exists():
-        # An isolated root starts empty, and the acceptance gate's observation and
-        # annual-year requirements are properties of the window rather than of the
-        # factor, so a run without a cache in place would fail every proposal for a
-        # reason the caller cannot see.  Pulling here keeps the command
-        # self-contained; ``--no-pull`` is the explicit refusal.
-        if no_pull:
-            raise typer.BadParameter(
-                f"no cache at {paths.cache} and --no-pull was given; "
-                f"run with --refresh-data or point --cache-root at an existing cache"
-            )
-        manifest = update_cache(paths.cache, symbol_count=symbols, years=years, force=False)
-        _emit("cache (pulled, none found)", manifest.as_payload())
     cache = SearchDataCache(paths.cache)
+    universe = describe_universe(paths.cache)
+    # The window a run asks for when it names none is the cache's own span.
+    # Asking for a wider period than the cache holds makes every run report a
+    # truncated effective window, which reads as a data problem when it is only
+    # the request that was wide.
+    cached_start, cached_end = cache.trading_window()
+    requested_start = eval_start or cached_start
+    requested_end = eval_end or cached_end
 
     if viewer_port:
         # Printed before the run starts, because the point is to have the page
@@ -211,8 +200,8 @@ def main(
         cache=cache,
         sidecar_dir=paths.sidecar,
         total_credits=credits,
-        evaluation_start=eval_start,
-        evaluation_end=eval_end,
+        evaluation_start=requested_start,
+        evaluation_end=requested_end,
         rebalance_frequency=rebalance_frequency,
         continue_existing=not fresh_tree,
         checkpoint_every=checkpoint_every,
@@ -225,16 +214,17 @@ def main(
         work_dir=paths.work,
         seed=seed,
         journal_enabled=not no_journal,
-        # Forwarded only when asked for: the default arm's call is byte-for-byte
-        # the one this command made before the flag existed, which is what keeps
-        # the AB's control side comparable to the runs already on disk.
-        **({} if widen_cap == 0 else {"widen_cap": widen_cap}),
+        # The exploration strength the engine is built with, handed straight
+        # through: the runner passes it to the engine unchanged.
+        c_puct=exploration_strength,
     )
     best = best_configuration(run)
     summary = {
         "run_id": run.run_id,
         "seed": seed,
+        "exploration_strength": exploration_strength,
         "paths": paths.as_payload(),
+        "universe": universe,
         "credits": run.result.ledger.as_payload(),
         "nodes": len(run.result.nodes),
         "sidecar_bytes": run.sidecar.stat().st_size if run.sidecar.exists() else 0,
@@ -261,6 +251,7 @@ def main(
         "factor_operator_usage": dict(run.factor_operator_usage),
     }
     _emit("budget", summary["credits"])
+    _emit("universe", universe)
     _emit("proposal activity", {
         "llm_proposal_rounds": summary["llm_proposal_rounds"],
         "strategy_proposal_rounds": summary["strategy_proposal_rounds"],
@@ -278,6 +269,8 @@ def main(
         for key in (
             "run_id",
             "paths",
+            "universe",
+            "exploration_strength",
             "nodes",
             "sidecar_bytes",
             "cache_hits",

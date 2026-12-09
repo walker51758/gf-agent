@@ -40,6 +40,8 @@ the first would turn every old tree into an exhausted one.
 from __future__ import annotations
 
 import json
+import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -55,6 +57,19 @@ SIDECAR_FILENAME = "mcts_tree.json"
 # timestamped stack: the question this answers is "the tree I just abandoned may
 # be the last good one", and that is only ever about the most recent handover.
 SIDECAR_PREVIOUS_SUFFIX = ".prev"
+
+# How a locked destination is handled.  On Windows, replacing a file that
+# something else holds open fails with PermissionError: a virus scanner, a
+# search index, or a viewer that opened the sidecar a moment ago all hold it
+# without delete-sharing, and the hold lasts a moment rather than forever.
+# The save is therefore retried a few times with a growing wait, using the
+# same prepared payload, so a momentary hold costs the run nothing.
+#
+# The number of attempts is bounded on purpose.  A destination that stays
+# locked is a real failure and is reported as one; it is not retried until
+# something gives.
+REPLACE_ATTEMPTS = 5
+REPLACE_DELAYS = (0.05, 0.1, 0.2, 0.4)
 
 
 @dataclass(frozen=True)
@@ -220,6 +235,15 @@ def write_state(
     write leaves the previous sidecar intact instead of a truncated one that
     would fail to parse on the next run.
 
+    The replacement is retried when the destination is locked: on Windows a
+    file that something else holds open -- a virus scanner, a search index, a
+    viewer -- cannot be replaced, and the hold lasts a moment rather than
+    forever.  The same prepared file is moved on every attempt, so a retry
+    cannot land a different tree than the one the run meant to write.  A
+    destination that stays locked is reported as the failure it is: the error
+    leaves this function, so the save that finishes a run ends that run rather
+    than reporting a save that did not happen.
+
     The four window fields are optional so a caller that only wants to persist a
     tree (a test, or an old script) need not invent a period.  When they are
     given, they go into the file: the effective window is not derivable later --
@@ -248,9 +272,39 @@ def write_state(
         effective_evaluation_end=effective_evaluation_end,
     )
     temporary = target.with_suffix(".json.tmp")
-    temporary.write_text(
-        json.dumps(state.as_payload(), ensure_ascii=False, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
-    temporary.replace(target)
+    payload = json.dumps(state.as_payload(), ensure_ascii=False, indent=2, sort_keys=True)
+    # The temporary file is written once.  What Windows refuses is the rename
+    # onto a locked destination, and the bytes that rename would move are
+    # already prepared; writing them again on every attempt would widen the
+    # retry to the one step that was never the problem.
+    temporary.write_text(payload, encoding="utf-8")
+    _replace_with_retry(temporary, target)
     return target
+
+
+def _replace_with_retry(temporary: Path, target: Path) -> None:
+    """Move the prepared file over the target, retrying a locked destination.
+
+    On Windows a file that something else holds open -- a virus scanner, a
+    search index, a viewer -- cannot be replaced, and the refusal arrives as
+    PermissionError.  The hold lasts a moment rather than forever, so the
+    rename is tried a few times with a growing wait.  Only PermissionError is
+    retried: a full disk, a read-only directory or a missing file is not a
+    lock, and retrying those would only delay the report of a real problem.
+
+    The file that is moved is the same one every time, so the tree that lands
+    is the tree the caller meant to write.  When every attempt fails, the last
+    error is raised: a save that did not happen must not look like one that
+    did.
+    """
+
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if attempt + 1 >= REPLACE_ATTEMPTS:
+                # Every attempt was refused.  The failure is reported, not
+                # swallowed.
+                raise
+            time.sleep(REPLACE_DELAYS[min(attempt, len(REPLACE_DELAYS) - 1)])

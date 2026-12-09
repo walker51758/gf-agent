@@ -117,7 +117,7 @@ def _draft(index: int, tags: list[str] | None = None) -> dict[str, Any]:
         "signal_source": "财务报表",
         "signal_horizon_days": 120,
         "universe": "全部 A 股",
-        "direction": "long_short",
+        "direction": "long_only",
         "failure_mode": "若营运资本上升的样本在随后两季毛利率没有系统性下滑，则此逻辑不成立。",
     }
 
@@ -169,11 +169,13 @@ def _critique_answer(prompt: str) -> dict[str, Any]:
     evidence: list[str] = []
     metrics = re.findall(r"^- ([a-z_]+): (-?\d+(?:\.\d+)?)$", prompt, flags=re.M)
     rank_ics = re.findall(r"rank_ic=(-?\d+(?:\.\d+)?)", prompt)
-    # Sections one to six are the material and nothing else: the rules text and
-    # the worked example come after the vocabulary block, so cutting there keeps
-    # the example's numbers (6.8, 0.061, ...) out of the answer -- quoting one of
-    # those would be exactly the violation the contract is there to catch.
-    material = prompt.split("一、这条直觉", 1)[-1].split("写因子框", 1)[0]
+    # Sections one to six are the material and nothing else: the two glossaries,
+    # the capability menu, the rules text and the worked example all carry numbers
+    # of their own (252, the book-size rungs, 6.8 ...), and quoting one of those
+    # would be exactly the violation the contract is there to catch.
+    material = prompt.split("一、这条直觉", 1)[-1]
+    for marker in ("读数口径", "七、这一轮可用的因子侧能力"):
+        material = material.split(marker, 1)[0]
     material_numbers = re.findall(r"-?\d+(?:\.\d+)?", material)
     if metrics:
         evidence = [f"{metrics[0][0]} {metrics[0][1]} 是当前读数"]
@@ -185,10 +187,9 @@ def _critique_answer(prompt: str) -> dict[str, Any]:
         evidence = ["材料里没有可引用的读数"]
 
     tokens: list[str] = []
-    head = prompt.split("写因子框时可以点到的词", 1)
-    if len(head) == 2 and "\n" in head[1]:
-        line = head[1].split("\n", 2)[1]
-        tokens = [token.strip() for token in line.split("、") if token.strip()]
+    fields = re.search(r"可用字段（[^\n]*）：([^\n]+)", prompt)
+    if fields is not None:
+        tokens = [token.strip() for token in fields.group(1).split("、") if token.strip()]
 
     answer = dict(_CRITIQUE_TEMPLATE)
     answer["evidence"] = evidence
@@ -241,7 +242,12 @@ class ScriptedBackend:
             return json.dumps(
                 [_draft(1), _draft(2, ["liquidity", "limits_to_arbitrage"])], ensure_ascii=False
             )
-        if "判定口径" in user_prompt:
+        if "判定口径" in user_prompt and "直觉草稿" in user_prompt:
+            # Two markers, not one: the critique prompt describes the acceptance
+            # policy and therefore also says 判定口径.  On the single marker this
+            # branch answered the critique with an empty verdict list, the critique
+            # parser refused it, and every assertion here passed against the rule
+            # fallback while the critique layer had never been asked anything.
             self.temperatures["judge"] = temperature
             self.prompts["judge"] = user_prompt
             ids = [
@@ -278,9 +284,11 @@ class ScriptedBackend:
         if "Design one" in user_prompt or "portfolio strategy" in user_prompt:
             self.temperatures["strategy"] = temperature
             self.prompts["strategy"] = user_prompt
-            available = json.loads(
-                user_prompt.split("Available frozen factors:", 1)[1].split("Prior trials", 1)[0]
-            )
+            # The factor list ends at the first blank line.  A revision prompt
+            # carries the critique and the executed spec after it, so parsing up
+            # to the "Prior trials" heading would swallow both.
+            factors_text = user_prompt.split("Available frozen factors:", 1)[1].strip()
+            available = json.loads(factors_text.split("\n\n", 1)[0])
             return json.dumps(
                 {
                     "name": "scripted_strategy",

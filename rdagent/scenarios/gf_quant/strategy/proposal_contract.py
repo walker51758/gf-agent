@@ -206,6 +206,15 @@ CROSS_FIELD_RULES: tuple[CrossFieldRule, ...] = (
         failure="requires decay_window",
         violation={"signal_decay_scale": 0.5},
     ),
+    CrossFieldRule(
+        name="industry_codes_vocabulary",
+        prompt=(
+            "universe_industry_codes must name codes copied exactly from the industry list the prompt "
+            "shows; a code outside it is refused"
+        ),
+        failure="universe_industry_codes names an industry code the run does not carry",
+        violation={"universe_industry_codes": ["CI999"]},
+    ),
 )
 
 

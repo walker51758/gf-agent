@@ -134,6 +134,7 @@ def test_a_short_cache_reports_the_intersection_not_the_request(tmp_path: Path) 
         total_credits=3,
         continue_existing=False,
         auto_wire_proposals=False,
+        agent_chain=False,
         journal_enabled=False,
     )
 
@@ -171,6 +172,7 @@ def test_no_overlap_with_the_cache_is_an_error_not_an_empty_run(tmp_path: Path) 
             total_credits=3,
             continue_existing=False,
             auto_wire_proposals=False,
+            agent_chain=False,
             journal_enabled=False,
         )
 

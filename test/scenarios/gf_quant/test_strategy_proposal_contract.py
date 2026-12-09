@@ -147,6 +147,50 @@ def test_a_compliant_payload_becomes_a_candidate(tmp_path) -> None:
     assert candidate.rule == "equal rank blend then top 8"
 
 
+def test_the_strategy_prompt_states_the_latest_critique_and_the_spec_it_revises(tmp_path) -> None:
+    """The criticism arrives as a requirement, beside the settings it is about.
+
+    Without the base specification the directive "move top_n to 12" names a move
+    from a number the model cannot see; without the positive framing the call reads
+    as a list of things to avoid.
+    """
+
+    from dataclasses import replace
+
+    backend = _StubBackend(_compliant())
+    context = replace(
+        _context(tmp_path),
+        critique_directive="把 top_n 从 8 调整到 12，并打开 holding_buffer",
+        base_strategy={"top_n": 8, "weighting": "equal", "composition": {"top_n": 8}},
+        must_keep=("行业中性",),
+    )
+
+    LLMStrategyProposalEngine(backend)(context)
+
+    prompt = backend.calls[0]["user_prompt"]
+    assert "the requirement of this call, not a list of things to avoid" in prompt
+    assert "把 top_n 从 8 调整到 12，并打开 holding_buffer" in prompt
+    # A joint node is designed before it is measured, so the heading names the
+    # specification and makes no claim about what a backtest used.
+    assert "Base strategy specification for this proposal" in prompt
+    assert "actually ran on this node" not in prompt
+    assert '"top_n": 8' in prompt
+    # The keep-list is quoted beside the directive, and the wording does not
+    # promise that a later step will check it.
+    assert "行业中性" in prompt
+    assert "nothing in this pipeline checks it automatically" in prompt
+
+
+def test_the_root_strategy_prompt_is_unchanged_when_no_critique_exists(tmp_path) -> None:
+    """A root has no critique and no base specification, so no block appears."""
+
+    prompt = _prompt(tmp_path)
+
+    assert "the requirement of this call" not in prompt
+    assert "Base strategy specification for this proposal" not in prompt
+    assert "nothing in this pipeline checks it automatically" not in prompt
+
+
 def test_the_prompt_offers_no_field_the_decoder_does_not_read(tmp_path) -> None:
     prompt = _prompt(tmp_path)
 

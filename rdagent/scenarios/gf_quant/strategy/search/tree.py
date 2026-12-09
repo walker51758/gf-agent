@@ -205,6 +205,7 @@ def configuration_hash(
     composition: CompositionSpec,
     universe: str = DEFAULT_UNIVERSE,
     rebalance_frequency: str | None = None,
+    universe_industry_codes: Sequence[str] | None = None,
 ) -> str:
     """Canonical hash of a node configuration.
 
@@ -220,6 +221,11 @@ def configuration_hash(
     named cadence enters the payload, which is what makes two otherwise
     identical configurations that trade on different dates two evaluations
     rather than one cache hit.
+
+    ``universe_industry_codes`` follows the same convention: an empty list
+    means "the whole universe" and stays out of the payload, so every
+    unrestricted configuration keeps the hash it had; a non-empty list enters
+    it, because a book limited to a few industries is a different book.
     """
 
     # The backtest section is part of the payload but is a runtime constant for
@@ -236,6 +242,7 @@ def configuration_hash(
         signal=signal,
         gating=gating,
         rebalance_frequency=rebalance_frequency,
+        universe_industry_codes=tuple(universe_industry_codes or ()),
     )
     return hashlib.sha256(candidate.canonical_payload().encode("utf-8")).hexdigest()
 
@@ -316,6 +323,11 @@ class TreeNode:
     # ``None`` means "as the run configured it"; a proposer that chooses a
     # frequency per strategy (M2) fills it in.
     rebalance_frequency: str | None = None
+    #: The CITIC level-1 industries the book may hold, as the vendor's own
+    #: codes ("CI26" for 机械).  Empty means the whole universe.  The list
+    #: travels with the node because a child that lost it would trade a pool
+    #: the strategy never asked for.
+    universe_industry_codes: tuple[str, ...] = ()
     # The reason a backtest raised, or the reason a proposal was refused.  A
     # node with an error stays in the tree and stays readable.
     error: str | None = None
@@ -475,7 +487,7 @@ class TreeNode:
         structure but no strategy agent ever wrote one for it.
         """
 
-        return {
+        record = {
             "name": str((self.provenance or {}).get("strategy_name") or ""),
             "top_n": self.composition.top_n,
             "weighting": self.composition.weighting,
@@ -484,6 +496,12 @@ class TreeNode:
             "gating": self.gating.as_payload(),
             "composition": self.composition.as_payload(),
         }
+        # The industries the book may hold, when it may not hold all of them.
+        # The record is what a revision is shown as its base specification, so
+        # a revision sees the pool it is revising.
+        if self.universe_industry_codes:
+            record["universe_industry_codes"] = list(self.universe_industry_codes)
+        return record
 
     def provenance_record(self) -> dict[str, Any]:
         """``provenance`` with the plan's keys present (4.3).
@@ -513,7 +531,7 @@ class TreeNode:
         return record
 
     def as_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "node_id": self.node_id,
             "parent": self.parent,
             "path": list(self.path),
@@ -567,6 +585,12 @@ class TreeNode:
             "factors": self.factor_records(),
             "strategy": self.strategy_record(),
         }
+        # Absent while the book may hold anything: a record written before the
+        # field existed keeps the layout it had, and a record written after it
+        # says which industries the node's book was limited to.
+        if self.universe_industry_codes:
+            payload["universe_industry_codes"] = list(self.universe_industry_codes)
+        return payload
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -625,6 +649,7 @@ def _version_one_values(payload: Mapping[str, Any]) -> dict[str, Any]:
         "provenance": {},
         "intuition": None,
         "rebalance_frequency": None,
+        "universe_industry_codes": (),
         "error": None,
         "terminal": False,
         "credits_charged": 0,
@@ -687,6 +712,11 @@ def _version_two_values(payload: Mapping[str, Any]) -> dict[str, Any]:
         "provenance": _mapping(payload.get("provenance")),
         "intuition": None if payload.get("intuition") is None else _mapping(payload["intuition"]),
         "rebalance_frequency": payload.get("rebalance_frequency"),
+        # Absent means the whole universe, which is what every node carried
+        # before the field existed.
+        "universe_industry_codes": tuple(
+            str(code) for code in (payload.get("universe_industry_codes") or ())
+        ),
         "error": None if payload.get("error") is None else str(payload["error"]),
         "terminal": bool(payload.get("terminal", False)),
         "credits_charged": int(payload.get("credits_charged", 0)),
@@ -761,6 +791,7 @@ def tree_node_from_payload(payload: Mapping[str, Any], *, version: int = CURRENT
         provenance=provenance,
         intuition=readings["intuition"],
         rebalance_frequency=readings["rebalance_frequency"],
+        universe_industry_codes=readings["universe_industry_codes"],
         error=readings["error"],
         terminal=readings["terminal"],
         credits_charged=readings["credits_charged"],

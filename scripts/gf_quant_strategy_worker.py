@@ -963,6 +963,19 @@ def _validate_request(request: Mapping[str, Any]) -> None:
         if not isinstance(universe_rules, Mapping):
             raise ValueError("candidate universe_rules must be an object when provided")
         _validate_universe_rules(universe_rules)
+    # The industry allowlist (the CITIC level-1 codes the book may hold) is
+    # resolved against the classification file next to the panels, and that
+    # resolution exists only on the local side of the two.  A candidate that
+    # carries the list is refused here rather than run without it: a book
+    # that was asked to hold a few industries and then holds the whole
+    # market is not the strategy that was proposed.
+    industry_codes = candidate.get("universe_industry_codes")
+    if industry_codes is not None:
+        raise ValueError(
+            "candidate universe_industry_codes is not supported by this worker: "
+            "the industry allowlist is evaluated on the local side, where the "
+            "classification file lives"
+        )
     # Order-layer data panels (roadmap 8.6-8.9): the same explicit-injection
     # contract as ``universe_rules``.  The section is absent while every
     # order-layer operator is disabled, so pre-batch identity is unchanged.

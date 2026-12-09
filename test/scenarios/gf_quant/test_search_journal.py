@@ -254,16 +254,18 @@ def test_selection_events_carry_the_scores_they_chose_on(tmp_path: Path) -> None
     selects = [e for e in read_events(journal.path) if e["event"] == EVENT_SELECT]
     assert selects, "the walk descended at least once"
     candidate = selects[0]["candidates"][0]
-    # The plan's decomposition (M1): own_q, q_norm, prior, bonus and score, plus
-    # the chosen entry and the margin over the runner-up so a downstream Q
-    # decision rate can be computed from the journal alone.
+    # The plan's decomposition (M1): own_q, q_norm, measurement_valid, bonus
+    # and score, plus the chosen entry and the margin over the runner-up so a
+    # downstream Q decision rate can be computed from the journal alone.
+    # There is no prior in the row: the score does not divide by a child's
+    # share of its parent's batch, so there is no number to report.
     assert set(candidate) >= {
         "child_id",
         "label",
         "depth",
         "own_q",
         "q_norm",
-        "prior",
+        "measurement_valid",
         "bonus",
         "score",
         "terminal",

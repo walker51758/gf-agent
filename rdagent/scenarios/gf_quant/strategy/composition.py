@@ -21,6 +21,11 @@ from rdagent.scenarios.gf_quant.strategy.candidate import RISK_PARITY_MAX_ITER, 
 _UNKNOWN_INDUSTRY = "__no_industry__"
 
 
+#: The weighting schemes that read the realised-return history of the selected
+#: names.  Every other scheme ignores it, and taking it is expensive.
+_SCHEMES_READING_RETURNS = ("inverse_volatility", "risk_parity")
+
+
 def _scheme_weights(
     spec: CompositionSpec, scores: pd.Series, returns_history: pd.DataFrame | None = None
 ) -> pd.Series:
@@ -846,6 +851,13 @@ def build_target_weights(
             raise ValueError(f"eligible panel has unknown symbols: {list(extra_columns)[:3]}")
 
     weights = pd.DataFrame(0.0, index=score.index, columns=score.columns)
+    # Ties in the score are broken by symbol, so the order of a date's names is
+    # part of the result and not an implementation detail.  When the panel's
+    # columns already stand in symbol order -- which they do, because they come
+    # from the cache's own symbol list -- a stable sort on the score alone
+    # produces that order, and no name comparison is needed at all.  When they
+    # do not, the symbol itself is the second key.
+    columns_in_symbol_order = bool(score.columns.is_monotonic_increasing)
     for date, row in score.iterrows():
         candidates = row
         if eligible is not None:
@@ -855,15 +867,24 @@ def build_target_weights(
         if candidates.empty:
             continue
         # Deterministic ordering: best score first, ties broken by symbol so a
-        # re-run on the same panel always selects the same names.
-        ordered = (
-            pd.DataFrame({"score": candidates})
-            .rename_axis("symbol")
-            .reset_index()
-            .sort_values(["score", "symbol"], ascending=[False, True], kind="mergesort")
-        )
-        selected = ordered.head(spec.top_n).set_index("symbol")["score"]
-        returns_history = None if returns is None else returns.loc[returns.index <= date]
+        # re-run on the same panel always selects the same names.  The order is
+        # computed on the values themselves rather than by building and sorting
+        # a frame per date: with five thousand names the frame is the difference
+        # between a few milliseconds and most of a second.
+        scores = candidates.to_numpy(dtype=float)
+        if columns_in_symbol_order:
+            order = np.argsort(-scores, kind="stable")
+        else:
+            order = np.lexsort((candidates.index.to_numpy(), -scores))
+        keep = order[: spec.top_n]
+        selected = pd.Series(scores[keep], index=candidates.index[keep])
+        # Only two schemes read the realised-return history, and reading it
+        # means copying every row of the return panel up to the decision date.
+        # On a full-index cache that copy is tens of megabytes per decision
+        # date, so it is taken when it is used and not otherwise.
+        returns_history = None
+        if spec.weighting in _SCHEMES_READING_RETURNS and returns is not None:
+            returns_history = returns.loc[returns.index <= date]
         row_weights = _scheme_weights(spec, selected, returns_history)
         if spec.weight_cap is not None:
             row_weights = _apply_weight_cap(row_weights, spec.weight_cap)

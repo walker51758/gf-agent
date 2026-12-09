@@ -48,11 +48,18 @@ def test_the_command_line_seed_reaches_every_construction_point(monkeypatch, tmp
 
     The command runs through the real ``run_search``, so the two construction
     points inside it are the live ones; spies read the keyword each receives.
-    Two things are replaced.  ``--no-proposals`` keeps the LLM wiring out of a
-    test that is about a number.  The engine's own loop is stubbed, because one
-    evaluation against a synthetic panel is a forty-second backtest that says
-    nothing about whether a keyword travelled -- the loop's behaviour has its own
-    tests, and this one is about the wiring that feeds it.
+    Three things are named on the command line.  ``--cache-root`` points the
+    run at the synthetic cache: left alone, the command reads the default
+    cache, which is the whole universe rather than this fixture.
+    ``--no-agent-chain`` keeps the model out of a test that is about a number,
+    and ``--no-proposals`` drops the factor wiring on top of that.  The
+    evaluation window is given explicitly as well, because a command that
+    names none asks for the cache's own span, and the run would then report no
+    truncation at all -- the request this test checks is the wider one.
+    The engine's own loop is stubbed, because one evaluation against a
+    synthetic panel is a forty-second backtest that says nothing about
+    whether a keyword travelled -- the loop's behaviour has its own tests, and
+    this one is about the wiring that feeds it.
     """
 
     from typer.testing import CliRunner
@@ -72,6 +79,9 @@ def test_the_command_line_seed_reaches_every_construction_point(monkeypatch, tmp
     )
     # The command resolves an isolated root from --data-root and --run-name; both
     # are replaced so the run lands under tmp_path instead of the ignore folder.
+    # The cache is named on the command line too: a command that is not told
+    # which cache to read reads the default one, and that is the whole
+    # universe rather than the fixture this test builds.
     monkeypatch.setattr(
         search_cli,
         "isolated_paths",
@@ -113,7 +123,11 @@ def test_the_command_line_seed_reaches_every_construction_point(monkeypatch, tmp
             "--data-root", "test",
             "--run-name", "seed-probe",
             "--credits", "1",
+            "--cache-root", str(cache_root),
+            "--eval-start", "2020-01-01",
+            "--eval-end", "2024-12-31",
             "--no-proposals",
+            "--no-agent-chain",
             "--seed", "7",
             "--report", str(report),
         ],
@@ -130,7 +144,7 @@ def test_the_command_line_seed_reaches_every_construction_point(monkeypatch, tmp
     assert window["requested_start"] == "2020-01-01"
     assert window["requested_end"] == "2024-12-31"
     # The synthetic cache here only reaches 2023-12, so the effective window is
-    # shorter and is reported -- not silently replaced by the request.
+    # shorter than the request and is reported -- not silently replaced by it.
     assert window["effective_start"] == "2022-01-03"
     assert window["effective_end"] == "2023-12-29"
     assert window["truncated"] is True

@@ -2889,6 +2889,14 @@ class StrategyCandidate:
     gating: GatingSpec = field(default_factory=GatingSpec)
     universe_rules: UniverseSpec | None = None
     execution_data: ExecutionDataSpec | None = None
+    #: The CITIC level-1 industries the book may hold, as the vendor's own
+    #: codes ("CI26" for 机械).  Empty means the whole universe, which is
+    #: what every candidate carried before the field existed, so an
+    #: unrestricted strategy keeps its payload and its identity.  The list
+    #: is an allowlist read against the classification that was in force
+    #: on each rebalance date, not a set of names: a name whose industry
+    #: is not listed on that date cannot be held.
+    universe_industry_codes: tuple[str, ...] = ()
     #: How often the book is re-selected.  ``None`` means "whatever the runtime
     #: runs at", which is the pre-M2 behaviour and keeps every existing
     #: candidate's identity unchanged; a string names one of the five cadences
@@ -2940,6 +2948,15 @@ class StrategyCandidate:
         if self.composition.weighting == "factor_risk_budget" and self.composition.frb_budgets is not None:
             if set(self.composition.frb_budgets) != set(self.factor_names):
                 raise ValueError("frb_budgets must cover exactly the candidate factors")
+        # The industry allowlist is a set of codes, so it is stored sorted:
+        # two candidates that name the same industries in a different order
+        # are one configuration and must hash as one.
+        codes = tuple(str(code).strip() for code in self.universe_industry_codes)
+        if any(not code for code in codes):
+            raise ValueError("universe_industry_codes must not contain empty codes")
+        if len(codes) != len(set(codes)):
+            raise ValueError("universe_industry_codes must not repeat a code")
+        object.__setattr__(self, "universe_industry_codes", tuple(sorted(codes)))
 
     def as_payload(self) -> dict[str, Any]:
         """Canonical payload used for identity hashing and registry storage."""
@@ -2964,6 +2981,11 @@ class StrategyCandidate:
         universe_payload = None if self.universe_rules is None else self.universe_rules.as_payload()
         if universe_payload is not None:
             payload["universe_rules"] = universe_payload
+        # Same lazy-key convention for the industry allowlist: absent while
+        # the book may hold anything, so every pre-existing candidate keeps
+        # the strategy_id it had.
+        if self.universe_industry_codes:
+            payload["universe_industry_codes"] = list(self.universe_industry_codes)
         # And for the injected order-layer panels (batch 6, roadmap 8.6-8.9):
         # absent until some panel is actually supplied.
         execution_payload = None if self.execution_data is None else self.execution_data.as_payload()
@@ -3018,6 +3040,12 @@ class StrategyCandidate:
                 ExecutionDataSpec.from_payload(payload["execution_data"])
                 if payload.get("execution_data") is not None
                 else None
+            ),
+            # An absent allowlist restores as the empty one -- the
+            # unrestricted default -- so the payload round-trip stays
+            # equality-preserving.
+            universe_industry_codes=tuple(
+                str(code) for code in (payload.get("universe_industry_codes") or ())
             ),
             rebalance_frequency=(
                 None if payload.get("rebalance_frequency") is None else str(payload["rebalance_frequency"])

@@ -2,14 +2,17 @@
 
 The journal's ``select`` event is what a reader (and the Q-decision-rate metric)
 has instead of the search itself.  It must be possible to answer, from the event
-alone, "why did this child win": the values of ``own_q``, ``q_norm``, ``prior``,
-``bonus``, ``score`` and ``margin`` for every sibling, which one was taken, and
-whether any of them was terminal.
+alone, "why did this child win": the values of ``own_q``, ``q_norm``, ``bonus``,
+``score`` and ``margin`` for every sibling, which one was taken, whether each
+sibling's reading may be read, and whether any of them was terminal.
 
 The event is emitted on every descent hop, including a hop that found nothing
 takes -- a parent whose every child is terminal records ``chosen = null`` rather
 than the absence of an event, because "no reachable child" and "the walk never
 got here" are different facts.
+
+The event no longer carries a ``prior``: the score does not divide by a child's
+share of its parent's batch, so there is no number to report.
 """
 
 from __future__ import annotations
@@ -110,12 +113,49 @@ def test_every_select_event_breaks_the_score_into_the_plans_terms(tmp_path: Path
     for event in selects:
         assert "chosen" in event and "margin" in event
         for entry in event["candidates"]:
-            assert set(entry) >= {"child_id", "label", "own_q", "q_norm", "prior", "bonus", "score", "depth", "terminal"}
-            assert entry["score"] == math.tanh((entry["own_q"] or 0.0) / 0.05) + entry["bonus"]
+            assert set(entry) >= {
+                "child_id",
+                "label",
+                "own_q",
+                "q_norm",
+                "bonus",
+                "score",
+                "depth",
+                "terminal",
+                "measurement_valid",
+            }
+            assert entry["score"] == pytest.approx(entry["q_norm"] + entry["bonus"])
+            if entry["measurement_valid"]:
+                assert entry["q_norm"] == pytest.approx(math.tanh(entry["own_q"] / 0.05))
+            else:
+                assert entry["q_norm"] == pytest.approx(0.0)
         if event["chosen"] is not None:
             # The chosen entry is one of the candidates, matched by id.
             ids = [entry["child_id"] for entry in event["candidates"]]
             assert event["chosen"]["child_id"] in ids
+
+
+def test_the_candidate_rows_carry_no_prior(tmp_path: Path) -> None:
+    """The score does not divide by a child's share of its batch, so there is
+    no prior to report."""
+
+    journal = EventJournal(journal_path(tmp_path), run_id="search_sel")
+    _run(
+        tmp_path,
+        table={("a",): 0.06, ("b",): 0.01},
+        seeds=[_proposal("seed:a", ("a",)), _proposal("seed:b", ("b",))],
+        credits=4,
+        journal=journal,
+    )
+    journal.close()
+
+    selects = [event for event in read_events(journal.path) if event["event"] == EVENT_SELECT]
+    assert selects
+    for event in selects:
+        for entry in event["candidates"]:
+            assert "prior" not in entry
+        if event["chosen"] is not None:
+            assert "prior" not in event["chosen"]
 
 
 def test_the_chosen_entry_is_the_highest_scoring_non_terminal_sibling(tmp_path: Path) -> None:
@@ -201,7 +241,10 @@ def test_expand_events_record_the_batch_that_was_offered(tmp_path: Path) -> None
     assert {event["taken"]["label"] for event in batch} == {"e1", "e2"}
     for event in batch:
         assert len(event["offered"]) == 2
-        assert {item["prior"] for item in event["offered"]} == {0.5}
+        assert {item["label"] for item in event["offered"]} == {"e1", "e2"}
+        # No prior any more: the batch's shape is not an input to the score.
+        assert all("prior" not in item for item in event["offered"])
+        assert "prior" not in event["taken"]
 
 
 def test_a_parent_whose_children_are_all_terminal_records_the_refusal(tmp_path: Path) -> None:

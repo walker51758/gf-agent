@@ -47,7 +47,7 @@ def _payload(index: int) -> dict:
         "signal_source": "财务报表与价格",
         "signal_horizon_days": 60,
         "universe": "全部 A 股",
-        "direction": "long_short",
+        "direction": "long_only",
         "failure_mode": "在库存上升的样本里，下修与毛利率下滑同时发生即为反证。",
     }
 
@@ -124,7 +124,7 @@ _FACTOR_INTUITION = {
     "signal_source": "财报",
     "signal_horizon_days": 60,
     "universe": "全部 A 股",
-    "direction": "long_short",
+    "direction": "long_only",
     "failure_mode": "同期下修发生",
 }
 

@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from rdagent.scenarios.gf_quant.strategy.candidate import SignalSpec
+from rdagent.scenarios.gf_quant.strategy.search.data_cache import describe_universe
 from rdagent.scenarios.gf_quant.strategy.search.intuition_reading import intuition_source
 from rdagent.scenarios.gf_quant.strategy.search.journal import (
     CANDIDATE_WIDEN,
@@ -322,6 +323,7 @@ def _data_coverage(cache_root: str | Path | None) -> dict[str, Any]:
             "coverage_report": None,
             "shortfall": None,
             "threshold": None,
+            "universe": None,
             "reason": "the run named no cache root, so there is no coverage manifest to read",
         }
     root = Path(cache_root)
@@ -331,6 +333,11 @@ def _data_coverage(cache_root: str | Path | None) -> dict[str, Any]:
         "coverage_report": str(path),
         "shortfall": None,
         "threshold": None,
+        # What the run's cross-section was, and where the finer daily membership
+        # sits.  The universe and the membership are different facts, and the
+        # report says which is which rather than leaving the reader to guess
+        # how many names were in the book.
+        "universe": describe_universe(root),
     }
     if not path.exists():
         return {
@@ -449,6 +456,10 @@ def _arm_section(
     A missing source gives ``null`` and a reason, never a zero: "this round never
     bought a batch" and "nobody counted" are different findings, and only the
     first is a zero.
+
+    ``widen_cap`` is ``None`` when the round had no widening setting at all,
+    which is what a leaf-only round looks like; the section then stays out of
+    the rendered report.
     """
 
     reasons: list[str] = []
@@ -486,6 +497,9 @@ def _arm_section(
         "widen_cap": cap,
         "widen_decisions": decisions,
         "widen_refusals": refusals,
+        # Whether this round had a widening setting at all.  A round that never
+        # had one has nothing to report under this heading.
+        "active": bool(cap is not None or decisions or refusals),
         "reason": "; ".join(reasons) or None,
     }
 
@@ -513,6 +527,10 @@ def build_report(
     sidecar cannot answer (the readings, the data coverage, the model calls, the
     arm and the mechanism distribution).  Each is optional, and each says in its
     own section what it would have needed when it is absent.
+
+    ``widen_cap`` is the widening setting the round was built with.  Leaving it
+    out says the round had none, and the arm section then stays out of the
+    rendered report.  A round that widened still has its counts printed.
     """
 
     nodes = state.nodes
@@ -915,6 +933,27 @@ def _coverage_lines(coverage: Mapping[str, Any]) -> list[str]:
     lines = ["## Data coverage", ""]
     cache_root = coverage.get("cache_root")
     lines.append(f"- cache root: {cache_root if cache_root else 'not named by the run'}")
+    universe = coverage.get("universe")
+    if isinstance(universe, Mapping):
+        count = universe.get("symbol_count")
+        window = f"{universe.get('start') or '?'} to {universe.get('end') or '?'}"
+        index_code = universe.get("index_code")
+        suffix = f" ({index_code})" if index_code else ""
+        lines.append(f"- universe: {count} names{suffix}, {window}")
+        rule = universe.get("universe_rule")
+        if rule:
+            lines.append(f"- universe rule: {rule}")
+        membership = universe.get("membership")
+        if isinstance(membership, Mapping):
+            daily = membership.get("daily_file")
+            intervals = membership.get("intervals_file")
+            daily_rows = membership.get("daily_rows")
+            interval_rows = membership.get("intervals_rows")
+            lines.append(
+                f"- daily index membership: `{daily}` ({daily_rows if daily_rows is not None else 'not present'})"
+                f" and `{intervals}` ({interval_rows if interval_rows is not None else 'not present'})"
+                " -- reported as a fact about the index, not applied as a filter"
+            )
     manifest = coverage.get("coverage_report")
     if manifest:
         lines.append(f"- coverage report: `{manifest}`")
@@ -1037,10 +1076,27 @@ def _round_lines(intuition_round: Mapping[str, Any] | None) -> list[str]:
     return lines
 
 
+def _arm_is_active(arm: Mapping[str, Any]) -> bool:
+    """Whether the arm section has anything to report.
+
+    A report written by this build carries ``active``: it says whether the round
+    had a widening setting or widened anything.  A report written before that
+    field existed carries no flag and keeps the section it was written with.
+    """
+
+    if "active" in arm:
+        return bool(arm["active"])
+    return True
+
+
 def _arm_lines(arm: Mapping[str, Any]) -> list[str]:
     """The arm and its two counts, printed even when nothing was counted."""
 
     if not arm:
+        return []
+    if not _arm_is_active(arm):
+        # A leaf-only round has no widening to report, and the heading would
+        # answer a question this round never asked.
         return []
     lines = ["## Arm", ""]
     cap = arm.get("widen_cap")

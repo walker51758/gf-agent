@@ -1092,9 +1092,60 @@ def test_an_arm_without_a_journal_names_the_numbers_it_cannot_give(tmp_path: Pat
     assert arm["widen_decisions"] is None
     assert arm["widen_refusals"] is None
     assert "journal" in arm["reason"]
+    # The round had the widening arm switched on, so the section is there even
+    # with nothing in it to count.
+    assert arm["active"] is True
+    assert "## Arm" in render_markdown(
+        build_report(_sidecar(tmp_path), journal_events=None, widen_cap=1)
+    )
 
-    unnamed = build_report(_sidecar(tmp_path))["arm"]
-    assert unnamed["widen_cap"] is None
-    assert "widen_cap was not given" in unnamed["reason"]
-    assert "widen cap: not recorded" in render_markdown(build_report(_sidecar(tmp_path)))
+
+def test_a_leaf_only_report_has_no_arm_section(tmp_path: Path) -> None:
+    """No widening setting reached the report, so there is nothing to report.
+
+    The heading would answer a question this round never asked, and it would
+    sit above the readings where a reader looks for the run's own facts.
+    """
+
+    report = build_report(_sidecar(tmp_path))
+    assert report["arm"]["widen_cap"] is None
+    assert report["arm"]["active"] is False
+
+    markdown = render_markdown(report)
+    assert "## Arm" not in markdown
+    assert "widen cap" not in markdown
+
+
+def test_an_old_report_still_shows_the_arm_it_was_written_with(tmp_path: Path) -> None:
+    """A report written before the flag existed is judged by its own contents.
+
+    Its JSON carries the three numbers and no flag, and it keeps its section.
+    """
+
+    report = build_report(_sidecar(tmp_path), journal_events=None, widen_cap=1)
+    report["arm"] = {key: value for key, value in report["arm"].items() if key != "active"}
+
+    markdown = render_markdown(report)
+    assert "## Arm" in markdown
+    assert "widen cap: 1 extra batch(es) per internal node" in markdown
+
+
+def test_a_run_that_widened_is_reported_even_without_a_cap(tmp_path: Path) -> None:
+    """The archives widen, and their counts are not lost by the leaf-only rule.
+
+    A run whose journal shows widening has something to say under the heading
+    even when no cap was named: the cap was not recorded, the widening was.
+    """
+
+    events = _arm_journal(tmp_path, widen_hops=2)
+    report = build_report(_sidecar(tmp_path), journal_events=events)
+
+    assert report["arm"]["widen_cap"] is None
+    assert report["arm"]["widen_decisions"] == 2
+    assert report["arm"]["active"] is True
+
+    markdown = render_markdown(report)
+    assert "## Arm" in markdown
+    assert "widen cap: not recorded" in markdown
+    assert "bought another batch: 2" in markdown
 

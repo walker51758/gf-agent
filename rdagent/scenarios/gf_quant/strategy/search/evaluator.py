@@ -36,6 +36,10 @@ from rdagent.scenarios.gf_quant.strategy.candidate import BacktestSpec, Strategy
 from rdagent.scenarios.gf_quant.strategy.composition import build_target_weights
 from rdagent.scenarios.gf_quant.strategy.gating import build_gated_factor_score
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import SearchDataCache
+from rdagent.scenarios.gf_quant.strategy.search.industry import (
+    IndustryIntervals,
+    load_industry_intervals,
+)
 from rdagent.scenarios.gf_quant.strategy.search.node_policy import (
     REBALANCE_FREQUENCIES,
     frequency_calendar,
@@ -178,6 +182,40 @@ class LocalBacktestEvaluator:
         # Per-name load failures, kept so a failed evaluation can report why the
         # panel is absent rather than only that it is.
         self._panel_errors: dict[str, str] = {}
+        # The cache's industry intervals, read at the first candidate that
+        # asks for an industry filter and kept for the rest of the run.
+        self._industry_intervals: IndustryIntervals | None = None
+
+    def industry_intervals(self) -> IndustryIntervals:
+        """The cache's industry intervals, read once for the whole run.
+
+        The file is the cache's own, so a run that does not limit its book by
+        industry never reads it at all; a run that does reads it once and
+        reuses the intervals for every candidate.
+        """
+
+        if self._industry_intervals is None:
+            self._industry_intervals = load_industry_intervals(self.cache.root)
+        return self._industry_intervals
+
+    def _eligible_mask(self, candidate: StrategyCandidate, dates: pd.Index) -> pd.DataFrame | None:
+        """The names the candidate's book may hold on each decision date.
+
+        ``None`` when the candidate does not limit its pool: the unfiltered
+        path is bit for bit the one that existed before the filter could be
+        asked for.  Otherwise the classification in force on each *decision*
+        date decides -- the order is executed on the next day, but the pool
+        is the one the strategy chose on the day it chose it.
+        """
+
+        codes = tuple(getattr(candidate, "universe_industry_codes", ()) or ())
+        if not codes:
+            return None
+        return self.industry_intervals().mask(
+            codes,
+            index=dates,
+            columns=self.returns.columns,
+        )
 
     def _window(self, close: pd.DataFrame) -> pd.DatetimeIndex:
         window = close.loc[pd.Timestamp(self.evaluation_start) : pd.Timestamp(self.evaluation_end)].index
@@ -362,6 +400,10 @@ class LocalBacktestEvaluator:
         # different dates by construction, and comparing them on one date grid
         # would mean neither runs the cadence it asked for.
         dates = self.usable_rebalance_dates(candidate.rebalance_frequency)
+        # The industry filter runs before the cross-section is formed: the
+        # percentile rank, the gate thresholds and the selection all see the
+        # post-filter universe, so an excluded name never enters any of them.
+        eligible = self._eligible_mask(candidate, dates)
         score = build_gated_factor_score(
             {name: self.factor_panels[name] for name in candidate.factor_names},
             {name: self.factor_directions[name] for name in candidate.factor_names},
@@ -369,12 +411,14 @@ class LocalBacktestEvaluator:
             candidate.gating,
             index=dates,
             columns=self.returns.columns,
+            eligible=eligible,
             returns=self.returns,
             lag=int(candidate.backtest.signal_lag),
         )
         targets = build_target_weights(
             candidate.composition,
             score,
+            eligible=eligible,
             returns=self.returns,
         )
         composition = candidate.composition

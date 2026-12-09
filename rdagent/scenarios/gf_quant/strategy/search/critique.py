@@ -15,11 +15,18 @@ without inventing a diagnosis nobody made.
 
 **Why the validation is about vocabulary, not sentiment.**  "把反转窗口拉长到
 20 日" and "把 ts_mean 的窗口拉长到 20 日" say the same thing, and only the second
-is checkable without a model in the loop.  The prompt therefore lists the exact
-tokens that count -- the node's factor names, the cache's field names, the
-factor operators, the strategy operator names and the signal/composition
-parameter names -- and the check looks for one of those tokens.  Prompt and
-check read the same tuple, so they cannot drift apart.
+is checkable without a model in the loop.  The check therefore looks for a token
+from the run's own vocabulary -- the node's factor names, the cache's field names,
+the factor operators, the strategy operator names and the strategy parameter names
+the producer parses.  What the prompt prints is narrower than that tuple: the
+factor side shows the fields and operators this run can serve, the strategy side
+shows the settings this evaluation path honours and the spellings the producer
+reads, and a comma-separated dump of every accepted token is gone.  The two are
+kept aligned by construction rather than by printing the list: the fields and
+operators come from one reader (:meth:`AgentProposalSource._factor_capability`),
+and the prefixed strategy keys the menu offers are the same tuple the vocabulary
+appends (``STRATEGY_PRODUCER_KEYS``).  A test reads the menu out of the assembled
+prompt and fails if any key it advertises is one the check would refuse.
 
 **Numbers in evidence.**  The plan asks that evidence cite at least one number
 from the inputs.  A critique may also quote a threshold it is comparing against
@@ -38,6 +45,12 @@ import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
+
+from rdagent.scenarios.gf_quant.strategy.search.path_history import (
+    PATH_HISTORY_METRICS,
+    render_path_history,
+    summarise_backtest,
+)
 
 #: The critique is a reading of numbers that already exist, so it is generated
 #: cold.  Colder than the factor agent: a critique that re-invents the intuition
@@ -241,10 +254,46 @@ class CritiqueInputs:
     #: operator or a parameter, and naming one it cannot see the value of is
     #: guessing.
     strategy: Mapping[str, Any] = field(default_factory=dict)
+    #: One record per factor, as :meth:`TreeNode.factor_records` builds it: the
+    #: expression that was evaluated, the sign the score applied, and the
+    #: readings.  A factor's *name* is not a description of what it computes, so
+    #: a critic given only names asks for changes to a formula it has never seen.
+    factor_records: tuple[Mapping[str, Any], ...] = ()
+    #: The whole executed strategy, as :meth:`TreeNode.strategy_record` builds
+    #: it.  This is the spec the backtest ran, so the critique can name a setting
+    #: that is actually in force -- including the holding buffer, which the
+    #: summary above does not carry.
+    strategy_record: Mapping[str, Any] = field(default_factory=dict)
     #: Tokens a directive may name to count as actionable.  Filled by the caller
-    #: from the run's own catalog and the operator registries.
+    #: from the run's own catalog and the operator registries.  These feed
+    #: :func:`check` only; the prompt no longer prints them, because the
+    #: strategy-side list contains settings section 八 says cannot run.
     factor_vocabulary: tuple[str, ...] = ()
     strategy_vocabulary: tuple[str, ...] = ()
+    #: Every field name this run's cache can serve, and every factor operator the
+    #: executor accepts -- split, unlike the vocabulary above, because the prompt
+    #: has to say two different things about them: a field is only usable when the
+    #: cache holds it, an operator is usable whenever it is in the executor's table.
+    #: Empty ``factor_fields`` means the run read no catalog, which the prompt
+    #: states instead of letting an empty list read as "no field is allowed".
+    factor_fields: tuple[str, ...] = ()
+    factor_operators: tuple[str, ...] = ()
+    #: The strategy settings this search actually honours, the ones fixed at run
+    #: level, and the ones the engine implements but this evaluation path cannot
+    #: reach.  Assembled by the caller from the same constants the proposal
+    #: contract and the evaluator use, so the menu cannot drift from the contract.
+    strategy_editable: tuple[str, ...] = ()
+    strategy_fixed: tuple[str, ...] = ()
+    strategy_unavailable: tuple[str, ...] = ()
+    #: The branch's path history: every configuration already measured above this
+    #: node, oldest first, each with its own backtest.  The same list the factor
+    #: agent and the strategy agent are given, so the three prompts carry one
+    #: history rather than three.
+    #:
+    #: This is *not* the ``history`` field above.  That one is the critiques
+    #: written for this intuition, whichever branch of it they were written on;
+    #: this one is the path this node actually sits on.
+    path_history: Sequence[Mapping[str, Any]] = ()
 
     # ---- prompt material ---------------------------------------------------
 
@@ -270,7 +319,36 @@ class CritiqueInputs:
             f"反证条件：{intuition.get('failure_mode', '')}"
         )
 
+    @staticmethod
+    def _record_line(record: Mapping[str, Any]) -> str:
+        """One factor as the record has it: formula, applied sign, readings.
+
+        The direction is spelled out rather than left to the name because it is
+        the sign the score actually used.  A critique that proposes reversing a
+        factor needs to know whether it is already reversed.
+        """
+
+        skipped = record.get("gate_skipped") or ()
+        direction = record.get("direction")
+        line = (
+            f"- {record.get('name', '')}: "
+            f"expression={record.get('expression') or '（未记录）'} "
+            f"direction={'（未记录）' if direction is None else int(direction)} "
+            f"rank_ic={_reading_text(record.get('rank_ic'))} "
+            f"rank_icir={_reading_text(record.get('rank_icir'))} "
+            f"coverage={_reading_text(record.get('coverage'))} "
+            f"turnover={_reading_text(record.get('turnover'))} "
+            f"data_available={record.get('data_ready')} "
+            f"gate_skipped={'、'.join(str(item) for item in skipped) or '（无）'}"
+        )
+        hypothesis = str(record.get("hypothesis") or "").strip()
+        if hypothesis:
+            line += f" hypothesis={hypothesis}"
+        return line
+
     def section_factors(self) -> str:
+        if self.factor_records:
+            return "\n".join(self._record_line(record) for record in self.factor_records)
         if not self.factor_stats:
             return "（本节点没有因子统计）"
         rows = []
@@ -290,6 +368,117 @@ class CritiqueInputs:
             )
         return "\n".join(rows)
 
+    def section_factor_guide(self) -> str:
+        """What the factor readings above mean, in the pipeline's own definitions.
+
+        Rendered only when there is a reading to explain: a node with no factor
+        statistics would otherwise get a glossary for numbers it does not hold.
+        The definitions follow the worker's ``daily_series`` /
+        ``metrics_from_daily`` rather than a report's shorthand, because the
+        critique is asked to reason about these exact numbers.
+        """
+
+        if not self.factor_records and not self.factor_stats:
+            return ""
+        return (
+            "读数口径（按本流程的实现）：\n"
+            "- rank_ic 是「因子值」与「未来一段持有期收益」在每个采样日的横截面秩相关均值"
+            "（评估按固定间隔抽样，不是每个交易日都算），带符号，且没有按 direction 翻转；"
+            "rank_icir 是同一序列的均值除以标准差（逐观测，未年化）。"
+            "所以要判断方向对不对，要把 rank_ic 的符号和 direction 一起看。\n"
+            "- coverage 是可计算比例：当天因子值与收益源同时存在的股票，占收益源可用股票的比例。"
+            "它说明这个因子能代表多大的股票池，不说明股票之间的分散度，也不是回测覆盖率。\n"
+            "- turnover 是多空两组成分每天换掉的比例（1.0 表示一天整套换完），不是按年换算的换手，"
+            "也不等于组合权重换手。\n"
+            "- direction 是打分时实际乘上的符号：-1 表示这个因子被反向使用，所以负的 rank_ic 配 -1 "
+            "可能是预期内的。\n"
+            "- gate_skipped 是当前 regime 没有执行的因子门槛条款：这些条款照样评估，只是不参与接收判定。"
+        )
+
+    def section_metric_guide(self) -> str:
+        """What the backtest readings above mean, one line per reading present.
+
+        Each line is gated on its own key, so a missing metric loses its
+        definition instead of leaving a glossary entry pointing at nothing.  The
+        keys are the ones the brief above actually shows, so a reading that is
+        not on the page is not explained on the page either.
+        """
+
+        metrics = summarise_backtest(self.metrics)
+        lines: list[str] = []
+        if "annual_turnover" in metrics or "turnover" in metrics:
+            lines.append(
+                "- turnover 是日均半 L1 权重变动（含现金腿）；annual_turnover 是它乘以一年交易日数"
+                "（本流程 252），即一年换几遍仓。"
+            )
+        if "avg_holdings" in metrics:
+            lines.append(
+                "- avg_holdings 是执行后持仓只数的日均值（按非零权重计数）。top_n 是目标只数，"
+                "holding_buffer_max_extra 是最多还能多拿的只数，所以实际均值可以高于 top_n，"
+                "也可能低于它；这是观测到的均值，不证明任何一天都没越过上限。"
+            )
+        if "max_drawdown" in metrics or "benchmark_max_drawdown" in metrics:
+            lines.append(
+                "- max_drawdown 是净值（含初始净值）从高点到低点的最大跌幅，负数；"
+                "benchmark_max_drawdown 是基准在同一批交易日上的同一口径读数。"
+            )
+        if "annualized_return" in metrics or "cagr" in metrics:
+            lines.append(
+                "- annualized_return 是日均净收益乘以 252（算术年化，不是复利）；cagr 才是复利年化。"
+            )
+        if "sharpe" in metrics or "information_ratio" in metrics:
+            lines.append(
+                "- sharpe 是日均净收益除以日波动再乘 √252；information_ratio 是超额收益的同口径比值，"
+                "两者都按本流程的 252 天换算。"
+            )
+        if "excess_annualized_return" in metrics or "tracking_error" in metrics:
+            lines.append("- excess_annualized_return 与 tracking_error 都是相对同一基准的年化读数。")
+        if "observations" in metrics:
+            lines.append("- observations 是回测覆盖的交易日数。")
+        if not lines:
+            return ""
+        return "指标口径（按本流程的实现）：\n" + "\n".join(lines)
+
+    def section_factor_capability(self) -> str:
+        """The factor-side menu: every servable field and every allowed operator."""
+
+        if not self.factor_fields and not self.factor_operators:
+            return (
+                "本轮没有读到字段目录，不要假设任何字段可用；只能引用本节点现有的因子名，"
+                "改方向、改窗口这类不新增字段的调整才安全。"
+            )
+        parts = []
+        if self.factor_fields:
+            parts.append(
+                f"可用字段（本轮缓存能供的全部 {len(self.factor_fields)} 个）："
+                + "、".join(self.factor_fields)
+            )
+        else:
+            parts.append("本轮字段目录为空：不要新增字段，只能改现有因子的表达式结构。")
+        if self.factor_operators:
+            parts.append(
+                f"可用因子算子（执行器接受的全部 {len(self.factor_operators)} 个）："
+                + "、".join(self.factor_operators)
+            )
+        return "\n".join(parts)
+
+    def section_strategy_capability(self) -> str:
+        """The strategy-side menu, split by what this evaluation path can reach."""
+
+        lines: list[str] = []
+        if self.strategy_editable:
+            lines.append("可改（这条评估链真的会照着跑）：")
+            lines.extend(f"  - {item}" for item in self.strategy_editable)
+        if self.strategy_fixed:
+            lines.append("run 级固定，节点改不动：")
+            lines.extend(f"  - {item}" for item in self.strategy_fixed)
+        if self.strategy_unavailable:
+            lines.append("引擎里有、但这条链跑不到（提了会被拒或不生效）：")
+            lines.extend(f"  - {item}" for item in self.strategy_unavailable)
+        if not lines:
+            return "（本轮没有读到策略能力清单；只能改上面已经写出来的当前设定。）"
+        return "\n".join(lines)
+
     def section_strategy(self) -> str:
         """The current structure with its values, then the backtest readings.
 
@@ -300,8 +489,17 @@ class CritiqueInputs:
         """
 
         strategy = self.strategy or {}
-        if not strategy:
+        executed = self.strategy_record or {}
+        if not strategy and not executed:
             return "（本节点没有策略结构记录）"
+        if not strategy:
+            # The executed record is the stronger statement of the two, and a
+            # caller that supplies only it should still see it rather than a
+            # sentence claiming the node has no structure.
+            return (
+                "- 实际执行的结构（回测用的就是这一份，含组合、信号、分位闸门与调仓频率）：\n"
+                + json.dumps(dict(executed), ensure_ascii=False, sort_keys=True, default=str)
+            )
         layers = strategy.get("gating_layers") or ()
         if layers:
             rendered_layers = "；".join(
@@ -326,21 +524,79 @@ class CritiqueInputs:
             f"- 调仓频率：{strategy.get('rebalance_frequency') or '（未记录）'} "
             f"（来源：{strategy.get('rebalance_frequency_source') or '未记录'}）\n"
             f"- 因子个数：{_reading_text(strategy.get('factor_count'))}"
+            + (
+                "\n- 实际执行的结构（回测用的就是这一份，含组合、信号、分位闸门与调仓频率）：\n"
+                + json.dumps(dict(self.strategy_record), ensure_ascii=False, sort_keys=True, default=str)
+                if self.strategy_record
+                else ""
+            )
         )
 
     def section_metrics(self) -> str:
+        """This node's own backtest readings: the annualized brief.
+
+        The node sits on the path, and the path's block already carries the
+        brief version of its readings.  Printing the whole metrics mapping here
+        would print the year-by-year table as well -- a table that is long, that
+        no other agent sees, and that turns one node's section into the bulk of
+        the prompt.  The yearly figures belong to the sibling rows, where two
+        configurations are compared against each other.
+
+        The stored metrics are untouched: the gate, the rule fallback and the
+        contract's number check all still read the full mapping.
+        """
+
         if not self.metrics:
             return "（本节点还没有回测指标：回测未跑或失败）"
-        return "\n".join(f"- {key}: {value}" for key, value in sorted(self.metrics.items()))
+        brief = summarise_backtest(self.metrics)
+        if not brief:
+            return "（本节点的回测指标里没有可读的年化读数）"
+        return "\n".join(f"- {key}: {value}" for key, value in brief.items())
 
     def section_benchmark(self) -> str:
+        """The parent and the siblings, with the parent's readings in brief.
+
+        The parent is on the path, so its readings are the brief version the
+        path's block uses.  The siblings are not: they are the comparison the
+        critic has to make, and that comparison is about which years carried
+        the difference, so each sibling's whole stored result is shown, the
+        year-by-year table included.
+
+        The filter is applied while the prompt is built, not to the stored
+        readings, so a caller that assembles a benchmark by hand keeps the
+        results it put there.
+        """
+
         if not self.benchmark:
             return "（没有父节点或兄弟节点的同口径读数）"
-        return json.dumps(self.benchmark, ensure_ascii=False, sort_keys=True, default=str)
+        payload = dict(self.benchmark)
+        parent = payload.get("parent")
+        if isinstance(parent, Mapping):
+            payload["parent"] = {
+                **parent,
+                "metrics": summarise_backtest(parent.get("metrics")),
+            }
+        siblings = payload.get("siblings")
+        if isinstance(siblings, Sequence) and not isinstance(siblings, (str, bytes)):
+            payload["siblings"] = [
+                {**row, "metrics": dict(row.get("metrics") or {})}
+                for row in siblings
+                if isinstance(row, Mapping)
+            ]
+        delta = payload.get("delta_vs_parent")
+        if isinstance(delta, Mapping):
+            # The difference against the parent is a backtest figure too, and
+            # only the annual readings are visible on either side of it.
+            payload["delta_vs_parent"] = {
+                key: value
+                for key, value in delta.items()
+                if key in PATH_HISTORY_METRICS or key == "own_q"
+            }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
     def section_history(self) -> str:
         if not self.history:
-            return "（本分支还没有试过的批评）"
+            return "（本路径还没有试过的批评）"
         lines = []
         for item in self.history:
             pressure = str(item.get("diagnosis") or item.get("detail") or item.get("label") or "")
@@ -369,8 +625,10 @@ class CritiqueInputs:
 
         Factor *names* are deliberately not a source: ``amihud_illiq_20d`` would
         contribute 20, and a critique that made up "20" would then satisfy the
-        citation rule by accident.  What counts is what the node measured and what
-        the gate wrote down.
+        citation rule by accident.  For the same reason ``factor_records`` is not
+        a source either: an expression carries its own window constants
+        (``ts_mean(amount, 20)``), and those are formula parts, not readings.  What
+        counts is what the node measured and what the execution actually set.
         """
 
         collected: list[float] = []
@@ -381,25 +639,57 @@ class CritiqueInputs:
             self.benchmark,
             self.gate,
             self.strategy,
+            self.strategy_record,
             tuple(self.history),
+            tuple(self.path_history),
         ):
             _numbers_below(part, collected)
         return tuple(collected)
 
     def render(self) -> str:
-        factor_tokens = "、".join(self.factor_vocabulary[:40]) or "（无）"
-        strategy_tokens = "、".join(self.strategy_vocabulary[:40]) or "（无）"
+        # No broad token dump here any more.  The strategy vocabulary still holds
+        # every name ``check`` accepts, but printing it would re-advertise settings
+        # section 八 just said cannot run, and the factor inventory is already
+        # stated once in section 七.
+        factor_section = "二、当前因子集与每个因子的读数：\n" + self.section_factors()
+        factor_guide = self.section_factor_guide()
+        if factor_guide:
+            factor_section += "\n\n" + factor_guide
+        metric_section = (
+            "三、当前策略结构与回测指标：\n" + self.section_strategy() + "\n\n" + self.section_metrics()
+        )
+        metric_guide = self.section_metric_guide()
+        if metric_guide:
+            metric_section += "\n\n" + metric_guide
+        # The branch's path, in the same block the factor agent and the strategy
+        # agent are given.  It sits between the intuition and the node's own
+        # readings, because it is the third thing a reader needs before the
+        # numbers: the idea, what the branch has already tried, and how this
+        # node read.
+        history_section = (
+            "\n路径历史（本分支上已经跑过的因子集 × 策略组合及其回测表现；"
+            "因子智能体、策略智能体和批评者读到的是同一份）：\n"
+            + render_path_history(self.path_history)
+            + "\n"
+        )
         return "\n".join(
             [
                 "你要批评一个已经跑过回测的 A 股多因子策略节点，并决定下一步改哪一层。\n",
                 "一、这条直觉原本想赚什么钱：\n" + self.section_intuition(),
-                "\n二、当前因子集与每个因子的读数：\n" + self.section_factors(),
-                "\n三、当前策略结构与回测指标：\n" + self.section_strategy() + "\n\n" + self.section_metrics(),
-                "\n四、父节点与兄弟节点的同口径读数（含本次改动前后的差值）：\n" + self.section_benchmark(),
-                "\n五、本分支已经试过的批评与改动：\n" + self.section_history(),
+                history_section,
+                "\n" + factor_section,
+                "\n" + metric_section,
+                "\n四、父节点与兄弟节点的同口径读数（含本次改动前后的差值；兄弟节点是同一个父节点下的其它节点，"
+                "含分年度表现）：\n" + self.section_benchmark(),
+                # The critiques written on this path, and only on this path: a
+                # critique written on another branch of the same intuition is not
+                # this branch's history, and the caller no longer sends one.
+                "\n五、本路径上已经写过的批评与改动：\n" + self.section_history(),
                 "\n六、门槛结果（含当前 regime 跳过哪些条款）：\n" + self.section_gate(),
-                "\n写因子框时可以点到的词（现有因子名、缓存字段名、因子算子）：\n" + factor_tokens,
-                "\n写策略框时可以点到的词（策略算子名、信号与组合参数名）：\n" + strategy_tokens,
+                "\n七、这一轮可用的因子侧能力（字段与算子来自本轮缓存和执行器）：\n"
+                + self.section_factor_capability(),
+                "\n八、这一轮可用的策略侧能力（按这条评估链实际能跑到的范围）：\n"
+                + self.section_strategy_capability(),
                 (
                     "\n规则：\n"
                     "1. 两个意见框不能同时为空。只填因子框走因子改动，只填策略框走策略改动，两个都填走联合改动。\n"
@@ -408,16 +698,22 @@ class CritiqueInputs:
                     "4. 策略框非空时必须点到上面某个策略算子名或参数名。\n"
                     "5. 不要复述第五组里已经试过的建议；如果你认为那条建议仍然对，说明这次要改的是哪个具体读数。\n"
                     "6. 不要改直觉本身：直觉是这一轮最稀缺的输入，换掉它等于换掉比较对象。\n"
+                    "7. diagnosis 写成「观察：…… 推测：…… 建议：……」，自由文本：观察只写上面读数里看得到的事实，"
+                    "推测写你为什么这样判断，建议写下一步要改什么。不要求分行，也不检查格式。\n"
+                    "8. 如果某个判断需要的读数这里没有记录，在推测或建议里说明该补哪个测量，"
+                    "不要把它写成已经测到的数值。\n"
                 ),
                 (
                     "\n返回严格 JSON 对象，键为 diagnosis、evidence（字符串数组）、factor_directive"
                     "（字符串或 null）、strategy_directive（字符串或 null）、must_keep（字符串数组）、"
                     "success_criterion（字符串）、confidence（0 到 1 之间的小数）：\n"
-                    '{"diagnosis": "组合换手 6.8 倍，超额主要来自一个月内的反转，交易成本吃掉了一半", '
-                    '"evidence": ["turnover 6.8 > 4.0", "annualized_return 0.061 > 0.028"], '
-                    '"factor_directive": "把反转窗口从 5 日拉长到 20 日，或加入换手惩罚", '
-                    '"strategy_directive": null, "must_keep": ["行业中性"], '
-                    '"success_criterion": "净超额提高且换手低于 4", "confidence": 0.72}'
+                    '{"diagnosis": "观察：annual_turnover 6.8 倍，年化收益 0.061，基准 0.028。'
+                    '推测：这么高的换手说明信号变化快，超额可能来自短周期反转。'
+                    '建议：把反转窗口从 5 日拉长到 20 日", '
+                    '"evidence": ["annual_turnover 6.8 > 4.0", "annualized_return 0.061 > 0.028"], '
+                    '"factor_directive": "把反转窗口从 5 日拉长到 20 日", '
+                    '"strategy_directive": null, "must_keep": ["保持等权权重"], '
+                    '"success_criterion": "净超额提高且 annual_turnover 低于 4", "confidence": 0.72}'
                 ),
             ]
         )

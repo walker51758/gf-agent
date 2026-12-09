@@ -167,22 +167,22 @@ def _engine(evaluator, *, total=12, proposals=None, **kwargs) -> SearchEngine:
 
 
 def test_exploration_bonus_is_the_plan_puct_term_carrying_phi() -> None:
-    """``c·φ·P·√N_parent/(1+N_child)`` -- no logarithm, prior explicit."""
+    """``c·φ·√N_parent/(1+N_child)`` -- no logarithm and no prior."""
 
     engine = _engine(_ScriptedEvaluator({}))
     parent = _leaf("parent", depth=1)
     parent.visits = 4
     child = _leaf("child", depth=2)
 
-    full = engine.exploration_bonus(parent, child, 0.5)
-    expected = DEFAULT_C_PUCT * 1.0 * 0.5 * math.sqrt(4) / (1 + 0)
+    full = engine.exploration_bonus(parent, child)
+    expected = DEFAULT_C_PUCT * 1.0 * math.sqrt(4) / (1 + 0)
     assert full == pytest.approx(expected)
 
     engine.ledger.spend("backtest", 6)  # φ = 0.5
-    assert engine.exploration_bonus(parent, child, 0.5) == pytest.approx(full / 2)
+    assert engine.exploration_bonus(parent, child) == pytest.approx(full / 2)
 
     engine.ledger.spend("backtest", 6)  # φ = 0.0
-    assert engine.exploration_bonus(parent, child, 0.5) == pytest.approx(0.0)
+    assert engine.exploration_bonus(parent, child) == pytest.approx(0.0)
 
 
 def test_q_norm_is_tanh_of_own_q_over_five_points() -> None:
@@ -227,7 +227,6 @@ def test_the_depth_term_is_not_in_the_score() -> None:
         node.measurement_valid = True
         node.own_q = 0.0
         parent.children[node.node_id] = node.node_id
-        engine._priors[(parent.node_id, node.node_id)] = 0.5
 
     scored = {entry["child_id"]: entry for entry in engine._score_children(parent)}
     assert scored["s"]["score"] == pytest.approx(scored["d"]["score"])
@@ -283,7 +282,6 @@ def test_a_gate_failed_outcome_still_carries_its_own_q() -> None:
     node = _leaf("node", depth=1)
     node.parent = root.node_id
     engine.nodes[node.node_id] = node
-    engine._priors[(root.node_id, "seed:a")] = 0.5
     root.children["seed:a"] = node.node_id
 
     engine.backpropagate(node, SearchEvaluation(0.09, True, False, ("strategy_holdings",), {}))
@@ -652,3 +650,165 @@ def test_a_factor_bearing_node_is_charged_one_credit() -> None:
     assert engine.ledger.spent == BACKTEST_CREDIT
     assert engine.ledger.by_kind == {"backtest": BACKTEST_CREDIT}
     assert evaluator.calls == [("mom_20",)]
+
+# ---- a restored tree is finished before it is extended -------------------------
+
+
+def _restored_tree() -> tuple[SearchEngine, TreeNode, TreeNode, _ScriptedEvaluator]:
+    """A tree a checkpoint left half-done: one child measured, one not.
+
+    The shape is the one a mid-batch checkpoint writes: the batch was
+    materialised, the first child was measured and paid for, and the second
+    one was never reached.
+    """
+
+    evaluator = _ScriptedEvaluator({("a",): 0.03, ("a", "b"): 0.04})
+    engine = _engine(evaluator, total=6)
+    root = root_node()
+    seed = _leaf("n0001", factor_names=("a",), depth=1)
+    seed.parent = root.node_id
+    seed.evaluated = True
+    seed.own_q = 0.03
+    seed.measurement_valid = True
+    seed.visits = 1
+    root.children["seed:a"] = seed.node_id
+    pending = _leaf("n0002", factor_names=("a", "b"), depth=2)
+    pending.parent = seed.node_id
+    pending.evaluated = False
+    seed.children["edit:b"] = pending.node_id
+    engine.nodes.update({root.node_id: root, seed.node_id: seed, pending.node_id: pending})
+    engine.seed_root(root, seed_branches=False)
+    return engine, root, pending, evaluator
+
+
+def test_a_restored_tree_measures_its_unfinished_children_first() -> None:
+    """The child the checkpoint never reached is measured before the walk moves on."""
+
+    engine, root, pending, evaluator = _restored_tree()
+    result = engine.run(root)
+
+    assert pending.evaluated is True
+    assert pending.own_q == pytest.approx(0.04)
+    assert evaluator.calls == [("a", "b")]
+
+
+def test_a_recovery_says_what_it_is_in_the_trace() -> None:
+    """The row names the parent it hangs under and does not pass for a new child."""
+
+    engine, root, pending, _ = _restored_tree()
+    result = engine.run(root)
+
+    first = result.trace[0]
+    assert first["node_id"] == pending.node_id
+    assert first["recovered"] is True
+    assert first["parent_id"] == "n0001"
+    assert first["hops"] == []
+
+
+def test_a_completed_failure_is_not_measured_again() -> None:
+    """A node that already carries an error has failed once; that is not pending."""
+
+    engine, root, pending, evaluator = _restored_tree()
+    pending.error = "backtest_error:RuntimeError"
+    engine.run(root)
+
+    assert pending.evaluated is False
+    assert pending.own_q is None
+    assert evaluator.calls == []
+
+
+def test_a_restored_node_that_carries_a_reading_is_not_measured_again() -> None:
+    """An early record wrote the number without the flag.
+
+    Re-measuring it would overwrite a reading rather than complete one, so the
+    node is not pending: what is on record stays on record.
+    """
+
+    engine, root, pending, evaluator = _restored_tree()
+    pending.own_q = 0.07
+    pending.measurement_valid = True
+    pending.evaluated = False
+    result = engine.run(root)
+
+    assert pending.own_q == pytest.approx(0.07)
+    assert evaluator.calls == []
+    assert all(row["node_id"] != pending.node_id for row in result.trace)
+
+
+def test_a_second_restart_measures_the_same_node_only_once() -> None:
+    """Two restarts of the same tree agree: the node is measured once."""
+
+    engine, root, pending, evaluator = _restored_tree()
+    engine.run(root)
+    engine.run(root)
+
+    assert evaluator.calls.count(("a", "b")) == 1
+
+
+# ---- a stop ends the run where it happened --------------------------------------
+
+
+class _StopNow:
+    """A control that says stop from the first question."""
+
+    def should_stop(self) -> bool:
+        return True
+
+    def should_pause(self) -> bool:
+        return False
+
+    def wait_while_paused(self) -> str:
+        return "running"
+
+
+def test_a_stop_during_the_seeds_costs_nothing_more() -> None:
+    """A stop before the first credit must not spend one, nor start the walk."""
+
+    evaluator = _ScriptedEvaluator({})
+    engine = SearchEngine(
+        evaluate=evaluator,
+        proposals=_SeededSource(roots=_proposals(("a", "b"))),
+        total_credits=6,
+        control=_StopNow(),
+    )
+    result = engine.run(root_node())
+
+    assert result.stopped is True
+    assert result.exit_reason == "stopped"
+    assert result.ledger.spent == 0
+    assert evaluator.calls == []
+
+
+def test_a_node_the_producer_gave_up_on_is_still_owed_a_measurement() -> None:
+    """The producer running out is not a completed backtest.
+
+    A leaf whose producer had nothing more to offer is retired with the
+    proposal failure on it, and nobody ever measured it, so it still owes a
+    reading and the run measures it like any other unfinished node.  Measuring
+    it does not reopen it: the branch stays retired, and the walk does not
+    expand it again.
+    """
+
+    engine, root, pending, evaluator = _restored_tree()
+    pending.terminal = True
+    pending.error = "proposal_failure"
+    engine.run(root)
+
+    assert pending.evaluated is True
+    assert pending.own_q == pytest.approx(0.04)
+    assert pending.terminal is True, "measuring it must not reopen the branch"
+    assert engine.expand(pending) == [], "a retired branch takes no more batches"
+    assert evaluator.calls == [("a", "b")]
+
+
+def test_a_node_retired_for_another_reason_is_not_measured_again() -> None:
+    """A retired node that did not run out of proposals is not work in progress."""
+
+    engine, root, pending, evaluator = _restored_tree()
+    pending.terminal = True
+    pending.error = "strategy_needs_at_least_one_factor"
+    engine.run(root)
+
+    assert pending.evaluated is False
+    assert pending.own_q is None
+    assert evaluator.calls == []

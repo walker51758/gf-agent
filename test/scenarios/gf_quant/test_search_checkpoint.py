@@ -24,26 +24,95 @@ tree.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
 from rdagent.scenarios.gf_quant.strategy.search.data_cache import synthetic_cache
+from rdagent.scenarios.gf_quant.strategy.search import sidecar as sidecar_module
 from rdagent.scenarios.gf_quant.strategy.search.journal import (
+    EVENT_EVALUATE,
     EVENT_RUN_END,
+    EVENT_SELECT,
+    EVENT_SKIP,
     EVENT_STATE,
     journal_path,
     read_events,
 )
 from rdagent.scenarios.gf_quant.strategy.search.runner import run_search
 from rdagent.scenarios.gf_quant.strategy.search.sidecar import (
+    REPLACE_ATTEMPTS,
+    SIDECAR_FILENAME,
     load_state,
     previous_sidecar_path,
     sidecar_path,
+    write_state,
 )
+from rdagent.scenarios.gf_quant.strategy.search.tree import root_node
 
 SYMBOLS = tuple(f"S{index:03d}.XSHE" for index in range(12))
+
+#: The real replace, captured before any test replaces it with a lock.
+_REAL_REPLACE = os.replace
+
+
+class _LockedSidecar:
+    """``os.replace`` with the sidecar's destination locked, deterministically.
+
+    Windows refuses to replace a file that something else holds open, and the
+    refusal arrives as PermissionError.  The lock here is that same refusal
+    made deterministic: the first ``failures`` attempts at replacing the
+    sidecar raise, and after that the real call goes through.  Anything else
+    -- the run's parking rename, for one -- is left alone.
+
+    ``only_runs_completed`` narrows the lock to the save that carries a given
+    count of finished runs: a mid-run checkpoint writes zero and the write
+    that finishes the run writes one, so the lock can be aimed at one of them
+    and not the other.
+    """
+
+    def __init__(
+        self,
+        *,
+        failures: int = 1,
+        always: bool = False,
+        only_runs_completed: int | None = None,
+    ) -> None:
+        self.failures = int(failures)
+        self.always = bool(always)
+        self.only_runs_completed = only_runs_completed
+        self.attempts = 0
+        self.refusals = 0
+        # The payload of every save that landed, in the order they landed.
+        self.saved: list[dict] = []
+        # How many attempts in a row have been refused.  It resets when a save
+        # gets through, so the next save is locked again.
+        self._consecutive = 0
+
+    def __call__(self, source, target) -> None:
+        self.attempts += 1
+        if Path(target).name != SIDECAR_FILENAME:
+            _REAL_REPLACE(source, target)
+            return
+        with open(source, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        candidate = self.only_runs_completed is None or int(
+            payload.get("runs_completed", -1)
+        ) == self.only_runs_completed
+        if candidate and (self.always or self._consecutive < self.failures):
+            self._consecutive += 1
+            self.refusals += 1
+            raise PermissionError(
+                13,
+                "The process cannot access the file because it is being used by another process",
+            )
+        # The retry of the save that was just refused goes through, and the
+        # next save is locked again.
+        self._consecutive = 0
+        _REAL_REPLACE(source, target)
+        self.saved.append(payload)
 
 # Long enough to warm every declared factor's rolling window and to clear the
 # observation floor the acceptance gate applies, so the runs below fail or pass
@@ -226,8 +295,11 @@ def test_a_checkpointed_resume_continues_and_accumulates(search_cache, tmp_path:
     assert inherited_nodes <= len(after.nodes), "a resume must not discard the nodes it inherited"
     for node_id in before.nodes:
         assert node_id in after.nodes, f"node {node_id} was in the checkpoint and is gone after the resume"
-    # ...and grew past it by the new run's own spend.
-    assert len(after.nodes) > inherited_nodes, "the resumed run evaluated nothing new"
+    # ...and the resumed run measured something.  The tree does not have to
+    # grow: the credit can go to finishing the child the interrupted run left
+    # waiting, and that child is a node the tree already holds.
+    assert run.result.trace, "the resumed run evaluated nothing"
+    assert len(after.nodes) >= inherited_nodes, "the resume discarded nodes it inherited"
     # The credit figure accumulates on the inherited value rather than restarting.
     assert after.credits_spent_total == inherited_credits + run.result.ledger.spent, (
         f"resume should add {run.result.ledger.spent} to {inherited_credits}, "
@@ -632,3 +704,636 @@ def test_the_journal_says_whether_checkpointing_is_on(search_cache, tmp_path: Pa
     assert announced[0]["every"] == 2 and announced[0]["enabled"] is True
     end = [event for event in events if event["event"] == EVENT_RUN_END]
     assert end and end[-1]["checkpoints_written"] >= 1
+
+
+# ---- the period a tree was measured on --------------------------------------
+
+
+def _continue(cache, directory: Path, **kwargs):
+    """A continuation of an existing tree, with the model chain switched off.
+
+    The same settings as :func:`_run` except that this one picks up the tree
+    that is already on disk.
+    """
+
+    options = dict(
+        cache=cache,
+        sidecar_dir=directory,
+        total_credits=1,
+        continue_existing=True,
+        auto_wire_proposals=False,
+        agent_chain=False,
+        journal_enabled=False,
+        checkpoint_every=1,
+        seed=17,
+    )
+    options.update(kwargs)
+    return run_search(**options)
+
+
+def _legacy_sidecar() -> dict:
+    """A version-1 file: the shape that predates the evaluation block.
+
+    It names no period at all, and it holds one measured node, so it is
+    exactly the file the window guard has to refuse.
+    """
+
+    return {
+        "version": 1,
+        "run_id": "old_run",
+        "root_id": "root",
+        "runs_completed": 1,
+        "credits_spent_total": 24,
+        "nodes": [
+            {
+                "node_id": "root",
+                "parent": None,
+                "path": [],
+                "depth": 0,
+                "factor_names": [],
+                "config_hash": "r" * 64,
+                "signal": {},
+                "gating": None,
+                "composition": {"top_n": 8},
+                "visits": 2,
+                "q_sum": 0.0,
+                "q_sq_sum": 0.0,
+                "q_valid": 0,
+                "gate_passed": False,
+                "gate_failures": [],
+                "evaluated": False,
+                "children": {},
+                "child_labels": {},
+            },
+            {
+                "node_id": "n0001",
+                "parent": "root",
+                "path": ["add_factor:a"],
+                "depth": 1,
+                "factor_names": ["a"],
+                "config_hash": "h" * 64,
+                "signal": {},
+                "gating": None,
+                "composition": {"top_n": 8},
+                "visits": 1,
+                "q_sum": 0.045,
+                "q_sq_sum": 0.002025,
+                "q_valid": 1,
+                "gate_passed": True,
+                "gate_failures": [],
+                "evaluated": True,
+                "children": {},
+                "child_labels": {},
+            },
+        ],
+    }
+
+
+def test_a_tree_measured_on_another_period_is_refused(
+    search_cache, tmp_path: Path
+) -> None:
+    """Two periods in one file would leave every Q describing an unnamed stretch of time."""
+
+    directory = tmp_path / "window"
+    directory.mkdir()
+    _run(search_cache, directory, total_credits=3, checkpoint_every=1, seed=41)
+
+    target = sidecar_path(directory)
+    before = target.read_bytes()
+
+    with pytest.raises(ValueError) as caught:
+        _continue(
+            search_cache,
+            directory,
+            evaluation_start="2021-01-04",
+            evaluation_end="2021-12-31",
+        )
+    message = str(caught.value)
+    assert "2020-01-02..2024-12-30" in message, message
+    assert "2021-01-04..2021-12-31" in message, message
+    assert "--fresh-tree" in message, message
+
+    # Nothing was written: the file the run refused to continue is untouched.
+    assert target.read_bytes() == before, "the refused run wrote to the file it was reading"
+    assert not previous_sidecar_path(target).exists(), (
+        "the refused run parked the file it was going to continue"
+    )
+
+
+def test_the_same_effective_period_is_continued_even_when_the_request_differs(
+    search_cache, tmp_path: Path
+) -> None:
+    """The request is what was asked for; the effective window is what the numbers describe.
+
+    Two runs may ask for different windows and land on the same effective one.
+    The tree's numbers are about the effective window, so they are still about
+    the same stretch of time and the run goes on.
+    """
+
+    directory = tmp_path / "same_window"
+    directory.mkdir()
+    _run(search_cache, directory, total_credits=2, checkpoint_every=1, seed=43)
+
+    run = _continue(
+        search_cache,
+        directory,
+        evaluation_start="2020-01-02",
+        evaluation_end="2024-12-30",
+        total_credits=1,
+    )
+    assert "continued sidecar" in " ".join(run.warnings), run.warnings
+    state = load_state(sidecar_path(directory))
+    assert state is not None
+    assert (state.effective_evaluation_start, state.effective_evaluation_end) == (
+        "2020-01-02",
+        "2024-12-30",
+    )
+
+
+def test_a_legacy_tree_that_does_not_name_its_period_is_refused(
+    search_cache, tmp_path: Path
+) -> None:
+    """A version-1 file holds the window that was requested, not the one that was measured.
+
+    The requested window cannot stand in for the measured one: the cache may
+    have served less than what was asked for.  So the period is unknown, and a
+    file that cannot say which period it holds is not continued.
+    """
+
+    directory = tmp_path / "legacy"
+    directory.mkdir()
+    target = sidecar_path(directory)
+    target.write_text(json.dumps(_legacy_sidecar()), encoding="utf-8")
+    before = target.read_bytes()
+
+    with pytest.raises(ValueError) as caught:
+        _continue(
+            search_cache,
+            directory,
+            evaluation_start=WINDOW[0],
+            evaluation_end=WINDOW[1],
+        )
+    message = str(caught.value)
+    assert "does not say which period" in message, message
+    assert "--fresh-tree" in message, message
+    assert target.read_bytes() == before, "the refused run wrote to the file it was reading"
+
+
+def test_a_tree_without_measurements_is_continued_whatever_the_window(
+    search_cache, tmp_path: Path
+) -> None:
+    """Nothing to mix, so nothing to refuse."""
+
+    directory = tmp_path / "empty"
+    directory.mkdir()
+    write_state(
+        sidecar_path(directory),
+        run_id="empty_run",
+        nodes={"root": root_node()},
+        root_id="root",
+        runs_completed=0,
+        credits_spent_total=0,
+        credit_budget=10,
+    )
+
+    run = _continue(
+        search_cache,
+        directory,
+        evaluation_start="2021-01-04",
+        evaluation_end="2021-12-31",
+    )
+    assert "continued sidecar" in " ".join(run.warnings), run.warnings
+
+
+def test_the_default_cadence_writes_after_every_evaluation(
+    search_cache, tmp_path: Path
+) -> None:
+    """The normal entry: no cadence asked for, one write per evaluation."""
+
+    directory = tmp_path / "default_cadence"
+    directory.mkdir()
+    run = run_search(
+        cache=search_cache,
+        sidecar_dir=directory,
+        evaluation_start=WINDOW[0],
+        evaluation_end=WINDOW[1],
+        total_credits=6,
+        continue_existing=False,
+        auto_wire_proposals=False,
+        agent_chain=False,
+        journal_enabled=True,
+        seed=29,
+    )
+
+    events = read_events(journal_path(directory))
+    end = [event for event in events if event["event"] == EVENT_RUN_END]
+    assert end, "the run left no end event"
+    written = int(end[-1]["checkpoints_written"])
+    assert written == run.result.evaluations, (
+        f"the default cadence writes once per evaluation: {run.result.evaluations} "
+        f"evaluations, {written} writes"
+    )
+    assert written > 0, "the run wrote no checkpoint at all"
+
+
+def test_a_resume_from_the_middle_of_a_batch_recovers_the_child_it_left(
+    search_cache, tmp_path: Path
+) -> None:
+    """The cut lands between two children of one batch, and the resume finishes it.
+
+    The declared source seeds five roots and then expands one of them, so the
+    seventh evaluation is the second child of that first batch.  Cutting there
+    leaves a file in which one child of the batch is measured and its sibling
+    is not, and the resume has to pick that sibling up rather than walk past
+    it.
+    """
+
+    directory = tmp_path / "mid_batch"
+    directory.mkdir()
+
+    from rdagent.scenarios.gf_quant.strategy.search import engine as engine_module
+
+    original = engine_module.SearchEngine.simulate
+    observed: dict[str, int] = {}
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            engine_module.SearchEngine, "simulate", _cut_at(original, INTERRUPT_AT, observed)
+        )
+        with pytest.raises(KeyboardInterrupt):
+            _run(search_cache, directory, total_credits=12, checkpoint_every=1, seed=19)
+
+    checkpointed = load_state(sidecar_path(directory))
+    assert checkpointed is not None
+    inherited = checkpointed.credits_spent_total
+    inherited_nodes = set(checkpointed.nodes)
+    measured_ids = {node.node_id for node in checkpointed.nodes.values() if node.evaluated}
+    waiting = [
+        node
+        for node in checkpointed.nodes.values()
+        if not node.evaluated and node.parent is not None
+    ]
+    assert measured_ids, "the cut left nothing measured"
+    assert len(waiting) == 1, (
+        "the cut was supposed to land inside one batch: "
+        f"{len(waiting)} children were still waiting"
+    )
+    waiting_id = waiting[0].node_id
+
+    # The resume: two credits, so the child it inherited is measured and the
+    # walk gets one turn of its own.
+    run = _continue(
+        search_cache,
+        directory,
+        total_credits=2,
+        checkpoint_every=1,
+        journal_enabled=True,
+        seed=19,
+    )
+
+    # The child the cut left is the first thing the resume measures.
+    assert run.result.trace, "the resumed run measured nothing"
+    first = run.result.trace[0]
+    assert first["node_id"] == waiting_id, (
+        f"the resume measured {first['node_id']} first; the child it inherited "
+        f"was {waiting_id}"
+    )
+    assert first["recovered"] is True, "the recovered child was not marked as one"
+
+    # What was already measured is not measured again.
+    measured_again = measured_ids & {row["node_id"] for row in run.result.trace}
+    assert not measured_again, (
+        f"the resume re-measured nodes that were already measured: {measured_again}"
+    )
+
+    # And the recovery came before the walk: the first evaluation of the
+    # resumed run precedes every fresh selection.
+    events = read_events(journal_path(directory))
+    resumed = [event for event in events if event.get("run_id") == run.run_id]
+    evaluations = [event for event in resumed if event["event"] == EVENT_EVALUATE]
+    selections = [event for event in resumed if event["event"] == EVENT_SELECT]
+    assert evaluations, "the resumed run wrote no evaluation"
+    assert evaluations[0]["node_id"] == waiting_id, (
+        "the journal says the resumed run measured something else first"
+    )
+    assert selections, "the resumed run never selected a leaf, so the order says nothing"
+    assert evaluations[0]["seq"] < selections[0]["seq"], (
+        "the resume selected a leaf before it recovered the child it had inherited"
+    )
+
+    # The accounting still holds.
+    after = load_state(sidecar_path(directory))
+    assert after is not None
+    assert inherited_nodes <= set(after.nodes), "the resume dropped nodes it inherited"
+    assert after.credits_spent_total == inherited + run.result.ledger.spent, (
+        f"the resume should add {run.result.ledger.spent} to {inherited}, "
+        f"got {after.credits_spent_total}"
+    )
+    assert after.runs_completed == 1, "a finished continuation is one run"
+
+    # And a second one: the same command again, still a limited budget.
+    run2 = _continue(search_cache, directory, total_credits=1, checkpoint_every=1, seed=19)
+    after2 = load_state(sidecar_path(directory))
+    assert after2 is not None
+    assert after2.credits_spent_total == after.credits_spent_total + run2.result.ledger.spent
+    assert after2.runs_completed == 2, "two finished continuations are two runs"
+    assert inherited_nodes <= set(after2.nodes), "the second resume dropped nodes"
+
+
+def test_a_failed_evaluation_survives_the_resume(
+    search_cache, tmp_path: Path
+) -> None:
+    """One backtest that blew up must not take the run with it, and the resume
+    must not forget that it failed.
+
+    The failure is kept on the node that ran into it, the evaluations after it
+    still happen, and the resume that follows leaves the failure on record: a
+    node that failed is not the same as a node that was never tried.
+    """
+
+    directory = tmp_path / "failed_eval"
+    directory.mkdir()
+
+    from rdagent.scenarios.gf_quant.strategy.search import evaluator as evaluator_module
+
+    original = evaluator_module.LocalBacktestEvaluator.__call__
+    calls = {"n": 0}
+
+    def flaky(self, candidate):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("simulated backtest failure")
+        return original(self, candidate)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(evaluator_module.LocalBacktestEvaluator, "__call__", flaky)
+        run = run_search(
+            cache=search_cache,
+            sidecar_dir=directory,
+            evaluation_start=WINDOW[0],
+            evaluation_end=WINDOW[1],
+            total_credits=6,
+            continue_existing=False,
+            auto_wire_proposals=False,
+            agent_chain=False,
+            journal_enabled=False,
+            checkpoint_every=1,
+            seed=23,
+        )
+
+    state = load_state(sidecar_path(directory))
+    assert state is not None
+    failed = [node for node in state.nodes.values() if node.error]
+    assert len(failed) == 1, f"expected one failure, got {len(failed)}"
+    failed_node = failed[0]
+    assert "simulated backtest failure" in str(failed_node.error)
+    # The run went on past the failure rather than stopping at it.
+    assert run.result.ledger.spent >= 4, (
+        f"the run stopped at the failure: {run.result.ledger.spent} credits"
+    )
+    measured = [node for node in state.nodes.values() if node.evaluated]
+    assert len(measured) >= 4, (
+        f"only {len(measured)} nodes were measured; the run did not go on"
+    )
+
+    # The resume: the failure is still on record, and the node that failed is
+    # not quietly measured again.
+    resumed = _continue(search_cache, directory, total_credits=1, checkpoint_every=1, seed=23)
+    after = load_state(sidecar_path(directory))
+    assert after is not None
+    kept = after.nodes.get(failed_node.node_id)
+    assert kept is not None, "the resume dropped the node that failed"
+    assert kept.error, "the resume forgot that this node failed"
+    assert failed_node.node_id not in {row["node_id"] for row in resumed.result.trace}, (
+        "the resume measured the failed node again, which is a different question "
+        "from the one this tree was left holding"
+    )
+
+
+# ---- a destination that is locked --------------------------------------------
+
+
+def test_a_locked_destination_is_retried_and_the_save_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A momentary lock on the destination costs the save nothing.
+
+    Windows refuses to replace a file that something else holds open, and the
+    refusal arrives as PermissionError.  The save is retried with the same
+    payload, so the file that lands is the one the caller meant to write.
+    """
+
+    lock = _LockedSidecar(failures=1)
+    monkeypatch.setattr(os, "replace", lock)
+
+    path = sidecar_path(tmp_path)
+    write_state(
+        path,
+        run_id="run_a",
+        nodes={"root": root_node()},
+        root_id="root",
+        runs_completed=1,
+        credits_spent_total=7,
+    )
+
+    assert lock.refusals == 1, "the lock was never injected"
+    assert lock.attempts == 2, "the save was not retried once"
+    state = load_state(path)
+    assert state is not None
+    assert state.credits_spent_total == 7, "the retried save wrote something else"
+
+
+def test_a_destination_that_stays_locked_reports_the_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock that does not clear is a failure, and the old file stays intact.
+
+    The attempts are bounded and the failure is raised rather than swallowed: a
+    save that did not happen must not look like one that did.
+    """
+
+    path = sidecar_path(tmp_path)
+    write_state(
+        path,
+        run_id="run_a",
+        nodes={"root": root_node()},
+        root_id="root",
+        runs_completed=1,
+        credits_spent_total=7,
+    )
+    before = path.read_bytes()
+
+    lock = _LockedSidecar(always=True)
+    monkeypatch.setattr(os, "replace", lock)
+
+    with pytest.raises(PermissionError):
+        write_state(
+            path,
+            run_id="run_b",
+            nodes={"root": root_node()},
+            root_id="root",
+            runs_completed=2,
+            credits_spent_total=9,
+        )
+
+    assert lock.attempts == REPLACE_ATTEMPTS, "the save retried past its bound"
+    assert path.read_bytes() == before, "a failed save changed the file it could not replace"
+
+
+def test_a_locked_sidecar_does_not_cost_the_run_its_last_evaluation(
+    search_cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The last evaluation survives a destination that was locked on the way.
+
+    Every save is locked once and recovers.  What is asserted is the file a
+    fresh reader sees afterwards: it holds the last evaluation, not the one
+    before it.
+    """
+
+    directory = tmp_path / "locked"
+    directory.mkdir()
+    lock = _LockedSidecar(failures=1)
+    monkeypatch.setattr(os, "replace", lock)
+
+    run = run_search(
+        cache=search_cache,
+        sidecar_dir=directory,
+        evaluation_start=WINDOW[0],
+        evaluation_end=WINDOW[1],
+        total_credits=3,
+        continue_existing=False,
+        auto_wire_proposals=False,
+        agent_chain=False,
+        journal_enabled=True,
+        checkpoint_every=1,
+        seed=37,
+    )
+
+    # Every save was locked once and came back: the mid-run saves and the
+    # final one.
+    events = read_events(journal_path(directory))
+    end = [event for event in events if event["event"] == EVENT_RUN_END]
+    assert end, "the run left no end event"
+    saves = int(end[-1]["checkpoints_written"]) + 1
+    assert lock.refusals == saves, (
+        f"every save should have been locked once: {lock.refusals} locks for {saves} saves"
+    )
+    assert len(lock.saved) == saves, f"{len(lock.saved)} saves landed, expected {saves}"
+
+    # The mid-run checkpoint landed before the final write, and it already
+    # held the last evaluation.  A final save that landed would otherwise hide
+    # a checkpoint that never did.
+    checkpoints = [item for item in lock.saved if int(item["runs_completed"]) == 0]
+    assert checkpoints, "no mid-run checkpoint landed"
+    last = run.result.trace[-1]
+    records = {str(item["node_id"]): item for item in checkpoints[-1]["nodes"]}
+    assert last["node_id"] in records, "the mid-run checkpoint does not hold the last evaluation"
+    assert records[last["node_id"]]["evaluated"] is True, (
+        "the mid-run checkpoint does not show the last evaluation as measured"
+    )
+    if last["own_q"] is None:
+        assert records[last["node_id"]]["own_q"] is None
+    else:
+        assert records[last["node_id"]]["own_q"] == pytest.approx(last["own_q"])
+    # And the final write came after it.
+    assert int(lock.saved[-1]["runs_completed"]) == 1, "the final write did not come last"
+
+    # A fresh read of the file shows the last evaluation too.
+    state = load_state(sidecar_path(directory))
+    assert state is not None
+    assert state.credits_spent_total == run.result.ledger.spent
+    reloaded = state.nodes[last["node_id"]]
+    assert reloaded.evaluated, "the file does not show the last evaluation as measured"
+
+
+def test_a_sidecar_that_cannot_be_replaced_ends_the_run(
+    search_cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A destination that stays locked must fail the run, not be reported as saved.
+
+    The mid-run saves are the engine's business: a checkpoint that cannot be
+    written is recorded in the journal and the run goes on.  The save that
+    finishes the run is not: a run whose tree never reached the disk has not
+    been saved, and saying otherwise would be a lie the next run believes.
+    """
+
+    directory = tmp_path / "stuck"
+    directory.mkdir()
+    monkeypatch.setattr(sidecar_module, "REPLACE_DELAYS", (0.0,))
+    lock = _LockedSidecar(always=True)
+    monkeypatch.setattr(os, "replace", lock)
+
+    with pytest.raises(PermissionError):
+        run_search(
+            cache=search_cache,
+            sidecar_dir=directory,
+            evaluation_start=WINDOW[0],
+            evaluation_end=WINDOW[1],
+            total_credits=2,
+            continue_existing=False,
+            auto_wire_proposals=False,
+            agent_chain=False,
+            journal_enabled=True,
+            checkpoint_every=1,
+            seed=41,
+        )
+
+    # The mid-run saves were recorded as failures rather than ending the run.
+    events = read_events(journal_path(directory))
+    failed = [
+        event
+        for event in events
+        if event["event"] == EVENT_SKIP and event.get("reason") == "checkpoint_failed"
+    ]
+    assert failed, "the engine did not record the save it could not make"
+
+    # And nothing landed: no save of this run reached the disk.
+    assert not sidecar_path(directory).exists(), "a save that failed left a file behind"
+
+
+def test_the_mid_run_checkpoint_lands_even_when_the_final_write_fails(
+    search_cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run whose last save failed still left the checkpoint that came before it.
+
+    The two writes are different things: the mid-run checkpoint is the tree as
+    it stood after the last evaluation, and the final write is the one that
+    counts the run as finished.  When only the second fails, the first is
+    still on disk, and it is the first that says how far the run got.
+    """
+
+    directory = tmp_path / "final_failed"
+    directory.mkdir()
+    monkeypatch.setattr(sidecar_module, "REPLACE_DELAYS", (0.0,))
+    lock = _LockedSidecar(always=True, only_runs_completed=1)
+    monkeypatch.setattr(os, "replace", lock)
+
+    with pytest.raises(PermissionError):
+        run_search(
+            cache=search_cache,
+            sidecar_dir=directory,
+            evaluation_start=WINDOW[0],
+            evaluation_end=WINDOW[1],
+            total_credits=2,
+            continue_existing=False,
+            auto_wire_proposals=False,
+            agent_chain=False,
+            journal_enabled=True,
+            checkpoint_every=1,
+            seed=43,
+        )
+
+    # The mid-run checkpoint is on disk, and it is the unfinished run's tree.
+    state = load_state(sidecar_path(directory))
+    assert state is not None, "the mid-run checkpoint did not land"
+    assert state.runs_completed == 0, "an unfinished run was counted as finished"
+    assert state.credits_spent_total == 2, (
+        f"the checkpoint holds {state.credits_spent_total} credits, expected 2"
+    )
+    measured = [node for node in state.nodes.values() if node.evaluated]
+    assert len(measured) == 2, (
+        f"the checkpoint holds {len(measured)} measured nodes, expected 2"
+    )
+    # The final write is the one that failed, and it is the only one.
+    finals = [item for item in lock.saved if int(item["runs_completed"]) == 1]
+    assert not finals, "the final write landed"

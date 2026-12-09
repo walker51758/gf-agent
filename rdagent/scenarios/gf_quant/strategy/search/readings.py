@@ -30,6 +30,10 @@ here once:
   taken, i.e. the non-terminal children.  A terminal child is not compared with
   -- the engine skips it and its ``margin`` does too -- so a decision whose only
   unmeasured sibling is terminal is still a decision.
+
+A third edge belongs to the same family.  A number the evaluator wrote and then
+withheld is not a reading: it takes no part in a comparison, and a hop that had
+one is excluded under its own name.
 """
 
 from __future__ import annotations
@@ -110,6 +114,20 @@ def chosen_category(event: Mapping[str, Any]) -> str:
     )
 
 
+def _row_usable(row: Mapping[str, Any]) -> bool:
+    """Whether this row's own Q may be read.
+
+    A row written by a current run says so itself: ``measurement_valid`` is
+    False when the evaluator measured a number the sample cannot carry, and such
+    a number is not a reading, so it cannot take part in a comparison.
+
+    A row written before that field existed does not carry it, and it is read
+    the way it was read before: a Q that is there is a Q that counts.
+    """
+
+    return row.get("measurement_valid") is not False
+
+
 def _decisions(
     events: Sequence[Mapping[str, Any]],
     run_id: str,
@@ -127,11 +145,21 @@ def _decisions(
     candidate list before the siblings are read, because a widen row that lost
     still sat in the list with its parent's Q and would otherwise widen the
     "every sibling's Q" the decision is scored against.
+
+    A sibling whose measurement the evaluator withheld is excluded as well, and
+    under its own name.
     """
 
     decisions: list[tuple[float, list[float]]] = []
     total = 0
-    skipped = {"refused": 0, "single_sibling": 0, "missing_q": 0, "truncated": 0, "widen": 0}
+    skipped = {
+        "refused": 0,
+        "single_sibling": 0,
+        "missing_q": 0,
+        "unusable_q": 0,
+        "truncated": 0,
+        "widen": 0,
+    }
     for event in events:
         if str(event.get("event", "")) != EVENT_SELECT:
             continue
@@ -165,6 +193,11 @@ def _decisions(
         if any(value is None for value in own_qs):
             skipped["missing_q"] += 1
             continue
+        if any(not _row_usable(item) for item in participating):
+            # The number is there and the evaluator said the sample cannot carry
+            # it.  Comparing it would score a hop on a reading nobody may read.
+            skipped["unusable_q"] += 1
+            continue
         values = [float(value) for value in own_qs]
         chosen_q = chosen.get("own_q")
         if chosen_q is None or float(chosen_q) not in values:
@@ -173,6 +206,9 @@ def _decisions(
             # with the tree).  Either way there is no comparison to score, and
             # counting it as a loss would invent one.
             skipped["missing_q"] += 1
+            continue
+        if not _row_usable(chosen):
+            skipped["unusable_q"] += 1
             continue
         decisions.append((float(chosen_q), values))
     return decisions, total, skipped
@@ -183,6 +219,10 @@ def _exclusion_note(skipped: Mapping[str, int]) -> str:
         ("refused", "refused hop(s) with no live child"),
         ("single_sibling", "hop(s) with a single live sibling"),
         ("missing_q", "hop(s) with an unmeasured sibling"),
+        # A number the evaluator wrote and then withheld.  It is named apart from
+        # an unmeasured sibling: one is a reading nobody may read, the other is
+        # no reading at all.
+        ("unusable_q", "hop(s) with a sibling whose measurement may not be read"),
         ("truncated", "hop(s) with a truncated candidate list"),
         # Named in the reader's terms: what the hop bought, and the fact that it
         # is outside the rate.  A count listed without that says "dropped", which
@@ -275,6 +315,13 @@ def _sibling_range(
 
 
 def _improvement_rate(nodes: Mapping[str, TreeNode]) -> dict[str, Any]:
+    """How often an expansion gained something over the node it came from.
+
+    An edge counts only when both of its ends carry a reading worth ranking.
+    A gain measured on a reading the evaluator withheld is not a gain: it is a
+    difference between two numbers nobody may quote.
+    """
+
     pairs = 0
     improved = 0
     for node in nodes.values():
@@ -283,16 +330,18 @@ def _improvement_rate(nodes: Mapping[str, TreeNode]) -> dict[str, Any]:
             continue
         if node.own_q is None or parent.own_q is None:
             continue
+        if not node.has_valid_q or not parent.has_valid_q:
+            continue
         pairs += 1
         if float(node.own_q) - float(parent.own_q) > IMPROVEMENT_MARGIN:
             improved += 1
     if not pairs:
         return {
             "value": None,
-            "basis": "0 parent/child pairs carry an own Q on both ends",
+            "basis": "0 parent/child pairs carry a usable own Q on both ends",
             "reason": (
-                "no edge in the tree has a measured reading at both ends, so no expansion "
-                "can be said to have gained or lost anything"
+                "no edge in the tree has a reading that may be read at both ends, so no "
+                "expansion can be said to have gained or lost anything"
             ),
         }
     return {

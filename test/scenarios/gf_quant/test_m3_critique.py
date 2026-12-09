@@ -352,6 +352,169 @@ def test_the_strategy_section_states_the_current_values_of_the_knobs() -> None:
     assert "winsorize_upper=0.9750" in text
 
 
+def test_the_material_carries_the_expression_and_the_applied_direction() -> None:
+    """A critic shown only a name reads it as prose.
+
+    ``amihud_illiq_20d`` does not say whether the panel was reversed, and the
+    revision it should ask for depends on the expression and on the sign the
+    score actually used.
+    """
+
+    inputs = _inputs(
+        factor_names=("amihud_illiq_20d",),
+        factor_records=(
+            {
+                "name": "amihud_illiq_20d",
+                "expression": "ts_mean(abs(returns) / amount, 20)",
+                "direction": -1,
+                "rank_ic": 0.045,
+                "rank_icir": 0.42,
+                "coverage": 0.87,
+                "turnover": 0.31,
+                "family": "price_volume",
+                "data_available": True,
+                "hypothesis": "流动性差的股票要求更高回报",
+            },
+        ),
+        strategy_record={
+            "name": "s1",
+            "top_n": 12,
+            "weighting": "equal",
+            "rebalance_frequency": "weekly",
+            "signal": {"winsorize_upper": 0.975},
+            "gating": None,
+            "composition": {
+                "top_n": 12,
+                "weighting": "equal",
+                "holding_buffer_entry": 0.05,
+                "holding_buffer_retain": 0.05,
+                "holding_buffer_max_extra": 3,
+            },
+        },
+    )
+
+    text = inputs.render()
+    assert "ts_mean(abs(returns) / amount, 20)" in text
+    assert "direction=-1" in text
+    # The executed composition, not a hand-picked subset of its knobs: the
+    # holding buffer is the field the earlier critique could not see.
+    assert "实际执行" in text
+    assert "holding_buffer_max_extra" in text
+
+
+# ---- the glossaries and the capability menus (plan 5.3) ----------------------
+
+
+def test_the_factor_readings_are_explained_in_the_pipeline_own_definitions() -> None:
+    """The numbers were already printed; what they count was missing.
+
+    The two sentences pinned here are the ones a critique gets wrong: that RankIC
+    is the sign of the expression as written rather than the sign the score
+    applied, and that coverage is availability rather than dispersion.
+    """
+
+    text = _inputs().render()
+    assert "读数口径" in text
+    assert "没有按 direction 翻转" in text
+    assert "coverage 是可计算比例" in text
+
+
+def test_a_node_with_no_readings_gets_no_glossary() -> None:
+    """Definitions for numbers the node does not hold are noise in every prompt."""
+
+    text = _inputs(factor_stats={}, factor_names=(), metrics={}).render()
+    assert "读数口径" not in text
+    assert "指标口径" not in text
+
+
+def test_the_metric_glossary_defines_only_the_readings_the_node_holds() -> None:
+    """One line per reading present, so an absent metric does not keep its entry."""
+
+    text = _inputs(metrics={"annual_turnover": 3.1}).render()
+    assert "annual_turnover 是它乘以一年交易日数" in text
+    assert "max_drawdown 是净值" not in text
+
+
+def test_the_factor_capability_section_lists_every_servable_field() -> None:
+    """The menu is the run's own inventory: a field outside it is not computable."""
+
+    fields = tuple(f"field_{index}" for index in range(48)) + ("close", "amount")
+    text = _inputs(factor_fields=fields, factor_operators=("ts_mean", "rank")).render()
+    assert "可用字段（本轮缓存能供的全部 50 个）" in text
+    assert "field_47" in text and "close" in text
+    assert "可用因子算子（执行器接受的全部 2 个）：ts_mean、rank" in text
+
+
+def test_a_run_that_read_no_catalog_says_so_instead_of_listing_nothing() -> None:
+    """An empty list must not read as "no field is allowed"."""
+
+    text = _inputs(factor_fields=(), factor_operators=()).render()
+    assert "本轮没有读到字段目录，不要假设任何字段可用" in text
+    assert "可用字段" not in text
+
+
+def test_the_strategy_menu_separates_editable_from_fixed_and_unreachable() -> None:
+    inputs = _inputs(
+        strategy_editable=("持仓只数 top_n，只能取 5 / 8 / 12",),
+        strategy_fixed=("股票池、评估窗口、买卖成本",),
+        strategy_unavailable=("行业中性化、风格中性化",),
+    )
+    text = inputs.render()
+    assert "可改（这条评估链真的会照着跑）：" in text
+    assert "run 级固定，节点改不动：" in text
+    assert "引擎里有、但这条链跑不到" in text
+
+
+def test_the_glossaries_and_the_menus_add_no_citable_number() -> None:
+    """A definition carries numbers of its own ("252 个交易日").
+
+    Counting those as readings would let a critique cite one and satisfy the
+    citation rule without touching the node's own measurement.
+    """
+
+    plain = _inputs()
+    enriched = _inputs(
+        factor_fields=("close", "amount", "turnover_20d"),
+        factor_operators=("ts_mean", "rank"),
+        strategy_editable=("持仓只数 top_n，只能取 5 / 8 / 12",),
+        strategy_fixed=("信号滞后（固定 1 日）",),
+        strategy_unavailable=("行业中性化、风格中性化",),
+    )
+    assert enriched.numbers() == plain.numbers()
+
+
+def test_a_diagnosis_without_the_three_headings_is_still_accepted() -> None:
+    """观察/推测/建议 is a writing instruction, not a contract rule.
+
+    Nothing parses the diagnosis, so an answer that ignores the request must not
+    cost a retry: the expansion reads the two boxes, not the prose.
+    """
+
+    parsed = parse_critique(json.dumps(_critique()))
+    assert "观察" not in parsed.diagnosis
+    assert check(parsed, _inputs()) == ()
+
+
+def test_a_window_constant_inside_an_expression_is_not_a_citable_number() -> None:
+    """The citation rule exists to stop invented readings.
+
+    An expression carries its own window constants.  Counting them as readings
+    would let a critique quote a number it made up and still pass the check.
+    """
+
+    inputs = _inputs(
+        factor_records=(
+            {
+                "name": "amihud_illiq_20d",
+                "expression": "ts_mean(amount, 987654)",
+                "direction": 1,
+            },
+        ),
+    )
+
+    assert 987654.0 not in inputs.numbers()
+
+
 def test_a_node_without_a_strategy_record_says_so() -> None:
     """An empty structure must not read as "everything at the default"."""
 

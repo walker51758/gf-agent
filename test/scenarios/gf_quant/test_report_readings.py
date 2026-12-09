@@ -396,6 +396,65 @@ def test_a_widen_row_in_a_childs_candidate_list_is_not_a_sibling(tmp_path: Path)
 
 
 
+# ---- a measurement the evaluator withheld ----------------------------------
+
+
+def _withheld_candidate(child_id: str, own_q: float | None) -> dict[str, Any]:
+    """One sibling as a current run writes it: the Q, and whether it may be read."""
+
+    return {**_candidate(child_id, own_q), "measurement_valid": False}
+
+
+def test_a_sibling_whose_measurement_was_withheld_is_not_compared(tmp_path: Path) -> None:
+    """A number nobody may read cannot decide which sibling is better.
+
+    The hop leaves the rate and is named apart from an unmeasured sibling: there
+    was a number and it may not be read, which is not the same fact as there
+    being no number.
+    """
+
+    base_events = read_events(_journal(tmp_path))
+    zero, one = _candidate("root/a/0", 0.20), _candidate("root/a/1", 0.05)
+    hop = {"parent_id": "root/a", "chosen_label": "0", "chosen": zero, "margin": 0.15}
+    plain = _extra_events(tmp_path, "plain_hop", [{**hop, "candidates": [zero, one]}])
+    withheld = _extra_events(
+        tmp_path,
+        "withheld_hop",
+        [{**hop, "candidates": [zero, _withheld_candidate("root/a/1", 0.05)]}],
+    )
+
+    plain_readings = _readings(tmp_path, base_events + plain)
+    withheld_readings = _readings(tmp_path, base_events + withheld)
+
+    assert plain_readings["q_decision_rate"]["value"] == pytest.approx(2 / 4)
+    assert withheld_readings["q_decision_rate"]["value"] == pytest.approx(1 / 3)
+    assert (
+        "1 hop(s) with a sibling whose measurement may not be read"
+        in withheld_readings["q_decision_rate"]["basis"]
+    )
+    assert "may not be read" not in plain_readings["q_decision_rate"]["basis"]
+
+
+def test_a_row_written_before_the_flag_existed_is_read_the_old_way(tmp_path: Path) -> None:
+    """The archives carry no flag, and their hops still count.
+
+    A row that says nothing about its measurement is read the way it was read
+    before: a Q that is there is a Q that counts.  The fixture's own rows are of
+    that kind, so the rate above already rests on it -- this test says so.
+    """
+
+    base_events = read_events(_journal(tmp_path))
+    zero, one = _candidate("root/a/0", 0.20), _candidate("root/a/1", 0.05)
+    assert "measurement_valid" not in zero
+    hop = {"parent_id": "root/a", "chosen_label": "0", "chosen": zero, "margin": 0.15}
+    legacy = _extra_events(tmp_path, "legacy_hop", [{**hop, "candidates": [zero, one]}])
+
+    readings = _readings(tmp_path, base_events + legacy)
+
+    assert readings["q_decision_rate"]["value"] == pytest.approx(2 / 4)
+    assert "may not be read" not in readings["q_decision_rate"]["basis"]
+
+
 def test_a_run_with_no_journal_says_so_instead_of_reporting_zero(tmp_path: Path) -> None:
     """Both journal readings are null with a reason, never 0.
 
@@ -415,16 +474,16 @@ def test_a_run_with_no_journal_says_so_instead_of_reporting_zero(tmp_path: Path)
 
 
 def test_the_improvement_rate_compares_every_measured_edge(tmp_path: Path) -> None:
-    """Four of five parent/child pairs gained more than 0.005.
+    """Three of four parent/child pairs gained more than 0.005.
 
     The two branch roots hang off a root with no Q and are not pairs.  The leaf
-    whose Q was measured on too thin a sample still counts: the definition is
-    "both own_q present", and its parent's Q is present.
+    whose Q was measured on too thin a sample is not a pair either: a gain
+    measured on a reading nobody may read is not a gain.
     """
 
     reading = _report(tmp_path)["readings"]["improvement_rate"]
-    assert reading["value"] == pytest.approx(0.8)
-    assert "4/5 parent/child pairs" in reading["basis"]
+    assert reading["value"] == pytest.approx(0.75)
+    assert "3/4 parent/child pairs" in reading["basis"]
 
 
 def test_the_gate_pass_rate_is_over_the_leaves_the_report_ranks(tmp_path: Path) -> None:

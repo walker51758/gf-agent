@@ -88,6 +88,31 @@ class StrategyProposalContext:
     prior_outcomes: tuple[TrialOutcomeSummary, ...]
     evaluation_start: str | None = None
     evaluation_end: str | None = None
+    #: The critique that is being answered, as a positive requirement.  Empty for
+    #: a root (nothing has been measured yet) and for a call the critique did not
+    #: send to the strategy layer; the prompt then reads exactly as it did before
+    #: this field existed.
+    critique_directive: str = ""
+    #: The base strategy specification this proposal revises.  It is the structure
+    #: to start from, not a reading: a joint node is designed before anything has
+    #: run on it, so nothing here claims the backtest used these values.  Filled
+    #: only on a revision; a root has no structure to carry forward.
+    base_strategy: Mapping[str, Any] | None = None
+    #: The critique's own list of what has to stay, quoted verbatim and offered
+    #: as advisory context.  Nothing reads it back after the prompt: there is no
+    #: checker that compares a proposal against this list, so its presence is not
+    #: a promise that the constraint was met.  A critique may fill only this list,
+    #: so the block is not conditional on the directive.
+    must_keep: tuple[str, ...] = ()
+    #: The economic idea this proposal implements.  A strategy designed without
+    #: it has nothing to answer to: the factors are given, but the reason these
+    #: factors belong together is not.  ``None`` when the caller has none.
+    intuition: Mapping[str, Any] | None = None
+    #: The branch's measured history: every configuration already measured above
+    #: this one, oldest first, each with its own backtest.  The same list the
+    #: factor agent and the critic are given, so the three prompts carry one
+    #: history rather than three.
+    path_history: Sequence[Mapping[str, Any]] = ()
 
 
 class StrategyProposalEngine(Protocol):

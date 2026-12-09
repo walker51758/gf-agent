@@ -21,6 +21,7 @@ would say.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -31,7 +32,14 @@ from rdagent.scenarios.gf_quant.strategy.candidate import (
     StrategyCandidate,
 )
 from rdagent.scenarios.gf_quant.strategy.search.agent_source import AgentProposalSource
-from rdagent.scenarios.gf_quant.strategy.search.critique import CritiqueAgent
+from rdagent.scenarios.gf_quant.strategy.search.critique import (
+    VIOLATION_FACTOR_OFF_VOCABULARY,
+    VIOLATION_STRATEGY_OFF_VOCABULARY,
+    CritiqueAgent,
+    CritiqueInputs,
+    check,
+    parse_critique,
+)
 from rdagent.scenarios.gf_quant.strategy.search.engine import SearchEngine
 from rdagent.scenarios.gf_quant.strategy.search.evaluator import SearchEvaluation
 from rdagent.scenarios.gf_quant.strategy.search.factor_agent import FactorDraft, FactorVerdict
@@ -84,8 +92,27 @@ class _FactorAgent:
         self.validation = middleware or _PassMiddleware()
         self.catalog = None
 
-    def propose_sets(self, intuition, *, count, feedback="", existing=(), avoid=()):
-        self.calls.append({"count": int(count), "existing": tuple(existing)})
+    def propose_sets(
+        self,
+        intuition,
+        *,
+        count,
+        feedback="",
+        existing=(),
+        avoid=(),
+        factor_directive="",
+        earlier_recommendations=(),
+        must_keep=(),
+    ):
+        self.calls.append(
+            {
+                "count": int(count),
+                "existing": tuple(existing),
+                "factor_directive": factor_directive,
+                "earlier_recommendations": tuple(earlier_recommendations),
+                "must_keep": tuple(must_keep),
+            }
+        )
         held = tuple(existing)
         fresh = [item for item in self.sets if tuple(draft.name for draft in item) != held]
         return tuple(fresh[: int(count)])
@@ -136,14 +163,16 @@ def _drafts(*names: str) -> tuple[FactorDraft, ...]:
     )
 
 
-def _critique_json(*, factor: str | None, strategy: str | None) -> str:
+def _critique_json(
+    *, factor: str | None, strategy: str | None, keeps: tuple[str, ...] = ()
+) -> str:
     return json.dumps(
         {
             "diagnosis": "sharpe 0.44 没有越过 0.30 这条线，换手 3.1 倍不算高",
             "evidence": ["sharpe 0.44 < 0.30"],
             "factor_directive": factor,
             "strategy_directive": strategy,
-            "must_keep": [],
+            "must_keep": list(keeps),
             "success_criterion": "sharpe 提高",
             "confidence": 0.5,
         }
@@ -154,9 +183,11 @@ class _ScriptedCritiqueBackend:
     def __init__(self, response: str) -> None:
         self.response = response
         self.calls = 0
+        self.prompts: list[str] = []
 
     def __call__(self, *, user_prompt: str, system_prompt: str, temperature=None) -> str:
         self.calls += 1
+        self.prompts.append(user_prompt)
         return self.response
 
 
@@ -230,6 +261,332 @@ def test_a_roots_first_expansion_produces_one_factor_plan_and_one_strategy_plan(
     by_kind = {child.node_kind: child for child in children}
     assert by_kind[EDGE_FACTOR_EDIT].factor_names == ("a", "c")
     assert by_kind[EDGE_STRATEGY_EDIT].factor_names == ("a", "b")
+
+
+def test_the_latest_critique_reaches_the_factor_agent_as_a_positive_directive() -> None:
+    """Passing it as one more "avoid" entry lost it and claimed it had failed.
+
+    The just-written critique is excluded from the earlier-recommendation list;
+    otherwise the same sentence arrives twice, once as an instruction and once as
+    history, and the model cannot tell which one it is being asked to follow.
+    """
+
+    source = _source(
+        [_drafts("a", "c")],
+        critique=_critique_json(factor="把 a 的窗口拉长到 20 日", strategy=None),
+    )
+    engine = _engine(source)
+    node = _node("a", "b", depth=1)
+
+    engine.expand(node)
+
+    call = source.factor_agent.calls[0]
+    assert call["factor_directive"] == "把 a 的窗口拉长到 20 日"
+    assert "把 a 的窗口拉长到 20 日" not in call["earlier_recommendations"]
+
+
+def test_the_keep_list_reaches_the_factor_agent_exactly_as_written() -> None:
+    """The keep-list is quoted, not applied: it arrives beside the directive and
+    the expansion does not read it back.  Merging it into the directive string
+    would report the constraint list as part of the request in the event and in
+    the branch history."""
+
+    source = _source(
+        [_drafts("a", "c")],
+        critique=_critique_json(
+            factor="把 a 的窗口拉长到 20 日",
+            strategy=None,
+            keeps=("行业中性", "换手低于 4 倍"),
+        ),
+    )
+    node = _node("a", "b", depth=1)
+
+    _engine(source).expand(node)
+
+    call = source.factor_agent.calls[0]
+    assert call["must_keep"] == ("行业中性", "换手低于 4 倍")
+    assert call["factor_directive"] == "把 a 的窗口拉长到 20 日"
+
+
+def test_the_strategy_directive_reaches_a_context_factory_that_accepts_it() -> None:
+    """A factory written for one argument keeps working; one that can take the
+    directive is given it, so the strategy call is asked for the same edit the
+    critique wrote down."""
+
+    seen: list[str] = []
+
+    def factory(node, directive=""):
+        seen.append(directive)
+        return {"factors": tuple(node.factor_names)}
+
+    source = AgentProposalSource(
+        intuition_agent=None,
+        novelty_agent=None,
+        factor_agent=_FactorAgent([]),
+        strategy_engine=_StrategyEngine(),
+        context_factory=factory,
+        critique_agent=CritiqueAgent(
+            backend=_ScriptedCritiqueBackend(
+                _critique_json(factor=None, strategy="把 top_n 从 8 调整到 12")
+            )
+        ),
+        run_frequency="monthly",
+    )
+    engine = _engine(source)
+    node = _node("a", "b", depth=2)
+
+    engine.expand(node)
+
+    assert seen and seen[0] == "把 top_n 从 8 调整到 12"
+
+
+def test_a_strategy_only_child_keeps_the_factor_readings_the_critic_needs() -> None:
+    """The factor set is unchanged, so its readings must survive the edit.
+
+    An empty statistics block would describe the same factors as unmeasured, and
+    the critique of the child would then have nothing to read.
+    """
+
+    source = _source([], critique=_critique_json(factor=None, strategy="把 top_n 调整到 12"))
+    node = _node("a", "b", depth=2)
+    node.factor_stats = {
+        "a": {"expression": "ts_mean(amount, 7)", "rank_ic": 0.004, "direction": -1}
+    }
+    engine = _engine(source)
+
+    children = engine.expand(node)
+
+    assert children
+    assert all(child.factor_stats == node.factor_stats for child in children)
+
+
+def test_the_critique_prompt_quotes_the_expression_the_sign_and_the_executed_composition() -> None:
+    """The material the critic is actually sent, through the real call path."""
+
+    backend = _ScriptedCritiqueBackend(
+        _critique_json(factor="把 a 的窗口拉长到 20 日", strategy=None)
+    )
+    source = AgentProposalSource(
+        intuition_agent=None,
+        novelty_agent=None,
+        factor_agent=_FactorAgent([_drafts("a", "c")]),
+        strategy_engine=_StrategyEngine(),
+        context_factory=lambda node: {"factors": tuple(node.factor_names)},
+        critique_agent=CritiqueAgent(backend=backend),
+        run_frequency="monthly",
+    )
+    node = _node("a", "b", depth=2)
+    node.factor_stats = {
+        "a": {"expression": "ts_mean(amount, 7)", "rank_ic": 0.004, "direction": -1}
+    }
+    node.composition = CompositionSpec(
+        top_n=12, holding_buffer_entry=0.05, holding_buffer_max_extra=3
+    )
+    engine = _engine(source)
+
+    engine.expand(node)
+
+    prompt = backend.prompts[0]
+    assert "ts_mean(amount, 7)" in prompt
+    assert "direction=-1" in prompt
+    assert "holding_buffer_max_extra" in prompt
+    # The two glossaries sit beside the readings they define.
+    assert "读数口径" in prompt
+    assert "指标口径" in prompt
+    # The three headings are asked for, and the legacy token dumps are gone: the
+    # strategy list used to re-advertise settings section 八 says cannot run.
+    assert "观察：" in prompt and "推测：" in prompt and "建议：" in prompt
+    assert "可改（这条评估链真的会照着跑）：" in prompt
+    assert "写因子框时可以点到的词" not in prompt
+    assert "写策略框时可以点到的词" not in prompt
+    # The routing rule that sent run-level settings to the suggestion is gone.
+    assert "不写进因子框或策略框" not in prompt
+    assert "只在「建议」里" not in prompt
+    # The headings stay advice rather than a contract, and the old checks stay.
+    assert "不要求分行，也不检查格式" in prompt
+    assert "策略框非空时必须点到" in prompt
+    # The factor side still offers its own operators, industry-relative ones too;
+    # the strategy-side neutralisation remains a factual limit of this chain.
+    assert "cs_industry_demean" in prompt
+    assert "策略信号侧的组合行业中性化" in prompt
+
+
+def test_a_directive_may_name_the_keys_the_capability_menu_offers() -> None:
+    """The menu and the check have to agree on how a setting is spelled.
+
+    The strategy dataclasses call it ``transform``; the producer, the menu and
+    therefore the model call it ``signal_transform``.  The check matches whole
+    tokens, so ``transform`` does not match inside ``signal_transform``: before
+    the producer spellings joined the vocabulary, 21 of the 39 keys the menu
+    offered were refused, so a critique that repeated the menu was retried and
+    then replaced by the rule fallback.
+    """
+
+    source = _source([], critique=_critique_json(factor=None, strategy="把 top_n 调整到 12"))
+    inputs = CritiqueInputs(strategy_vocabulary=source.strategy_vocabulary())
+
+    for key in (
+        "rebalance_frequency",
+        "signal_transform",
+        "signal_winsorize_lower",
+        "signal_missing_max_fill_ratio",
+        "signal_decay_window",
+        "gating_layers",
+    ):
+        parsed = parse_critique(_critique_json(factor=None, strategy=f"把 {key} 改成 weekly"))
+        assert VIOLATION_STRATEGY_OFF_VOCABULARY not in check(parsed, inputs), key
+
+
+def test_the_capability_menu_offers_no_key_the_check_would_refuse() -> None:
+    """Read the menu out of the prompt the critic is actually sent.
+
+    Asserted over the text rather than over a copy of the list, so a setting
+    added to the menu later fails here instead of failing silently in a run.
+    """
+
+    backend = _ScriptedCritiqueBackend(_critique_json(factor=None, strategy="把 top_n 调整到 12"))
+    source = AgentProposalSource(
+        intuition_agent=None,
+        novelty_agent=None,
+        factor_agent=_FactorAgent([_drafts("a", "c")]),
+        strategy_engine=_StrategyEngine(),
+        context_factory=lambda node: {"factors": tuple(node.factor_names)},
+        critique_agent=CritiqueAgent(backend=backend),
+        run_frequency="monthly",
+    )
+    _engine(source).expand(_node("a", "b", depth=2))
+
+    prompt = backend.prompts[0]
+    menu = prompt.split("八、", 1)[1].split("规则：", 1)[0]
+    offered = set(re.findall(r"rebalance_frequency|gating_layers|signal_[a-z_]+", menu))
+    assert len(offered) >= 20, sorted(offered)
+
+    vocabulary = source.strategy_vocabulary()
+    assert sorted(token for token in offered if token not in vocabulary) == []
+
+    # The same check on the factor side: an industry-relative formula is ordinary
+    # factor math here, not the strategy-level neutralisation rule 9 rules out.
+    factor_inputs = CritiqueInputs(factor_vocabulary=source.factor_vocabulary())
+    industry_math = parse_critique(
+        _critique_json(factor="用 cs_industry_demean 把 close 按行业去均值", strategy=None)
+    )
+    assert VIOLATION_FACTOR_OFF_VOCABULARY not in check(industry_math, factor_inputs)
+
+
+def test_an_old_style_factory_still_carries_the_directive_and_the_executed_spec() -> None:
+    """A one-argument factory must not lose the instruction silently."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.runner import build_strategy_context_factory
+
+    real = build_strategy_context_factory(
+        directions={}, evaluation_start="2020-01-02", evaluation_end="2024-12-31"
+    )
+    captured: list[Any] = []
+
+    def engine(context):
+        captured.append(context)
+        return StrategyCandidate(
+            name="s1",
+            universe=DEFAULT_UNIVERSE,
+            composition=CompositionSpec(top_n=9),
+            factor_names=("a", "b"),
+            rule="rank blend",
+            signal=SignalSpec(),
+            gating=GatingSpec(),
+            rebalance_frequency="weekly",
+        )
+
+    source = AgentProposalSource(
+        intuition_agent=None,
+        novelty_agent=None,
+        factor_agent=_FactorAgent([]),
+        strategy_engine=engine,
+        context_factory=lambda node: real(node),
+        critique_agent=CritiqueAgent(
+            backend=_ScriptedCritiqueBackend(
+                _critique_json(factor=None, strategy="把 top_n 调整到 9")
+            )
+        ),
+        run_frequency="monthly",
+    )
+    node = _node("a", "b", depth=2)
+
+    _engine(source).expand(node)
+
+    assert captured
+    context = captured[0]
+    assert context.critique_directive == "把 top_n 调整到 9"
+    assert context.base_strategy["top_n"] == 8
+
+
+def test_the_keep_list_reaches_the_strategy_call_whose_own_box_is_empty() -> None:
+    """A critique that filled only the factor box still named what has to stay.
+
+    The strategy call a first expansion fires anyway is the one that most needs
+    that shared list, so the block cannot be gated on the strategy directive.
+    The value stays a tuple of the critique's own strings: nothing compares a
+    proposal against it afterwards.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.runner import build_strategy_context_factory
+
+    real = build_strategy_context_factory(
+        directions={}, evaluation_start="2020-01-02", evaluation_end="2024-12-31"
+    )
+    captured: list[Any] = []
+
+    def engine(context):
+        captured.append(context)
+        return StrategyCandidate(
+            name="s1",
+            universe=DEFAULT_UNIVERSE,
+            composition=CompositionSpec(top_n=9),
+            factor_names=("a", "b"),
+            rule="rank blend",
+            signal=SignalSpec(),
+            gating=GatingSpec(),
+            rebalance_frequency="weekly",
+        )
+
+    source = AgentProposalSource(
+        intuition_agent=None,
+        novelty_agent=None,
+        factor_agent=_FactorAgent([]),
+        strategy_engine=engine,
+        context_factory=lambda node: real(node),
+        critique_agent=CritiqueAgent(
+            backend=_ScriptedCritiqueBackend(
+                _critique_json(
+                    factor="把 a 的窗口拉长到 20 日",
+                    strategy=None,
+                    keeps=("行业中性",),
+                )
+            )
+        ),
+        run_frequency="monthly",
+    )
+    node = _node("a", "b", depth=1)
+
+    _engine(source).expand(node)
+
+    assert captured
+    assert captured[0].critique_directive == ""
+    assert captured[0].must_keep == ("行业中性",)
+
+
+def test_root_admission_refuses_a_book_the_pipeline_does_not_build() -> None:
+    """A stored row handed straight to the root path never sees the parser."""
+
+    source = _source([], critique=_critique_json(factor=None, strategy=None))
+
+    outcome = source._root_program(
+        {"intuition_id": "int_old", "direction": "long_short", "title": "旧记录"}
+    )
+
+    assert outcome.refusal and "long_short" in outcome.refusal
+    assert outcome.factor_names == ()
+    assert not outcome.became_a_root
+    assert source.factor_agent.calls == []
 
 
 def test_a_failed_root_without_a_strategy_gets_factor_plans_only() -> None:

@@ -78,7 +78,7 @@ def _payload(index: int, *, tags: list[str] | None = None, title: str | None = N
         "signal_source": "财务报表与价格",
         "signal_horizon_days": 60,
         "universe": "全部 A 股",
-        "direction": "long_short",
+        "direction": "long_only",
         "failure_mode": "库存上升样本里下修与毛利率下滑同时发生即为反证。",
     }
 
@@ -325,7 +325,7 @@ def test_store_round_trips_every_plan_field(tmp_path) -> None:
     assert row["signal_source"] == draft.signal_source
     assert row["signal_horizon_days"] == 60
     assert row["universe"] == draft.universe
-    assert row["direction"] == "long_short"
+    assert row["direction"] == "long_only"
     assert row["status"] == "proposed"
     assert row["verdict"] == "novel"
     assert row["best_q"] == pytest.approx(0.031)
@@ -481,7 +481,7 @@ def test_semantic_retrieval_puts_a_differently_worded_same_mechanism_first(tmp_p
         "signal_source": "财务报表与行业分类",
         "signal_horizon_days": 120,
         "universe": "全部 A 股",
-        "direction": "long_short",
+        "direction": "long_only",
         "failure_mode": "若龙头与同行的盈利差在同期同时见顶，则领先关系不成立。",
     }
     (follow,) = parse_intuitions(json.dumps([follow_payload], ensure_ascii=False))

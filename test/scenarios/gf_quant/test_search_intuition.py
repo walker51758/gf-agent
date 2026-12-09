@@ -16,6 +16,7 @@ import pytest
 
 from rdagent.scenarios.gf_quant.strategy.search.intuition import (
     DRAFTS_PER_ROUND,
+    GENERATED_DIRECTIONS,
     MAX_TITLE_CHARS,
     IntuitionAgent,
     IntuitionFormatError,
@@ -46,7 +47,7 @@ def _draft(index: int, tags: list[str] | None = None, horizon: object = 60) -> d
         "signal_source": "财务报表与价格",
         "signal_horizon_days": horizon,
         "universe": "全部 A 股",
-        "direction": "long_short",
+        "direction": "long_only",
         "failure_mode": "在库存上升的样本里，下修与毛利率下滑同时发生即为反证。",
     }
 
@@ -119,7 +120,7 @@ def test_parse_accepts_five_drafts_and_types_every_field() -> None:
     first = drafts[0]
     assert first.signal_horizon_days == 60
     assert first.mechanism_tags == ("inventory_cycle", "info_diffusion")
-    assert first.direction == "long_short"
+    assert first.direction == "long_only"
     assert first.status == "proposed" and first.verdict == "novel"
     assert len({draft.intuition_id for draft in drafts}) == 5
 
@@ -351,8 +352,57 @@ def test_rewrite_prompt_restates_the_direction_enum() -> None:
         taken=(),
     )
     for direction in ("long_short", "long_only", "short_only", "long_high", "long_low"):
-        assert direction in prompt, f"the rewrite prompt does not name {direction}"
-    assert "direction 取" in prompt
+        if direction == "long_only":
+            assert direction in prompt, "the rewrite prompt does not name the one book it may ask for"
+        else:
+            assert direction not in prompt, f"the rewrite prompt still offers {direction}"
+    assert "direction 只取 long_only" in prompt
+
+
+def test_a_generated_draft_may_only_name_the_long_book() -> None:
+    """The pipeline builds long books; a direction that names another one is refused.
+
+    Historical rows keep their own values -- this is the gate on new drafts, not a
+    migration of what is already stored.
+    """
+
+    for value in ("long_only",):
+        (parsed,) = parse_intuitions(
+            json.dumps([_draft(0) | {"direction": value}], ensure_ascii=False),
+            directions=GENERATED_DIRECTIONS,
+        )
+        assert parsed.direction == value
+
+    for value in ("long_short", "short_only", "long_high", "long_low"):
+        with pytest.raises(IntuitionFormatError):
+            parse_intuitions(
+                json.dumps([_draft(0) | {"direction": value}], ensure_ascii=False),
+                directions=GENERATED_DIRECTIONS,
+            )
+
+
+def test_the_default_parser_still_reads_a_stored_five_value_direction() -> None:
+    """History is immutable: the loader keeps reading what was written."""
+
+    payload = [_draft(0) | {"direction": "long_short"}]
+    (parsed,) = parse_intuitions(json.dumps(payload, ensure_ascii=False))
+    assert parsed.direction == "long_short"
+
+
+def test_the_agent_drops_a_batch_that_names_a_book_it_cannot_build() -> None:
+    """The live path is strict even though the stored path is not."""
+
+    payload = json.dumps(
+        [_draft(index) | {"direction": "long_short"} for index in range(DRAFTS_PER_ROUND)],
+        ensure_ascii=False,
+    )
+    backend = _Scripted([payload, payload])
+
+    generation = IntuitionAgent(backend=backend).generate()
+
+    assert generation.drafts == ()
+    assert generation.attempts == 2
+    assert "long_short" in (generation.error or "")
 
 
 def test_both_prompts_say_how_many_tags_and_how_long_universe() -> None:

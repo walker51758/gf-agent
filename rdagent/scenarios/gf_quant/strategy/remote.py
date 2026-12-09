@@ -154,6 +154,16 @@ class RemoteStrategyEvaluator:
             raise ValueError("candidate factors must match the materialized artifact set exactly")
         if not set(candidate.factor_names).issubset(factor_by_name):
             raise ValueError("candidate references factors outside working set")
+        # A candidate that limits its stock pool to a list of industries cannot
+        # be sent: the classification that decides the pool lives next to the
+        # panels on the local side, and a request that carried the list would
+        # come back as a book over the whole universe.
+        if candidate.universe_industry_codes:
+            raise ValueError(
+                "a candidate limited to a list of industries is local-only: the remote worker "
+                "cannot resolve the classification, and running it there would trade the whole "
+                "universe"
+            )
         safe_name = _SAFE_NAME.sub("_", candidate.name).strip("._") or "strategy"
         start_tag = re.sub(r"[^0-9]", "", self.evaluation_start)
         end_tag = re.sub(r"[^0-9]", "", self.evaluation_end)

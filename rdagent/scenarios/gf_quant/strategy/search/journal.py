@@ -138,7 +138,8 @@ SKIP_STALLED = "stalled"
 SKIP_TERMINAL = "terminal"
 # An internal node that was asked for one more batch (the widen arm) and had
 # nothing to give.  The node itself stays in the tree and its children stay
-# reachable; what is withdrawn is the batch request.
+# reachable; what is withdrawn is the batch request.  The name stays for the
+# archives that were written while the arm was live.
 SKIP_WIDEN_REFUSED = "widen_refused"
 # A duplicated intuition whose rewrite came back unusable.  The slot is dropped
 # either way; the line exists so the drop names its cause instead of leaving four
@@ -151,6 +152,11 @@ SKIP_REWRITE_NO_DRAFT = "rewrite_no_draft"
 # sibling comparison that the Q-decision rate is defined on only makes sense among
 # children: a widen row reuses the parent's own reading, so counting it as a
 # sibling would compare a node with itself.
+#
+# The widen row is history now -- a run that never widens offers no such row --
+# and the name stays because the archives that were written while it was live
+# are still read, and a reader of those archives has to be able to name the row
+# they are excluding.
 CANDIDATE_CHILD = "child"
 CANDIDATE_WIDEN = "widen"
 
@@ -304,12 +310,21 @@ class EventJournal:
 
         ``candidates`` is what the engine scored, in the order it scored them.
         Each entry carries the decomposition the plan asks for (5.3, M1):
-        ``own_q``, ``q_norm``, ``prior``, ``bonus`` and ``score``, plus
-        ``terminal`` and ``category``.  Keeping the components rather than only
-        the total is what lets a reader see which term made one branch win -- an
-        exploration bonus carrying an otherwise mediocre branch is a different
-        finding from a Q value doing it -- and it is also what the Q-decision-rate
-        metric is computed from downstream.
+        ``own_q``, ``q_norm``, ``bonus`` and ``score``, plus ``terminal``
+        and ``category``.  Keeping the components rather than only the total is
+        what lets a reader see which term made one branch win -- an exploration
+        bonus carrying an otherwise mediocre branch is a different finding from
+        a Q value doing it -- and it is also what the Q-decision-rate metric is
+        computed from downstream.
+
+        A row carries ``measurement_valid`` as well: the evaluator's own answer to
+        "may this number be read", with the raw ``own_q`` beside it.  A reading
+        the evaluator withheld stays in the row -- it is what the diagnostics
+        need -- and a reader that compares siblings has to leave it out.
+
+        ``prior`` is one term of the old score, and a newer run does not write
+        it.  A row that carries one is read exactly as it always was, so the
+        archives and the runs beside them can still be compared.
 
         ``category`` says what kind of candidate the row is
         (:data:`CANDIDATE_CHILD` or :data:`CANDIDATE_WIDEN`), and the event also

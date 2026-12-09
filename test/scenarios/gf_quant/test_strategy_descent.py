@@ -240,7 +240,7 @@ def test_selection_ranks_by_q_and_carries_neither_a_factor_count_nor_a_depth_ter
             "depth",
             "own_q",
             "q_norm",
-            "prior",
+            "measurement_valid",
             "bonus",
             "score",
             "terminal",

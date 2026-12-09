@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import uuid
 import warnings
 from dataclasses import dataclass, field
@@ -55,12 +56,16 @@ from rdagent.scenarios.gf_quant.strategy.candidate import BacktestSpec
 from rdagent.scenarios.gf_quant.strategy.search.actions import DEFAULT_RUN_SEED
 from rdagent.scenarios.gf_quant.strategy.search.agent_source import AgentProposalSource
 from rdagent.scenarios.gf_quant.strategy.search.budget import DEFAULT_TOTAL_CREDITS
-from rdagent.scenarios.gf_quant.strategy.search.data_cache import SearchDataCache
+from rdagent.scenarios.gf_quant.strategy.search.data_cache import (
+    SearchDataCache,
+    describe_universe,
+)
 from rdagent.scenarios.gf_quant.strategy.search.factor_agent import (
     DataValidationMiddleware,
     FactorAgent,
 )
 from rdagent.scenarios.gf_quant.strategy.search.engine import (
+    DEFAULT_C_PUCT,
     ProposalSource,
     SearchEngine,
     SearchRunResult,
@@ -75,6 +80,7 @@ from rdagent.scenarios.gf_quant.strategy.search.factor_eval import (
     DEFAULT_EVALUATION_WINDOW,
     effective_window,
 )
+from rdagent.scenarios.gf_quant.strategy.search.industry import IndustryCatalog
 from rdagent.scenarios.gf_quant.strategy.search.field_catalog import (
     FieldCatalog,
     field_catalog,
@@ -121,10 +127,19 @@ DECLARED_FACTORS: Mapping[str, int] = {
 }
 
 
-def declared_factor_panels(returns: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """Build the declared factor panels from the cached return panel.
+def declared_factor_panels(close: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Build the declared factor panels from the cached close series.
 
-    Every panel is computed from returns up to and including the decision date
+    The argument is the *price* panel, which is what ``build_panels`` hands a
+    builder: the whole cached history, so a rolling window is already warm when
+    the evaluation window opens.  An earlier version read its argument as a
+    return panel and rebuilt a price level out of it, which is right only for a
+    panel that already was returns -- and it was handed prices, so the
+    compounded level ran past the largest finite float after about five months
+    and every panel it produced was meaningless.  The panels below are computed
+    from prices directly.
+
+    Every panel is computed from values up to and including the decision date
     only: the engine's own signal lag then delays the trade, so no panel may
     embed a forward-looking window.  ``min_periods`` is left at the pandas
     default for the rolling windows, which yields ``NaN`` during warm-up rather
@@ -132,14 +147,16 @@ def declared_factor_panels(returns: pd.DataFrame) -> dict[str, pd.DataFrame]:
     missing value as "not selectable today".
     """
 
-    if returns.empty:
-        raise ValueError("return panel is empty; cannot build factor panels")
-    amount = (1.0 + returns).cumprod()
+    if close.empty:
+        raise ValueError("close panel is empty; cannot build factor panels")
+    # A day without a price leaves the return on that day undefined rather
+    # than zero: a name that did not trade has no return to compound.
+    returns = close.pct_change(fill_method=None)
     panels: dict[str, pd.DataFrame] = {
-        "mom_20": amount.pct_change(20),
-        "mom_60": amount.pct_change(60),
+        "mom_20": close.pct_change(20, fill_method=None),
+        "mom_60": close.pct_change(60, fill_method=None),
         "vol_20": returns.rolling(20).std() * (252**0.5),
-        "rev_5": amount.pct_change(5).mul(-1.0),
+        "rev_5": close.pct_change(5, fill_method=None).mul(-1.0),
         # Illiquidity proxy: a name whose returns move more per unit of turnover
         # is harder to trade, which is the effect the factor is meant to capture.
         "illiq_20": returns.abs().rolling(20).mean(),
@@ -498,7 +515,7 @@ def build_strategy_context_factory(
         working_set_id_for,
     )
 
-    def factory(node: Any) -> Any:
+    def factory(node: Any, directive: str = "", revision: bool = False) -> Any:
         # The node's own factor records, one per factor: ``factor_records`` merges
         # the evaluated statistics with the draft the factor agent wrote, so the
         # record here is the same one the sidecar and the report print.  Reading
@@ -528,6 +545,17 @@ def build_strategy_context_factory(
             prior_outcomes=tuple(_outcome_for(failure) for failure in node.gate_failures[:3]),
             evaluation_start=evaluation_start,
             evaluation_end=evaluation_end,
+            # A revision states the spec it revises even when the critique filled
+            # only the factor box -- the first expansion fires a strategy call
+            # anyway, and that call is replacing a structure it should be able to
+            # see.  A root is asked with ``revision=False`` and no directive, so
+            # its prompt is the one it had before these fields existed.
+            critique_directive=str(directive or ""),
+            base_strategy=node.strategy_record() if revision else None,
+            # The idea the branch implements.  The node carries it, and a
+            # strategy designed without it has the factors but not the reason
+            # they belong together.
+            intuition=dict(node.intuition or {}),
         )
 
     return factory
@@ -789,7 +817,7 @@ def run_search(
     policy: StrategyAcceptancePolicy | None = None,
     max_nodes: int = 200,
     continue_existing: bool = True,
-    checkpoint_every: int = 5,
+    checkpoint_every: int = 1,
     auto_wire_proposals: bool = True,
     work_dir: str | Path | None = None,
     seed: int = DEFAULT_RUN_SEED,
@@ -797,12 +825,9 @@ def run_search(
     proposals: ProposalSource | None = None,
     root_count: int = 5,
     q_scale: float = 0.05,
-    c_puct: float = 1.0,
-    # Plan 5.2's AB arm: how many extra batches an internal node may be asked
-    # for, per node.  0 is the default rule (only a leaf expands).  Forwarded as
-    # given -- the engine is the one place that refuses a negative value, and a
-    # second check here would be a second answer to the same question.
-    widen_cap: int = 0,
+    # The exploration strength, taken from the engine's own constant so the
+    # number lives in one place rather than in a literal per caller.
+    c_puct: float = DEFAULT_C_PUCT,
     agent_chain: bool = True,
     agent_backend: Any | None = None,
     #: The novelty gate's embedding client.  ``None`` means "build it from
@@ -837,18 +862,30 @@ def run_search(
 
     ``continue_existing`` loads an existing sidecar (version 1 or 2) and
     continues it; the tree statistics accumulate while the credit budget
-    restarts.
+    restarts.  The sidecar is read before a model is asked for anything, and a
+    tree that already holds measurements is continued only when it was measured
+    on the period this run would score on: mixing two periods in one file
+    leaves every Q in it describing an unnamed stretch of time.  A tree with
+    no measurements yet is continued whatever the window, because there is
+    nothing to mix.
 
-    ``checkpoint_every`` writes the sidecar every N booked credits, so a run
-    that is killed mid-flight still leaves a tree to continue from -- without it
-    the only write is the one after the loop, which is exactly the write an
+    ``checkpoint_every`` writes the sidecar while the loop runs, so a run that
+    is killed mid-flight still leaves a tree to continue from -- without it the
+    only write is the one after the loop, which is exactly the write an
     interrupted run never reaches.  The checkpoint is the same file, at the same
     path, written through the same atomic replace, so a reader never sees a
-    half-written tree.  The hook fires after every single evaluation and one
-    evaluation costs at most one credit, so the spent count rises by zero or one
-    between two checks and a multiple of N is never stepped over: with ``N=5``
-    the writes land on exactly 5, 10, 15.  Zero or negative turns the mechanism
-    off, and then the run behaves exactly as it did before.
+    half-written tree.  The hook fires once after every completed evaluation,
+    and the two cadences are not the same thing:
+
+    * 1, the default, writes on each of them.  An evaluation that hit the
+      cache spends no credit, so a cadence counted in credits would step over
+      it and the file would lose the fact that the run got that far;
+    * a number above 1 keeps the older cadence and writes on every Nth
+      *booked credit*.  It is a coarser record: an evaluation that cost
+      nothing moves the run no further along that stride.
+
+    Zero or negative turns the mechanism off, leaving the single write at the
+    end.
 
     The checkpoint never advances ``runs_completed``: it records the number of
     runs that have *finished*, which only the write after the loop increments.
@@ -872,6 +909,30 @@ def run_search(
     effective_start, effective_end = effective_window(search_cache, (start, end))
     truncated = (effective_start, effective_end) != (start, end)
     work = Path(work_dir) if work_dir is not None else Path(sidecar_dir).parent
+
+    # The exploration strength is checked here as well as in the engine, and
+    # the reason for the second check is the order of things: a value that
+    # could not be scored on has to be refused before the run assembles its
+    # proposals and spends a model call, not after.
+    if not math.isfinite(c_puct) or c_puct < 0:
+        raise ValueError(
+            "the exploration strength must be a finite number of zero or more"
+        )
+
+    # The tree that is already on disk is read here, before a model is asked
+    # for anything and before a single byte is written.  Two things follow
+    # from that order: a run that cannot continue says so before it has spent
+    # a model call, and the file it was going to continue is still untouched
+    # when it says so.
+    target = sidecar_path(sidecar_dir)
+    state = load_state(target) if continue_existing else None
+    if state is not None:
+        _guard_inherited_window(
+            state,
+            effective_start=effective_start,
+            effective_end=effective_end,
+            target=target,
+        )
 
     local = LocalBacktestEvaluator(
         cache=search_cache,
@@ -906,6 +967,19 @@ def run_search(
     )
 
     notes: list[str] = []
+    # The industries a proposal may name: the level-1 codes this cache
+    # carries.  A cache without the classification file falls back to the
+    # vendor's own list, and a strategy that names a code the cache does
+    # not carry is refused at evaluation rather than trading around it.
+    try:
+        industry_catalog = IndustryCatalog.from_cache(search_cache.root)
+    except (OSError, ValueError):
+        industry_catalog = IndustryCatalog.default()
+        notes.append(
+            "industry filter unavailable: the cache carries no usable industry "
+            "classification file, so a strategy that limits its pool by industry "
+            "cannot be evaluated against it"
+        )
     if truncated:
         notes.append(
             f"evaluation window {start}..{end} requested, but the cache covers "
@@ -1007,7 +1081,10 @@ def run_search(
                         LLMStrategyProposalEngine,
                     )
 
-                    strategy_engine = LLMStrategyProposalEngine(api_backend=backend_object)
+                    strategy_engine = LLMStrategyProposalEngine(
+                        api_backend=backend_object,
+                        industry_catalog=industry_catalog,
+                    )
                 factor_agent = FactorAgent(backend=backend_object, catalog=catalog)
                 if factor_service is not None:
                     factor_agent.validation = DataValidationMiddleware(  # type: ignore[attr-defined]
@@ -1055,8 +1132,6 @@ def run_search(
     else:
         notes.append("factor proposals wired: RDAGentDSLProposer + local RankIC gate")
 
-    target = sidecar_path(sidecar_dir)
-    state = load_state(target) if continue_existing else None
     # A run that was told to start fresh is about to write over whatever tree is
     # already there, and with checkpoints on that happens mid-run rather than at
     # the end.  Parking the old file first means an interrupted replacement still
@@ -1082,7 +1157,6 @@ def run_search(
         seed=seed,
         q_scale=q_scale,
         c_puct=c_puct,
-        widen_cap=widen_cap,
         rebalance_frequency=rebalance_frequency,
     )
     journal = (
@@ -1093,11 +1167,23 @@ def run_search(
     control = ControlChannel(control_path(sidecar_dir))
     engine.journal = journal
     engine.control = control
+    # What the cache actually holds, measured rather than assumed.  The alias
+    # the tree and the agents trade under says which book was used; this says
+    # how big it was, which is the fact a reader of the run's numbers needs and
+    # the one the alias cannot answer -- an older sample run carries the same
+    # alias as a full-index one.  It is written on the run's opening so a viewer
+    # can show it for a run that is still going: the report that also carries it
+    # is only written when the run ends.
+    measured_universe = describe_universe(search_cache.root)
+    universe_count = int(measured_universe.get("symbol_count") or 0)
+    universe_code = str(measured_universe.get("index_code") or "")
     journal.emit(
         EVENT_RUN_START,
         total_credits=total_credits,
         seed=seed,
         universe=engine.universe,
+        universe_symbol_count=universe_count or None,
+        universe_index_code=universe_code or None,
         evaluation_start=start,
         evaluation_end=end,
         effective_evaluation_start=effective_start,
@@ -1262,9 +1348,6 @@ def run_search(
             # Embedding is a separate endpoint and never goes through the guard,
             # so its counts travel on their own.
             embedding=_embedding_payload(proposals),
-            # The arm the engine was actually built with, not a constant: the
-            # report's job is to say which of the two runs on disk this was.
-            widen_cap=widen_cap,
         )
         # Plan 7.5, before the file is rendered: the intuition table and the
         # report are two statements about one run, and a back-fill done after the
@@ -1322,9 +1405,12 @@ class _MidRunCheckpoint:
       resume then adds one on the final write, so ten interrupts cannot make the
       file claim eleven runs.
 
-    ``every <= 0`` disables it.  The threshold is measured on the run's own
-    spend, not on the session total, so each run checkpoints at its own N, 2N,
-    ... regardless of what earlier runs spent.
+    ``every <= 0`` disables it.  ``every == 1`` writes after every completed
+    evaluation, the ones that hit the cache included: those spend no credit,
+    so a stride counted in credits would step over them.  A number above 1
+    writes on every Nth booked credit, and the threshold is measured on the
+    run's own spend rather than on the session total, so each run checkpoints
+    at its own N, 2N, ... regardless of what earlier runs spent.
     """
 
     def __init__(
@@ -1367,8 +1453,10 @@ class _MidRunCheckpoint:
         if self.every <= 0:
             return
         spent = int(engine.ledger.spent)
-        if spent // self.every <= (self.last_credits or 0) // self.every:
+        if self.every > 1 and spent // self.every <= (self.last_credits or 0) // self.every:
             # Nothing crossed a multiple of ``every`` since the last write.
+            # The engine calls this hook once after each completed evaluation,
+            # so at every == 1 there is always something new to write.
             return
         total = self.previous_credits + spent
         write_state(
@@ -1387,6 +1475,88 @@ class _MidRunCheckpoint:
         self.writes += 1
         self.last_credits = spent
         self.last_nodes = len(engine.nodes)
+
+
+def _holds_measurements(state: Any) -> bool:
+    """Does this tree hold numbers a continuation would inherit?
+
+    ``evaluated`` is the flag the engine sets once a node's outcome is on
+    record.  The other two readings cover a version-1 file, whose node carries
+    a legacy mean and no evaluation flag of its own.
+    """
+
+    return any(
+        bool(node.evaluated) or bool(node.measurement_valid) or node.own_q is not None
+        for node in state.nodes.values()
+    )
+
+
+def _normalized_date(value: Any) -> str | None:
+    """One date as ``YYYY-MM-DD``, or ``None`` when the value is not a date.
+
+    Two periods are compared by their dates and not by the strings that carry
+    them: ``2020-01-01`` and ``2020-01-01 00:00:00`` are the same day.
+    """
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        stamp = pd.Timestamp(text)
+    except (ValueError, TypeError):
+        return None
+    if pd.isna(stamp):
+        return None
+    return stamp.strftime("%Y-%m-%d")
+
+
+def _guard_inherited_window(
+    state: Any,
+    *,
+    effective_start: str,
+    effective_end: str,
+    target: Path,
+) -> None:
+    """Refuse to continue a measured tree under a different period.
+
+    A tree's Q values describe the days they were measured on, so a tree that
+    already holds measurements is continued only when the period it was
+    measured on is the period this run would score on.  The invariants:
+
+    * a file that names no period is refused -- a version-1 file holds only
+      the window that was *requested*, and the request is not what the
+      numbers describe;
+    * a file that names a different period is refused;
+    * a tree with no measurements is continued whatever the window, because
+      there is nothing to mix.
+
+    The requested window plays no part: two runs may ask for different windows
+    and land on the same effective one, and only the effective one describes
+    the numbers.
+    """
+
+    if not _holds_measurements(state):
+        return
+    old_start = _normalized_date(state.effective_evaluation_start)
+    old_end = _normalized_date(state.effective_evaluation_end)
+    new_start = _normalized_date(effective_start)
+    new_end = _normalized_date(effective_end)
+    if old_start is None or old_end is None:
+        raise ValueError(
+            f"the tree at {target} holds measurements but does not say which period "
+            f"they were measured on, and this run would score on "
+            f"{new_start}..{new_end}: continuing it would mix an unknown period "
+            f"with this run's numbers. Start a fresh tree (--fresh-tree) or point "
+            f"the run at a different directory."
+        )
+    if (old_start, old_end) == (new_start, new_end):
+        return
+    raise ValueError(
+        f"the tree at {target} was measured on {old_start}..{old_end}, and this run "
+        f"would score on {new_start}..{new_end}: continuing it would put two "
+        f"periods in one file. Start a fresh tree (--fresh-tree) or point the run "
+        f"at a different directory."
+    )
 
 
 def _agent_log(proposals: Any) -> Any | None:
@@ -1692,6 +1862,10 @@ def best_configuration(run: SearchRun, *, policy: StrategyAcceptancePolicy | Non
         "rebalance_frequency_source": (
             "strategy" if (best.provenance or {}).get("layer") == "strategy" else "inherited"
         ),
+        # The industries the winning book may hold, when it may not hold all
+        # of them.  A reader of the result needs to know which pool produced
+        # the numbers.
+        "universe_industry_codes": list(best.universe_industry_codes),
     }
 
 
@@ -1836,6 +2010,9 @@ def _candidate_for_node(run: SearchRun, node: TreeNode) -> Any:
         signal=node.signal,
         gating=node.gating,
         rebalance_frequency=node.rebalance_frequency,
+        # The industries the node's book may hold.  The candidate is what
+        # the gate and the registry read, so the pool has to travel with it.
+        universe_industry_codes=node.universe_industry_codes,
     )
 
 

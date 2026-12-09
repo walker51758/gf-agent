@@ -45,6 +45,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from rdagent.log import rdagent_logger as logger
 from rdagent.scenarios.gf_quant.conf import FACTOR_PROPOSAL_LOGGER_TAG
 from rdagent.scenarios.gf_quant.developer.coder import describe_operators
+from rdagent.scenarios.gf_quant.strategy.search.path_history import render_path_history
 from rdagent.scenarios.gf_quant.strategy.search.field_catalog import (
     FieldCatalog,
     render_prompt_block,
@@ -290,12 +291,16 @@ def factor_prompt(
     count_max: int = MAX_FACTORS_PER_ROOT,
     feedback: str = "",
     existing: Sequence[str] = (),
+    path_history: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """The prompt for one intuition's factor set.
 
     The intuition is quoted whole -- mechanism, signal source, horizon, direction
     and failure mode -- because the mechanism is what the factors have to
     express; quoting only the title would let the agent optimize the wording.
+
+    ``path_history`` is the branch's measured history, in the same block the
+    strategy agent and the critic are given.
     """
 
     # ``_read``, not ``getattr``: a root round hands this function a mapping
@@ -319,6 +324,7 @@ def factor_prompt(
         # at run level).
         f"{_universe_line(intuition)}"
         f"反证条件：{_read(intuition, 'failure_mode')}\n",
+        render_path_history(path_history),
         *_expression_rules(catalog),
         (
             f"要求：\n"
@@ -453,6 +459,7 @@ class FactorAgent:
         *,
         feedback: str = "",
         existing: Sequence[str] = (),
+        path_history: Sequence[Mapping[str, Any]] = (),
     ) -> tuple[FactorDraft, ...]:
         """The factor set for one intuition; empty when the call or parse fails."""
 
@@ -462,6 +469,7 @@ class FactorAgent:
             count_max=self.count_max,
             feedback=feedback,
             existing=existing,
+            path_history=path_history,
         )
         # Same reader as the prompt block: the caller passes a mapping, and the
         # tag on every draft is how the report pairs a factor with its intuition.
@@ -482,6 +490,7 @@ class FactorAgent:
         *,
         failures: Sequence[FactorVerdict],
         keep: Sequence[FactorDraft] = (),
+        path_history: Sequence[Mapping[str, Any]] = (),
     ) -> tuple[FactorDraft, ...]:
         """One rewrite of the factors data validation refused (plan 5.1 step 4).
 
@@ -501,6 +510,7 @@ class FactorAgent:
             catalog=self.catalog,
             failures=failures,
             keep=keep,
+            path_history=path_history,
         )
         intuition_id = str(_read(intuition, "intuition_id"))
         try:
@@ -521,6 +531,10 @@ class FactorAgent:
         feedback: str = "",
         existing: Sequence[str] = (),
         avoid: Sequence[str] = (),
+        factor_directive: str = "",
+        earlier_recommendations: Sequence[str] = (),
+        must_keep: Sequence[str] = (),
+        path_history: Sequence[Mapping[str, Any]] = (),
     ) -> tuple[tuple[FactorDraft, ...], ...]:
         """``count`` alternative *complete* factor sets for one intuition.
 
@@ -530,6 +544,22 @@ class FactorAgent:
         One call, one JSON object, ``count`` sets inside it -- k separate calls
         would pay the prompt cost k times and would let the model drift between
         them without any record of why.
+
+        ``factor_directive`` is the critique that has just been written, and it
+        arrives as a positive requirement: this is what the next set is meant to
+        do.  ``earlier_recommendations`` is the history of previous directives,
+        offered as context.  A directive being present in that history says
+        nothing about whether it was tried or whether it failed, so the prompt
+        does not describe it that way.
+
+        ``must_keep`` is the same critique's list of things it says have to stay,
+        quoted as written.  It travels beside the directive rather than inside it
+        because the directive string is what the event and the history record; a
+        constraint list appended to it would be reported as part of the request.
+        The prompt presents it as advisory context: nothing in this pipeline reads
+        it back or checks that the next set kept it.  A critique that filled only
+        this list still sends it, which is why the block is not gated on the
+        directive being present.
 
         Failures are not softened: a call that raises or a response that is not
         the ``sets`` shape returns nothing, and the expansion records the refusal.
@@ -547,6 +577,10 @@ class FactorAgent:
             feedback=feedback,
             existing=existing,
             avoid=avoid,
+            factor_directive=factor_directive,
+            earlier_recommendations=earlier_recommendations,
+            must_keep=must_keep,
+            path_history=path_history,
         )
         intuition_id = _read(intuition, "intuition_id")
         try:
@@ -566,6 +600,10 @@ def factor_sets_prompt(
     feedback: str = "",
     existing: Sequence[str] = (),
     avoid: Sequence[str] = (),
+    factor_directive: str = "",
+    earlier_recommendations: Sequence[str] = (),
+    must_keep: Sequence[str] = (),
+    path_history: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """The prompt for ``count`` alternative complete factor sets.
 
@@ -573,6 +611,18 @@ def factor_sets_prompt(
     safe operators, the expression grammar -- and adds the one thing that makes
     the sets comparable: each has to stand on its own as an implementation of the
     intuition, so the search can backtest them against the same window.
+
+    ``factor_directive`` is rendered as the requirement of this round, not as a
+    prohibition: a critique states what the next set should do.  ``avoid`` is kept
+    for callers that still name it and is read as one more earlier
+    recommendation, because a directive written in an earlier round has not
+    necessarily been tried, and describing it as tried-and-failed would assert an
+    outcome the record does not hold.
+
+    ``must_keep`` is quoted verbatim and labelled as advisory.  It is rendered in
+    the same place as the directive and independently of it: a critique that wrote
+    only the keep-list still has something this call should know, and a reader of
+    the prompt must not mistake the promise of a check that does not exist.
     """
 
     # Same reader as :func:`factor_prompt`, for the same reason: an expansion
@@ -589,6 +639,7 @@ def factor_sets_prompt(
         f"预期修正期：{_read(intuition, 'signal_horizon_days')} 个交易日\n"
         f"预期方向：{_read(intuition, 'direction')}\n"
         f"反证条件：{_read(intuition, 'failure_mode')}\n",
+        render_path_history(path_history),
         *_expression_rules(catalog),
         (
             f"要求：\n"
@@ -599,12 +650,42 @@ def factor_sets_prompt(
             "5. 方向由前面的符号决定：如果你预期该指标越高未来收益越高，就写正值形式。\n"
             "6. hypothesis 用一句话说明这个表达式捕捉了直觉里的哪一部分。\n"
             "7. 不要写回测参数、不要写持有期、不要写成本。\n"
+            # Allowed by the reviewer: an explanation inside an existing field,
+            # not a new response key.  Without it a requested change the fields
+            # cannot express is answered by inventing a field or by silence.
+            "8. 如果某个修改方向在现有字段下确实做不到，在 hypothesis 里直接说明做不到的原因，不要编造字段。\n"
         ),
     ]
+    if factor_directive:
+        parts.append(
+            "本轮批评给出的修改方向（这是本轮要实现的要求，照这个方向改）：\n"
+            f"{factor_directive}\n"
+        )
+    # The keep-list is advisory.  Nothing downstream reads a factor expression
+    # against it, so the wording must not promise that writing it here is enough;
+    # and the block stands on its own because a critique can fill only this box.
+    keeps = [str(item).strip() for item in must_keep if str(item).strip()]
+    if keeps:
+        parts.append(
+            "本轮批评点名了必须保住的部分（批评原文照抄，属于参考信息；"
+            "这条流程不会自动检查有没有保住，也不会因为它写在这里就算数）：\n"
+            + "".join(f"- {item}\n" for item in keeps)
+        )
     if existing:
         parts.append("当前节点已有的因子，不要原样重复：" + "；".join(existing[:12]) + "\n")
-    if avoid:
-        parts.append("这些构造方式已经试过且没有改善，换别的：" + "；".join(avoid[:8]) + "\n")
+    # ``earlier_recommendations or avoid``: the two names mean the same thing
+    # here.  Neither says the suggestion was measured, so neither is described as
+    # a failed attempt -- that claim belongs to a branch-history record this
+    # pipeline does not keep yet.
+    earlier = [str(item) for item in (earlier_recommendations or avoid) if str(item).strip()]
+    if earlier:
+        parts.append(
+            "更早的修改建议（只是历史记录，不代表已经试过，也不代表失败；"
+            "如果它仍然适用于上面的读数，可以继续采用。"
+            "如果同一条建议同时出现在这里和上面的本轮修改方向里，以本轮那条为准）："
+            + "；".join(earlier[:8])
+            + "\n"
+        )
     if feedback:
         parts.append(f"上一版存在以下问题，请修正：\n{feedback}\n")
     parts.append(
@@ -623,6 +704,7 @@ def factor_repair_prompt(
     catalog: FieldCatalog,
     failures: Sequence[FactorVerdict],
     keep: Sequence[FactorDraft] = (),
+    path_history: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """The prompt for the one rewrite plan 5.1 step 4 allows.
 
@@ -643,6 +725,7 @@ def factor_repair_prompt(
     parts = [
         "下面这些因子没有通过数据校验，请只重写它们，其余因子保持不动。\n",
         _intuition_block(intuition),
+        render_path_history(path_history),
         *_expression_rules(catalog),
         "没通过校验的因子：\n" + listed + "\n",
         f"已经通过校验、不要出现在答案里的因子：{usable}\n",

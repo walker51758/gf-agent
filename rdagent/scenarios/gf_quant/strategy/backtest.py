@@ -134,6 +134,21 @@ def _cost_metrics(
     }
 
 
+def _weight_values(series: pd.Series, columns: pd.Index) -> np.ndarray:
+    """A weight vector in the returns panel's column order.
+
+    The weights and the return row are both indexed by symbol, and the daily
+    arithmetic is positional, so the two have to line up.  Every path that
+    produces weights keeps the panel's own symbol order; when one does not, the
+    names that are missing are read as zero, which is the reading the frame
+    arithmetic gave them.
+    """
+
+    if series.index.equals(columns):
+        return series.to_numpy(dtype=float)
+    return series.reindex(columns).fillna(0.0).to_numpy(dtype=float)
+
+
 def _drift_band_triggers(
     carried: pd.Series,
     target: pd.Series,
@@ -433,6 +448,7 @@ def run_portfolio_backtest(
     target_by_date = {date: row.to_numpy(dtype=float) for date, row in aligned.iterrows()}
     dates = returns.index
     symbols = list(returns.columns)
+    symbols_index = returns.columns
 
     has_selection_operators = composition is not None and score is not None
     if (composition is not None or score is not None) and not has_selection_operators:
@@ -473,11 +489,19 @@ def run_portfolio_backtest(
         raise ValueError("participation_cap and staged_execution require execution_data.trading_dates")
     has_risk_scaling = spec.vol_target_annual is not None or spec.drawdown_thresholds is not None
 
-    start_weights = pd.DataFrame(0.0, index=dates, columns=symbols)
-    gross = pd.Series(0.0, index=dates, dtype=float)
-    turnover = pd.Series(0.0, index=dates, dtype=float)
-    buy_turnover = pd.Series(0.0, index=dates, dtype=float)
-    sell_turnover = pd.Series(0.0, index=dates, dtype=float)
+    # The daily arithmetic below is the part of the engine that grows with the
+    # size of the universe, so it is done on arrays rather than on a frame per
+    # trading day.  A missing return is a flat day for that holding, which is
+    # what the frame's own ``fillna(0.0)`` said; it is filled once, here,
+    # instead of on every row.  The copy is explicit because the panel belongs
+    # to the caller.
+    return_rows = returns.to_numpy(dtype=float, copy=True)
+    np.nan_to_num(return_rows, copy=False, nan=0.0, posinf=np.inf, neginf=-np.inf)
+    start_weights_rows = np.zeros((len(dates), len(symbols)), dtype=float)
+    gross_rows = np.zeros(len(dates), dtype=float)
+    turnover_rows = np.zeros(len(dates), dtype=float)
+    buy_rows = np.zeros(len(dates), dtype=float)
+    sell_rows = np.zeros(len(dates), dtype=float)
 
     carried = pd.Series(0.0, index=symbols, dtype=float)
     has_drift_band = spec.drift_band_name is not None or spec.drift_band_portfolio is not None
@@ -654,8 +678,11 @@ def run_portfolio_backtest(
         # non-trade days, so the membership is stable there).  A name enters
         # when its executed weight turns positive from a zero carried weight;
         # it leaves the book only when its executed weight reaches zero.
+        weights_values = _weight_values(weights, symbols_index)
         if has_selection_operators:
-            held_names = frozenset(sym for sym in symbols if weights[sym] > 0.0)
+            held_names = frozenset(
+                sym for sym, held in zip(symbols, weights_values) if held > 0.0
+            )
         if has_min_holding:
             for sym in symbols:
                 if weights[sym] > 0.0:
@@ -663,25 +690,25 @@ def run_portfolio_backtest(
                         entry_index[sym] = position
                 elif sym in entry_index:
                     del entry_index[sym]
-        day_return = returns.loc[date]
-        day_return = day_return.fillna(0.0)
-        portfolio_return = float((weights * day_return).sum())
-        delta = weights - carried
-        buy_turnover.loc[date] = float(delta.clip(lower=0.0).sum())
-        sell_turnover.loc[date] = float((-delta).clip(lower=0.0).sum())
+        day_return = return_rows[position]
+        portfolio_return = float((weights_values * day_return).sum())
+        carried_values = _weight_values(carried, symbols_index)
+        delta = weights_values - carried_values
+        buy_rows[position] = float(np.maximum(delta, 0.0).sum())
+        sell_rows[position] = float(np.maximum(-delta, 0.0).sum())
         # Half-L1 turnover must include the implicit cash asset.  Omitting cash
         # would count a full initial investment (or liquidation) as only 0.5
         # and undercharge costs whenever the book is not fully invested.
-        cash_before = 1.0 - float(carried.sum())
-        cash_after = 1.0 - float(weights.sum())
-        turnover.loc[date] = 0.5 * (float((weights - carried).abs().sum()) + abs(cash_after - cash_before))
-        gross.loc[date] = portfolio_return
-        start_weights.loc[date] = weights
+        cash_before = 1.0 - float(carried_values.sum())
+        cash_after = 1.0 - float(weights_values.sum())
+        turnover_rows[position] = 0.5 * (float(np.abs(delta).sum()) + abs(cash_after - cash_before))
+        gross_rows[position] = portfolio_return
+        start_weights_rows[position] = weights_values
         if has_risk_scaling:
             # Same cost formula the engine applies after the loop, advanced day
             # by day so the risk scalings only ever read realised history.
             day_net = portfolio_return - (
-                float(buy_turnover.loc[date]) * BUY_COST_RATE + float(sell_turnover.loc[date]) * SELL_COST_RATE
+                buy_rows[position] * BUY_COST_RATE + sell_rows[position] * SELL_COST_RATE
             )
             net_path.append(day_net)
             nav_path.append(nav_path[-1] * (1.0 + day_net))
@@ -692,6 +719,11 @@ def run_portfolio_backtest(
         # weights are kept so the remaining days report zero activity instead
         # of inventing a recovery.
 
+    start_weights = pd.DataFrame(start_weights_rows, index=dates, columns=symbols)
+    gross = pd.Series(gross_rows, index=dates, dtype=float)
+    turnover = pd.Series(turnover_rows, index=dates, dtype=float)
+    buy_turnover = pd.Series(buy_rows, index=dates, dtype=float)
+    sell_turnover = pd.Series(sell_rows, index=dates, dtype=float)
     transaction_costs = buy_turnover * BUY_COST_RATE + sell_turnover * SELL_COST_RATE
     net = gross - transaction_costs
 

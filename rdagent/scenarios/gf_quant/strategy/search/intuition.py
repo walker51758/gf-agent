@@ -81,7 +81,22 @@ DRAFTS_PER_ROUND = 5
 #: (plan 4.5), and the direction that reaches the score is the one the factor
 #: stage froze on the panel.  Keeping the vocabulary closed is the point -- a
 #: value nobody defined names a book nobody can build.
+#:
+#: The five stay readable because stored rows carry them: history is immutable,
+#: and the loader must keep reading what it wrote (``novelty`` and ``tree`` read
+#: the columns raw).  What the pipeline *builds* is narrower -- see
+#: :data:`GENERATED_DIRECTIONS`.
 DIRECTIONS = ("long_short", "long_only", "short_only", "long_high", "long_low")
+
+#: The only direction a newly generated or rewritten draft may name.
+#:
+#: The pipeline builds one long book.  ``long_short`` and ``short_only`` name
+#: books this executor does not run, and ``long_high`` / ``long_low`` are the same
+#: long book with the sign stated, so accepting them would leave two ways to say
+#: one thing while the second one is never read.  ``long_only`` is the single
+#: canonical spelling; the parser refuses the other four on the live path and the
+#: prompts no longer offer them.
+GENERATED_DIRECTIONS = ("long_only",)
 
 # Bounds on prose.  They exist to catch a model that dumps a paragraph into a
 # title or returns an empty string, not to grade the writing.
@@ -203,7 +218,12 @@ def draft_key(title: str, mechanism: str, *, salt: str = "") -> str:
     return f"int_{digest[:12]}"
 
 
-def parse_intuitions(response: str, *, salt: str = "") -> tuple[Intuition, ...]:
+def parse_intuitions(
+    response: str,
+    *,
+    salt: str = "",
+    directions: Sequence[str] = DIRECTIONS,
+) -> tuple[Intuition, ...]:
     """Turn the agent's JSON array into typed drafts, or raise once.
 
     Raising rather than skipping is deliberate: the caller's contract is "try
@@ -211,6 +231,10 @@ def parse_intuitions(response: str, *, salt: str = "") -> tuple[Intuition, ...]:
     a rejection of the whole batch.  A half-parsed batch would quietly drop a
     slot and the report could not say whether the model produced four or the
     parser ate one.
+
+    ``directions`` is the closed set the ``direction`` field is checked against.
+    It defaults to the full stored vocabulary so a record written earlier can
+    still be read; the generation path passes :data:`GENERATED_DIRECTIONS`.
     """
 
     text = (response or "").strip()
@@ -224,7 +248,7 @@ def parse_intuitions(response: str, *, salt: str = "") -> tuple[Intuition, ...]:
     for index, item in enumerate(payload):
         if not isinstance(item, Mapping):
             raise IntuitionFormatError(f"intuition #{index} is not a JSON object")
-        drafts.append(_one(item, index=index, salt=salt))
+        drafts.append(_one(item, index=index, salt=salt, directions=directions))
     return tuple(drafts)
 
 
@@ -256,7 +280,13 @@ def _load_json_array(text: str) -> list[Any]:
     return payload
 
 
-def _one(item: Mapping[str, Any], *, index: int, salt: str) -> Intuition:
+def _one(
+    item: Mapping[str, Any],
+    *,
+    index: int,
+    salt: str,
+    directions: Sequence[str] = DIRECTIONS,
+) -> Intuition:
     missing = [name for name in _REQUIRED_FIELDS if name not in item]
     if missing:
         raise IntuitionFormatError(f"intuition #{index} is missing fields: {missing}")
@@ -276,9 +306,9 @@ def _one(item: Mapping[str, Any], *, index: int, salt: str) -> Intuition:
         )
 
     direction = str(item["direction"] or "").strip().lower().replace("-", "_").replace(" ", "_")
-    if direction not in DIRECTIONS:
+    if direction not in directions:
         raise IntuitionFormatError(
-            f"intuition #{index} has direction {item['direction']!r}; expected one of {list(DIRECTIONS)}"
+            f"intuition #{index} has direction {item['direction']!r}; expected one of {list(directions)}"
         )
 
     horizon = _horizon(item["signal_horizon_days"], index)
@@ -424,9 +454,15 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
-from rdagent.scenarios.gf_quant.strategy.search.data_cache import _FIELD_ALIASES, _PRICE_FIELDS, _VALUATION_FIELDS
+from rdagent.scenarios.gf_quant.strategy.search.data_cache import (
+    BUILD_MANIFEST,
+    _FIELD_ALIASES,
+    _PRICE_FIELDS,
+    _VALUATION_FIELDS,
+)
 from rdagent.scenarios.gf_quant.strategy.search.fundamental_cache import (
     FINANCIAL_FIELDS,
+    FUNDAMENTALS_MANIFEST,
     INDUSTRY_FILE,
 )
 
@@ -485,12 +521,25 @@ def load_data_families(cache_root: str | Path | None = None) -> tuple[dict[str, 
     else:
         families.append({"name": "行业分类", "detail": "缓存里没有行业文件"})
 
-    manifest = _read_json(root / "fundamentals_manifest.json")
+    # The coverage period is read from whichever manifest the cache carries.
+    # The older cache has a fundamentals manifest of its own; the full-index
+    # cache carries the builder's manifest instead, and it names the same
+    # period under a different key.  Without either, the line is left out --
+    # which says the period is unknown, not that there is none.
+    start, end = "", ""
+    manifest = _read_json(root / FUNDAMENTALS_MANIFEST)
     if manifest:
-        start = manifest.get("start_quarter")
-        end = manifest.get("end_quarter")
-        if start and end:
-            families.append({"name": "财务覆盖期", "detail": f"{start} 至 {end}"})
+        start = str(manifest.get("start_quarter") or "")
+        end = str(manifest.get("end_quarter") or "")
+    if not (start and end):
+        build = _read_json(root / BUILD_MANIFEST)
+        dataset = build.get("dataset")
+        quarters = dataset.get("financial_quarters") if isinstance(dataset, dict) else None
+        if isinstance(quarters, (list, tuple)) and len(quarters) >= 2:
+            start = str(quarters[0])
+            end = str(quarters[1])
+    if start and end:
+        families.append({"name": "财务覆盖期", "detail": f"{start} 至 {end}"})
     return tuple(families)
 
 
@@ -577,9 +626,8 @@ def intuition_prompt(
             f"2. mechanism_tags 给 {MIN_MECHANISM_TAGS} 到 {MAX_MECHANISM_TAGS} 个标签，"
             "用小写英文短标签（如 earnings_quality）。\n"
             "3. signal_horizon_days 是这个逻辑预期多久被修正，用交易日整数，不是调仓间隔。\n"
-            "4. direction 取 long_short / long_only / short_only / long_high / long_low 之一。"
-            "long_short 是双边；long_only 单边做多、由因子自身方向决定多哪一头；short_only 单边做空；"
-            "long_high 是单边做多因子值最高的一组（等价于 long_only 且因子方向为 +1），long_low 是其镜像。\n"
+            "4. direction 只取 long_only：本流程只构建单边多头组合，由因子自身方向决定多哪一头；"
+            "不做双边，也不做空。\n"
             # 这条生成侧一直没写，重写侧也没有。解析器按长度拒收，一次就整条作废，
             # 所以两个产出草稿的提示词都要写，数字取同一份常量。
             f"5. universe 不超过 {MAX_TITLE_CHARS} 个字符（如「全部 A 股」）。\n"
@@ -593,7 +641,7 @@ def intuition_prompt(
         "\n返回 JSON 数组：\n"
         '[{"title": "...", "thesis": "...", "mechanism": "...", "mechanism_tags": ["...", "..."], '
         '"signal_source": "...", "signal_horizon_days": 60, "universe": "...", '
-        '"direction": "long_short", "failure_mode": "..."}]'
+        '"direction": "long_only", "failure_mode": "..."}]'
     )
     return "\n".join(part for part in parts if part)
 
@@ -648,9 +696,8 @@ def rewrite_prompt(
                 # Wording copied verbatim from :func:`intuition_prompt` so the two
                 # prompts cannot drift apart on the one field the parser checks
                 # against a closed set.
-                "6. direction 取 long_short / long_only / short_only / long_high / long_low 之一。"
-                "long_short 是双边；long_only 单边做多、由因子自身方向决定多哪一头；short_only 单边做空；"
-                "long_high 是单边做多因子值最高的一组（等价于 long_only 且因子方向为 +1），long_low 是其镜像。\n"
+                "6. direction 只取 long_only：本流程只构建单边多头组合，由因子自身方向决定多哪一头；"
+                "不做双边，也不做空。\n"
             ),
             '返回 JSON 数组，每个元素与上面一个槽位对应。',
         ]
@@ -793,7 +840,9 @@ class IntuitionAgent:
                     system_prompt=_SYSTEM,
                     temperature=INTUITION_TEMPERATURE,
                 )
-                drafts = parse_intuitions(response, salt=f"attempt{attempt}")
+                drafts = parse_intuitions(
+                    response, salt=f"attempt{attempt}", directions=GENERATED_DIRECTIONS
+                )
             except IntuitionFormatError as exc:
                 last_error = str(exc)
                 # The retry prompt repeats the failure verbatim: a model that
@@ -850,7 +899,9 @@ class IntuitionAgent:
                 former_messages=former_messages,
                 uncounted=True,
             )
-            drafts = parse_intuitions(response, salt="rewrite")
+            drafts = parse_intuitions(
+                response, salt="rewrite", directions=GENERATED_DIRECTIONS
+            )
         except (IntuitionFormatError, Exception) as exc:  # noqa: BLE001 - a failed rewrite drops the slot
             # The return value is unchanged -- an empty tuple has always meant
             # "this slot produced nothing" -- but the sentence is kept, because

@@ -210,6 +210,36 @@ def test_the_factor_gates_regime_skip_reaches_both_factor_records() -> None:
     assert verdict.available
 
 
+def test_a_repaired_expression_is_the_one_the_record_and_the_critic_carry() -> None:
+    """The draft is what was asked for; the statistics are what was scored.
+
+    A factor repaired after a refusal changes its expression, and the provenance
+    draft keeps the refused version.  The record has to prefer the evaluated
+    statistics, or the critique reads a formula that never ran.
+    """
+
+    node = _node("inv_gap")
+    node.factor_stats = {
+        "inv_gap": {
+            "expression": "ts_mean(adjclose, 20) - ts_mean(adjclose, 60)",
+            "rank_ic": 0.02,
+            "direction": -1,
+            "hypothesis": "修复后的版本",
+        }
+    }
+    node.provenance = {
+        "layer": "factor",
+        "factor_drafts": [
+            {"name": "inv_gap", "expression": "ts_mean(adjclose, 5)", "hypothesis": "最初版本"}
+        ],
+    }
+
+    (record,) = node.factor_records()
+
+    assert record["expression"] == "ts_mean(adjclose, 20) - ts_mean(adjclose, 60)"
+    assert record["direction"] == -1
+
+
 def test_a_real_calibrated_gate_names_the_clauses_it_did_not_judge(tmp_path: Path) -> None:
     """The same chain, driven by the repo's own gate and this regime's switch.
 
@@ -548,6 +578,108 @@ def test_a_payload_and_a_draft_produce_the_same_factor_prompt() -> None:
     sets_prompt = factor_sets_prompt(intuition=payload, catalog=_catalog(), count=2)
     for label in ("标题：", "论点：", "机制：", "预期方向："):
         assert next(line for line in sets_prompt.splitlines() if line.startswith(label)) != label
+
+
+def test_the_latest_factor_critique_is_handed_over_as_a_positive_instruction() -> None:
+    """The directive the critique just wrote is the thing the next call must do.
+
+    It used to travel only as one more entry in the "already tried, no
+    improvement" list -- a sentence that both buried the current instruction and
+    asserted an outcome nobody measured.
+    """
+
+    from rdagent.scenarios.gf_quant.strategy.search.factor_agent import factor_sets_prompt
+
+    prompt = factor_sets_prompt(
+        intuition=_INTUITION,
+        catalog=_catalog(),
+        count=2,
+        factor_directive="把 amihud_illiq_20d 的窗口从 5 日拉长到 20 日",
+        earlier_recommendations=("改用 turnover_20d 表达同一机制",),
+        must_keep=("行业中性", "换手低于 4 倍"),
+    )
+
+    assert "本轮批评给出的修改方向" in prompt
+    assert "把 amihud_illiq_20d 的窗口从 5 日拉长到 20 日" in prompt
+    # An earlier recommendation is history, not a finding: it is offered, and
+    # nothing says it was measured and failed.
+    assert "更早的修改建议" in prompt
+    assert "改用 turnover_20d 表达同一机制" in prompt
+    assert "已经试过且没有改善" not in prompt
+    # A critique may repeat an earlier recommendation with a fresh reason, so the
+    # history line cannot read as a ban; the latest instruction wins instead.
+    assert "以本轮那条为准" in prompt
+    # The keep-list is quoted as written and says plainly that it is not checked.
+    assert "必须保住的部分" in prompt
+    assert "行业中性" in prompt
+    assert "换手低于 4 倍" in prompt
+    assert "不会自动检查有没有保住" in prompt
+
+
+def test_the_keep_list_appears_even_when_the_directive_box_is_empty() -> None:
+    """A critique can fill only the keep-list; the factor call still gets it."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.factor_agent import factor_sets_prompt
+
+    prompt = factor_sets_prompt(
+        intuition=_INTUITION,
+        catalog=_catalog(),
+        count=1,
+        must_keep=("行业中性",),
+    )
+
+    assert "本轮批评给出的修改方向" not in prompt
+    assert "必须保住的部分" in prompt
+    assert "行业中性" in prompt
+
+
+def test_the_positive_directive_reaches_the_prompt_the_agent_actually_sends() -> None:
+    """The assembled call, not the template: a builder that drops the argument
+    would pass a test of ``factor_sets_prompt`` alone."""
+
+    from rdagent.scenarios.gf_quant.strategy.search.factor_agent import FactorAgent
+
+    sent: list[str] = []
+
+    def backend(*, user_prompt: str, system_prompt: str, temperature=None) -> str:
+        sent.append(user_prompt)
+        return json.dumps(
+            {
+                "sets": [
+                    {
+                        "label": "单因子",
+                        "factors": [
+                            {
+                                "name": "amihud_illiq_20d",
+                                "family": "price_volume",
+                                "expression": "ts_mean(amount, 20)",
+                                "hypothesis": "流动性溢价",
+                            }
+                        ],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    agent = FactorAgent(backend=backend, catalog=_catalog())
+    agent.propose_sets(
+        _INTUITION,
+        count=1,
+        factor_directive="把 amihud_illiq_20d 的窗口从 5 日拉长到 20 日",
+        earlier_recommendations=("改用 turnover_20d 表达同一机制",),
+        must_keep=("行业中性",),
+    )
+
+    assert sent, "the agent never called the backend"
+    prompt = sent[0]
+    assert "本轮批评给出的修改方向" in prompt
+    assert "把 amihud_illiq_20d 的窗口从 5 日拉长到 20 日" in prompt
+    assert "更早的修改建议" in prompt
+    assert "改用 turnover_20d 表达同一机制" in prompt
+    assert "已经试过且没有改善" not in prompt
+    assert "行业中性" in prompt
+    assert "不会自动检查有没有保住" in prompt
 
 
 # ---- ⑦ kind -----------------------------------------------------------------

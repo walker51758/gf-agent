@@ -44,10 +44,15 @@ from rdagent.scenarios.gf_quant.strategy.candidate import (
 )
 from rdagent.scenarios.gf_quant.strategy.costs import BUY_COST_BPS, SELL_COST_BPS
 from rdagent.scenarios.gf_quant.strategy.orchestrator import StrategyProposalContext
+from rdagent.scenarios.gf_quant.strategy.search.path_history import (
+    render_intuition,
+    render_path_history,
+)
 from rdagent.scenarios.gf_quant.strategy.proposal_contract import (
     PROMPT_DEFAULTS,
     render_rules,
 )
+from rdagent.scenarios.gf_quant.strategy.search.industry import IndustryCatalog
 from rdagent.scenarios.gf_quant.strategy.search.node_policy import (
     REBALANCE_FREQUENCIES,
     normalise_frequency,
@@ -256,6 +261,7 @@ class LLMStrategyProposalEngine:
         rebalance_frequency: str = "monthly",
         temperature: float = STRATEGY_TEMPERATURE,
         retries: int = STRUCTURE_RETRIES,
+        industry_catalog: IndustryCatalog | None = None,
     ) -> None:
         if api_backend is None:
             from rdagent.oai.llm_utils import APIBackend
@@ -283,6 +289,12 @@ class LLMStrategyProposalEngine:
         self.rebalance_frequency = frequency
         self.temperature = float(temperature)
         self.retries = int(retries)
+        # The industries a proposal may name.  A run that knows its cache
+        # passes the catalog it carries, so the prompt lists codes that
+        # exist; without one the vendor's own list is used, and a code the
+        # cache does not carry is refused at evaluation rather than
+        # quietly selecting nothing.
+        self.industry_catalog = industry_catalog or IndustryCatalog.default()
 
     @property
     def book_size_text(self) -> str:
@@ -329,14 +341,61 @@ class LLMStrategyProposalEngine:
     def _prompt(self, context: StrategyProposalContext) -> str:
         factors = json.dumps(self._factor_payload(context), ensure_ascii=False, indent=2)
         history = json.dumps(self._history_payload(context), ensure_ascii=False, indent=2)
+        # Both blocks are empty unless the caller passes a critique, so a root --
+        # which has nothing measured to critique and no executed spec yet -- gets
+        # exactly the prompt it got before these fields existed.
+        directive = str(getattr(context, "critique_directive", "") or "").strip()
+        keeps = tuple(
+            str(item).strip()
+            for item in (getattr(context, "must_keep", ()) or ())
+            if str(item).strip()
+        )
+        base = getattr(context, "base_strategy", None)
+        critique_block = ""
+        if directive:
+            critique_block = (
+                "\nThe critique of the last measurement asks for the change below.  It is\n"
+                "the requirement of this call, not a list of things to avoid:\n"
+                f"{directive}\n"
+            )
+        # Quoted, not enforced: no step after this prompt compares the proposal
+        # against the list, so the wording must not read as a guarantee.  The block
+        # is not gated on the directive either: a critique can fill only this box,
+        # and the strategy call happens all the same.
+        if keeps:
+            critique_block += (
+                "\nThe same critique also names what must stay.  It is quoted as\n"
+                "written; nothing in this pipeline checks it automatically:\n"
+                + "".join(f"- {item}\n" for item in keeps)
+            )
+        # The spec is the structure to start from, not a measurement.  A joint
+        # node is designed before anything has run on it, so the heading cannot
+        # say the backtest used these values.
+        base_block = (
+            "\nBase strategy specification for this proposal; preserve the settings\n"
+            "the requested change does not touch:\n"
+            f"{json.dumps(dict(base), ensure_ascii=False, indent=2, default=str)}\n"
+            if base
+            else ""
+        )
+        # The idea behind the branch, and the branch's own measured history.  The
+        # history is the same block the factor agent and the critic are given, so
+        # the three prompts cannot be read as telling different stories about
+        # what has already been tried.
+        intuition_block = render_intuition(getattr(context, "intuition", None))
+        history_block = render_path_history(getattr(context, "path_history", ()) or ())
         return f"""
 Design one auditable China A-share long-only portfolio strategy for inner trial
 {context.trial_index} of epoch {context.epoch_id}.  The factor snapshot is
 immutable ({context.snapshot_id}, data cutoff {context.data_cutoff}).
 
+{intuition_block}
+
 Available frozen factors:
 {factors}
 
+{history_block}
+{critique_block}{base_block}
 Prior trials in this same epoch (do not repeat a failed specification):
 {history}
 
@@ -346,9 +405,15 @@ Return exactly one JSON object with these keys:
 - factor_names: {self.min_factors}-{self.max_factors} distinct names copied exactly from the list;
 - rebalance_frequency: one of {", ".join(REBALANCE_FREQUENCIES)} -- how often the
   book is re-selected.  It is a decision about the strategy, not a backtest
-  setting: the evaluation window, the cost rates, the benchmark and the universe
-  stay fixed for the run and cannot be proposed.  A faster cadence trades more
+  setting: the evaluation window, the cost rates, the benchmark and the base
+  universe stay fixed for the run and cannot be proposed.  A faster cadence trades more
   and is charged more; a slower one follows the signal less closely;
+- universe_industry_codes: null or a list of CITIC level-1 industry codes copied
+  exactly from the list below -- the book's stock pool is then limited to the
+  names whose CITIC level-1 industry on each rebalance date is one of them, and
+  a name with no classification on that date is not eligible; leave the field
+  out to keep the pool of the specification this proposal revises, which is the
+  whole universe for a root;{self._industry_example()} available industries: {self.industry_catalog.render()};
 - rule: concise declarative score/selection description, never Python code;
 - top_n: the number of holdings, which must be one of {self.book_size_text} --
   the book sizes the search holds; a proposed book keeps the ability to be
@@ -669,6 +734,52 @@ cost or fee key.
             projection_tolerance=_number_or(payload, "projection_tolerance", 1e-9),
         )
 
+    def _industry_example(self) -> str:
+        """A short example, but only when the catalog offers both codes.
+
+        The example names the two manufacturing groups a reader can check
+        against the cache (机械 and 电力设备).  A catalog that does not carry
+        them gets no example rather than one it cannot copy.
+        """
+
+        codes = [code for code in ("CI26", "CI27") if self.industry_catalog.knows(code)]
+        if len(codes) < 2:
+            return ""
+        names = " and ".join(self.industry_catalog.name_of(code) for code in codes)
+        return f' for example ["CI26", "CI27"] limits the book to {names};'
+
+    def _industry_codes(self, payload: Mapping[str, Any], context: StrategyProposalContext) -> tuple[str, ...]:
+        """The industries the book may hold, and where that answer comes from.
+
+        A proposal names them, and a code the run does not carry is refused:
+        the filter would select nothing and the run would look like a strategy
+        that simply did not trade.  A proposal that names none keeps the pool of
+        the specification it revises, so a revision cannot quietly widen the
+        stock pool it was asked to improve; a root revises nothing and keeps
+        the whole universe.
+        """
+
+        raw = _present(payload, "universe_industry_codes")
+        if raw is not None and (isinstance(raw, str) or not isinstance(raw, (list, tuple))):
+            raise ValueError("universe_industry_codes must be a list of industry codes")
+        codes = tuple(str(code).strip() for code in (raw or ()))
+        if any(not code for code in codes):
+            raise ValueError("universe_industry_codes must not contain empty codes")
+        if len(codes) != len(set(codes)):
+            raise ValueError("universe_industry_codes must not repeat a code")
+        if not codes:
+            base = getattr(context, "base_strategy", None) or {}
+            return tuple(str(code) for code in (base.get("universe_industry_codes") or ()))
+        unknown = [code for code in codes if not self.industry_catalog.knows(code)]
+        if unknown:
+            raise ValueError(
+                "universe_industry_codes names an industry code the run does not carry: "
+                + ", ".join(unknown[:3])
+                + "; the run carries "
+                + ", ".join(self.industry_catalog.codes)
+            )
+        return codes
+
     def _backtest(self, payload: Mapping[str, Any]) -> BacktestSpec:
         return BacktestSpec(
             signal_lag=_defaulted_whole(payload, "signal_lag"),
@@ -787,6 +898,10 @@ cost or fee key.
                 if _present(payload, "execution_data") is None
                 else ExecutionDataSpec.from_payload(dict(payload["execution_data"]))
             ),
+            # The industries the book may hold.  A proposal names them; a
+            # proposal that names none keeps the pool of the specification
+            # it revises.
+            universe_industry_codes=self._industry_codes(payload, context),
             factor_names=factor_names,
             rule=str(_present(payload, "rule") or "cross-sectional rank blend").strip(),
             hypothesis=str(_present(payload, "hypothesis") or "").strip(),
