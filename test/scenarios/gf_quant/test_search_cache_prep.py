@@ -2093,6 +2093,21 @@ def test_prepare_replaces_a_drawn_name_that_cannot_serve_the_window(
 # --- CLI exit codes and the reuse path --------------------------------------
 
 
+def _universe_manifest(tmp_path: Path) -> Path:
+    """A manifest the command can read an explicit universe from.
+
+    The command no longer draws a universe of its own, so a build has to be
+    handed one; this is the file that hands it over.
+    """
+
+    path = tmp_path / "universe_manifest.json"
+    path.write_text(
+        json.dumps({"symbols": ["000001.XSHE", "000002.XSHE"]}),
+        encoding="utf-8",
+    )
+    return path
+
+
 def _run_cli(monkeypatch, argv: list[str]) -> tuple[int, str, list[dict]]:
     """Run ``main`` in-process and capture its printed JSON objects."""
 
@@ -2123,7 +2138,10 @@ def test_the_cli_exits_1_when_prepare_fails(monkeypatch, tmp_path: Path) -> None
         raise RuntimeError("vendor died")
 
     monkeypatch.setattr(prep, "prepare", boom)
-    code, _, printed = _run_cli(monkeypatch, ["--out", str(tmp_path / "cache")])
+    code, _, printed = _run_cli(
+        monkeypatch,
+        ["--universe-from", str(_universe_manifest(tmp_path)), "--out", str(tmp_path / "cache")],
+    )
 
     assert code == 1, "a failed prepare must fail the process"
     assert printed[-1]["ok"] is False
@@ -2143,7 +2161,10 @@ def test_the_cli_exits_0_on_a_completed_run(monkeypatch, tmp_path: Path) -> None
             }
 
     monkeypatch.setattr(prep, "prepare", lambda *a, **k: _Fake())
-    code, _, printed = _run_cli(monkeypatch, ["--out", str(tmp_path / "cache")])
+    code, _, printed = _run_cli(
+        monkeypatch,
+        ["--universe-from", str(_universe_manifest(tmp_path)), "--out", str(tmp_path / "cache")],
+    )
 
     assert code == 0
     assert printed[-1]["ok"] is True
@@ -2178,7 +2199,10 @@ def test_the_cli_exits_0_and_says_so_when_it_reuses_an_existing_manifest(
             return json.loads((target / prep.PREP_MANIFEST).read_text(encoding="utf-8"))
 
     monkeypatch.setattr(prep, "prepare", lambda *a, **k: _Fake())
-    code, _, printed = _run_cli(monkeypatch, ["--out", str(target)])
+    code, _, printed = _run_cli(
+        monkeypatch,
+        ["--universe-from", str(_universe_manifest(tmp_path)), "--out", str(target)],
+    )
 
     assert code == 0
     assert printed[-1]["reused"] is True
@@ -2203,7 +2227,62 @@ def test_a_force_run_on_an_existing_manifest_is_not_reported_as_reuse(monkeypatc
             }
 
     monkeypatch.setattr(prep, "prepare", lambda *a, **k: _Fake())
-    code, _, printed = _run_cli(monkeypatch, ["--out", str(target), "--force"])
+    code, _, printed = _run_cli(
+        monkeypatch,
+        ["--universe-from", str(_universe_manifest(tmp_path)), "--out", str(target), "--force"],
+    )
 
     assert code == 0
     assert printed[-1]["reused"] is False
+
+
+def test_the_cli_refuses_to_draw_the_sixty_name_sample(monkeypatch, tmp_path: Path) -> None:
+    """The small-sample build is retired, and the refusal says where to go.
+
+    The cache a run reads is the full-index one, built by the other script.
+    A sample of sixty names is a slice of the market, and a run scored on a
+    slice cannot be compared with a run scored on the whole of it.  The
+    command therefore refuses rather than quietly producing one.
+    """
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the command must not reach the builder")
+
+    monkeypatch.setattr(prep, "prepare", boom)
+    code, _, printed = _run_cli(monkeypatch, ["--out", str(tmp_path / "cache")])
+
+    assert code == 1, "a retired build must fail the process"
+    assert printed[-1]["ok"] is False
+    assert "build_csi_all_share_cache.py" in printed[-1]["error"]
+    assert "--universe-from" in printed[-1]["error"]
+
+
+def test_the_cli_refuses_to_write_without_an_explicit_target(monkeypatch, tmp_path: Path) -> None:
+    """The historical cache is read, never written.
+
+    The cache this script once wrote into production holds the data the old
+    runs were measured on.  A build therefore has to say where it goes, so
+    that nothing here can replace that data by accident.
+    """
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the command must not reach the builder")
+
+    monkeypatch.setattr(prep, "prepare", boom)
+    code, _, printed = _run_cli(
+        monkeypatch, ["--universe-from", str(_universe_manifest(tmp_path))]
+    )
+
+    assert code == 1, "a build without a target must fail the process"
+    assert printed[-1]["ok"] is False
+    assert "--out" in printed[-1]["error"]
+
+
+def test_the_probe_still_works_without_a_universe(monkeypatch) -> None:
+    """The modes that draw nothing are unaffected by the retirement."""
+
+    monkeypatch.setattr(prep, "probe", lambda: {"license": "local"})
+    code, _, printed = _run_cli(monkeypatch, ["--probe"])
+
+    assert code == 0
+    assert printed[-1]["ok"] is True

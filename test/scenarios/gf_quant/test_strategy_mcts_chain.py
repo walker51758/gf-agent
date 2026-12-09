@@ -507,7 +507,20 @@ def test_assert_isolated_refuses_a_root_above_the_production_directory() -> None
     """The other direction matters too: a root above production would swallow it."""
 
     with pytest.raises(RuntimeError, match="production"):
-        assert_isolated(production_paths().cache.parent)
+        assert_isolated(production_paths().root.parent)
+
+
+def test_assert_isolated_allows_the_production_root_itself() -> None:
+    """A production run writes to the production root, so the guard must let it.
+
+    The guard used to refuse it as well, which made the command's default root
+    unusable: ``--data-root production`` failed before the search began.  The
+    production root holds the production cache and the production sidecar by
+    design, so overlapping them is not a mistake.
+    """
+
+    assert_isolated(production_paths().root)
+    production_paths().create()
 
 
 def test_isolated_paths_land_under_the_isolated_root() -> None:

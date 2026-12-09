@@ -20,7 +20,15 @@ from typing import Any
 
 # The production root, under the repository's existing ignore directory.
 PRODUCTION_ROOT = Path("git_ignore_folder") / "gf_quant"
-PRODUCTION_CACHE = PRODUCTION_ROOT / "search_cache"
+#: The cache a production run reads: the full-index cache, every name that was
+#: a member of the index on at least one day of the window.
+PRODUCTION_CACHE_NAME = "search_cache_csi_all_share_2020_2024"
+#: The older, 60-name cache.  Not a production path any more, but it is saved
+#: data that a run may still be pointed at, so it stays out of reach of a
+#: test root.
+LEGACY_CACHE_NAME = "search_cache"
+PRODUCTION_CACHE = PRODUCTION_ROOT / PRODUCTION_CACHE_NAME
+LEGACY_CACHE = PRODUCTION_ROOT / LEGACY_CACHE_NAME
 PRODUCTION_SIDECAR = PRODUCTION_ROOT / "search_sidecar"
 
 # The test root.  Deliberately a sibling of the production paths inside the same
@@ -32,6 +40,9 @@ TEST_ROOT = PRODUCTION_ROOT / "search_test"
 # after, because the damage of writing first and checking later is a corrupted
 # continuation that reads as a legitimate tree.
 PRODUCTION_DIRECTORIES = (PRODUCTION_CACHE, PRODUCTION_SIDECAR)
+#: The same list plus the older cache, which is no longer a production path
+#: but is still saved data.
+PROTECTED_DIRECTORIES = PRODUCTION_DIRECTORIES + (LEGACY_CACHE,)
 
 
 def repository_root() -> Path:
@@ -111,11 +122,20 @@ def assert_isolated(root: str | Path) -> None:
     Symmetric containment is checked because both mistakes are real: pointing a
     test at the production root, and pointing a run at a directory *above* it
     (which would swallow the production tree on a recursive write).
+
+    The production root itself is the one overlap that is not a mistake: a
+    production run writes there, and it holds the production cache and the
+    production sidecar by design.  Refusing it made the command's default root
+    unusable -- the guard was written for test roots and never exempted the one
+    it also guarded, so ``--data-root production`` failed before the search
+    began.  A directory *above* the production root is still refused.
     """
 
     resolved = Path(root).resolve()
     repo = repository_root()
-    for production in PRODUCTION_DIRECTORIES:
+    if resolved == (repo / PRODUCTION_ROOT).resolve():
+        return
+    for production in PROTECTED_DIRECTORIES:
         target = (repo / production).resolve()
         if resolved == target or resolved in target.parents or target in resolved.parents:
             raise RuntimeError(

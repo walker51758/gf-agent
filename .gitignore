@@ -40,6 +40,8 @@ AGENTS.md
 temp/
 outputs/
 .harness/
+artifacts/
+__DIR__/
 *.pdf
 tmp_glm_err.txt
 tmp_glm_out.txt

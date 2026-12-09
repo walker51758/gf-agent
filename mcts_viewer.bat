@@ -8,17 +8,47 @@ rem   shellingham and dies on import before any of this code is reached.
 set "PY=D:\python_envs\gf_agent\Scripts\python.exe"
 set "REPO=D:\BigFiles\gf-agent"
 
-rem   A cache that already exists on disk, so the run never needs rqdatac.
-rem   round_2223_expanded carries the fundamental panels (balance, cashflow,
-rem   income) as well as price/volume, which the registry-only runs cannot use.
-set "CACHE=%REPO%\git_ignore_folder\gf_quant\search_test\round_2223_expanded\cache"
+rem   The cache the search reads.  This is the full-index cache: every name
+rem   that was a member of 000985.XSHG on at least one day of the window, so
+rem   the cross-section is the whole universe and not a sample of it.  It
+rem   holds the fundamental panels (balance, cashflow, income) as well as
+rem   price/volume, and the registry-only runs can use those.
+set "CACHE=%REPO%\git_ignore_folder\gf_quant\search_cache_csi_all_share_2020_2024"
 set "PORT=8848"
-rem ------------------------------------------------------------------------
+rem -------------------------------------------------------------------------
 
 if not exist "%PY%" (
   echo.
   echo  [X] Interpreter not found: %PY%
   echo      Point PY at D:\python_envs\gf_agent, never the system Python.
+  echo.
+  pause
+  exit /b 1
+)
+
+if not exist "%CACHE%\manifest.json" (
+  echo.
+  echo  [X] No cache at %CACHE%
+  echo      Build it with scripts\build_csi_all_share_cache.py, or point CACHE
+  echo      at a cache that is already on disk.
+  echo.
+  pause
+  exit /b 1
+)
+
+rem   The window the run asks for is the cache's own first and last trading
+rem   day, read from its manifest.  Asking for a wider window than the cache
+rem   holds makes every run report a truncated effective window, which reads
+rem   as a data problem when it is only the request that was wide.
+set "EVALSTART="
+set "EVALEND="
+for /f "usebackq tokens=1,2" %%a in (`%PY% -c "import json,sys;m=json.load(open(sys.argv[1]));print(m['start'],m['end'])" %CACHE%\manifest.json`) do (
+  set "EVALSTART=%%a"
+  set "EVALEND=%%b"
+)
+if not defined EVALSTART (
+  echo.
+  echo  [X] The cache manifest at %CACHE% did not name a window.
   echo.
   pause
   exit /b 1
@@ -35,6 +65,9 @@ echo    [1] Viewer only
 echo    [2] Viewer + new search     full   (LLM proposal rounds, 72 credits)
 echo    [3] Viewer + new search     smoke  (20 credits, chain check only)
 echo    [Q] Quit
+echo.
+echo    cache   %CACHE%
+echo    window  %EVALSTART% .. %EVALEND%   (the cache's own trading days)
 echo.
 choice /c 123Q /n /m " Choose: "
 
@@ -94,10 +127,10 @@ if "%RUNCREDITS%"=="" set "RUNCREDITS=%CREDITS%"
 echo.
 echo  Starting a new tree  ->  %RUNNAME%   (%RUNCREDITS% credits)
 echo  cache   %CACHE%
-echo  window  2020-01-01 .. 2024-12-31 (the effective window is printed after the run)
+echo  window  %EVALSTART% .. %EVALEND%   (the cache's own trading days)
 echo  journal on, so the page can replay the run afterwards
 echo.
-"%PY%" -m rdagent.app.gf_rd_loop.search --data-root test --run-name "%RUNNAME%" --fresh-tree --credits %RUNCREDITS% --eval-start 2020-01-01 --eval-end 2024-12-31 --cache-root "%CACHE%" --no-pull %~1
+"%PY%" -m rdagent.app.gf_rd_loop.search --data-root test --run-name "%RUNNAME%" --fresh-tree --credits %RUNCREDITS% --eval-start %EVALSTART% --eval-end %EVALEND% --cache-root "%CACHE%" %~1
 echo.
 echo  Search finished.  Pick %RUNNAME% in the page to replay it.
 exit /b 0

@@ -1,19 +1,24 @@
-"""Build the 2020-2024 stratified search cache (intuition-tree plan, M2a).
+"""Build the 2020-2024 search cache (intuition-tree plan, M2a).
 
 The search evaluates on a local cache; this script is the reproducible way to
-produce one.  **It writes the production cache**, ``git_ignore_folder/gf_quant/
-search_cache``, because the plan asks for the 22-23 financial and industry files
-to be merged *into* that cache (plan line 577).  Overwriting it is safe only
-because every write goes through :func:`replace_target`, which is preceded by a
-same-tree backup and a staged-copy check; ``--out`` redirects the whole run to
-another directory when a dry run is wanted.
+produce one.  It writes the cache it is pointed at, and every write goes
+through :func:`replace_target`, which is preceded by a same-tree backup and a
+staged-copy check; ``--out`` redirects the whole run to another directory.
+
+**The sixty-name sample this script used to draw is retired.**  The cache a run
+reads is the full-index one, built by ``scripts/build_csi_all_share_cache.py``:
+a sample of sixty names is a slice of the market, and a run scored on a slice
+cannot be compared with a run scored on the whole of it.  The command therefore
+draws no universe of its own -- it refuses to build unless it is handed one
+explicitly -- and the cache it once wrote into production is left on disk and
+still readable, but is no longer written.
 
 What it does, in four steps:
 
-1. **Universe.**  Draw a base universe from broad indices and stratify it by
-   CITIC level-1 industry, ~2 names per industry, 60 names, seed 42.  The
-   production universe was ``sorted(components)[:60]``, which is every 000/001/
-   002 code the index happens to list -- a size and board bias, not a sample.
+1. **Universe.**  The helper draws a base universe from broad indices and
+   stratifies it by CITIC level-1 industry, ~2 names per industry, 60 names,
+   seed 42.  The command does not use that draw: a caller that names its own
+   universe gets exactly those names, with no sample and no rule applied.
 2. **Prices.**  2020-01-01..2024-12-31, the eight prompted price fields, adjusted
    with ``adjust_type="pre"``, using the same field table ``data_cache`` writes.
 3. **Financials and industry.**  The local cache supplies 2016q1..2023q4; the
@@ -41,18 +46,16 @@ Usage::
 
     python scripts/prepare_search_cache.py --probe
         # licence/quota check only; exits 1 when the vendor refuses
-    python scripts/prepare_search_cache.py
-        # merge into the production cache and write both manifests
-    python scripts/prepare_search_cache.py --force
-        # re-run even when prep_manifest.json already exists
-    python scripts/prepare_search_cache.py --out <dir>
-        # write somewhere else (a dry run, or search_cache_2020_2024)
-    python scripts/prepare_search_cache.py --local-root <cache>
-        # merge from a different existing cache; the vendor fills only the gaps
-    python scripts/prepare_search_cache.py --universe-from <manifest>
-        # take the symbol list from a manifest instead of drawing the sample
     python scripts/prepare_search_cache.py --verify-only
         # recompute the coverage claims from the files already on disk
+    python scripts/prepare_search_cache.py --universe-from <manifest> --out <dir>
+        # build a cache for an explicit list of names
+
+A build needs an explicit universe and an explicit target.  Without
+``--universe-from`` the command refuses and says why: the sixty-name draw is
+retired.  Without ``--out`` it refuses too, because the historical cache is read
+and never written.  The modes that draw nothing -- ``--probe`` and
+``--verify-only`` -- are unaffected.
 
 The vendor account is read from the environment, never from a file:
 
@@ -1227,12 +1230,11 @@ def pull_prices(
     """Price + valuation pull over ``window`` (default: the whole contract span).
 
     Shares ``_PRICE_FIELDS``/``_VALUATION_FIELDS``/``_FIELD_ALIASES`` with
-    ``data_cache.fetch_panels`` but not its signature: ``fetch_panels`` derives
-    the window from ``years`` back from ``end``, and this cache needs an
-    explicit start plus an injectable window for the gap pulls.  The aliasing,
-    index normalisation and null-close drop are copied verbatim, because a change
-    in one place without the other shows up as a manifest whose field list
-    disagrees with the files.
+    ``data_cache`` but not its shape: the cache writer takes its window from
+    ``years`` back from ``end``, and this cache needs an explicit start plus an
+    injectable window for the gap pulls.  The aliasing, index normalisation and
+    null-close drop are copied verbatim, because a change in one place without
+    the other shows up as a manifest whose field list disagrees with the files.
     """
 
     from rdagent.scenarios.gf_quant.strategy.search.data_cache import _PRICE_FIELDS
@@ -2307,8 +2309,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--out",
-        default=str(DEFAULT_OUTPUT),
-        help="target cache directory; defaults to the production search_cache",
+        default=None,
+        help=(
+            "target cache directory.  A build needs one: the historical cache is "
+            "read, never written.  Without it, --verify-only reads the historical cache."
+        ),
     )
     parser.add_argument("--probe", action="store_true", help="licence/quota check only, then exit")
     parser.add_argument("--force", action="store_true", help="re-pull even when a manifest exists")
@@ -2336,10 +2341,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.verify_only:
-        print(json.dumps(verify(args.out), ensure_ascii=False, indent=2, default=str))
+        print(
+            json.dumps(
+                verify(args.out or DEFAULT_OUTPUT), ensure_ascii=False, indent=2, default=str
+            )
+        )
         return 0
 
     started = time.time()
+    if args.out is None:
+        # The cache this script once wrote into production is read, never
+        # written: a build has to say where it goes, so that nothing here can
+        # replace the historical data by accident.
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "stage": "prepare",
+                    "error": (
+                        "a build needs an explicit --out; the historical cache at "
+                        f"{DEFAULT_OUTPUT} is read, never written"
+                    ),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
+    if args.universe_from is None:
+        # The sixty-name sample this command used to draw is retired: the cache a
+        # run reads is the full-index one, and a sample of the market cannot be
+        # compared with the whole of it.  A caller that names its own universe
+        # still gets exactly that universe, with no sample and no rule applied.
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "stage": "prepare",
+                    "error": (
+                        "this command no longer draws the sixty-name sample; build the "
+                        "full-index cache with scripts/build_csi_all_share_cache.py, or "
+                        "pass --universe-from <manifest> to build a cache for an explicit "
+                        "list of names"
+                    ),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
     # A refine/reuse run must be distinguishable from a fresh pull: without
     # ``--force`` the existing manifest is returned as-is, so ``api_calls`` and
     # ``price_window`` describe the *original* run.  Reporting them under a bare
